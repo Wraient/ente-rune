@@ -16,15 +16,12 @@ use ente_upload::{Failure, Outcome, Stage};
 use rune::{Color, El, col, el, icon, row, text};
 
 use crate::machine::{FileUiState, UploadFileUi, UploadUiEvent};
-use crate::view::{FooterKind, UploadPanel, card, completed_green, footer_button, header, quiet_button, skipped_blue};
+use crate::view::{FooterKind, UploadPanel, card, completed_green, footer_button, header, skipped_blue};
 
 /// Which footer and summary the dialog shows.
 pub(crate) enum Phase {
-    /// Files are moving: Stop footer, live counts.
     Active,
-    /// Stop confirmed, engine settling: inert "Stopping" footer.
     Stopping,
-    /// Every file settled: completion title, retry/close footer.
     Finished,
 }
 
@@ -48,8 +45,18 @@ impl Counts {
         for file in files {
             match &file.state {
                 FileUiState::Pending | FileUiState::Uploading { .. } => counts.active += 1,
+                // The official client counts an already-present file as
+                // skipped, not completed (`statFinishedTypes` in
+                // `upload-progress-stats.ts:35-47`); the row still names it
+                // distinctly via `outcome_label`.
+                FileUiState::Finished {
+                    outcome: Outcome::AlreadyPresent(_),
+                }
+                | FileUiState::Skipped { .. } => counts.skipped += 1,
+                // A file linked into the album counts as completed (the
+                // arrival happened; the row text stays honest), unlike the
+                // official's `addedSymlink`, which no stat list includes.
                 FileUiState::Finished { .. } => counts.completed += 1,
-                FileUiState::Skipped { .. } => counts.skipped += 1,
                 FileUiState::Failed { .. }
                 | FileUiState::Refused { .. }
                 | FileUiState::Unresolved { .. }
@@ -77,18 +84,6 @@ pub(crate) fn percent(done: u64, total: u64) -> u64 {
         return 0;
     }
     ((done as u128).saturating_mul(100) / total as u128).min(100) as u64
-}
-
-fn aggregate(files: &[UploadFileUi]) -> (u64, u64) {
-    let mut done = 0u64;
-    let mut total = 0u64;
-    for file in files {
-        if let FileUiState::Uploading { done: d, total: t, .. } = &file.state {
-            done = done.saturating_add(*d);
-            total = total.saturating_add(*t);
-        }
-    }
-    (done, total)
 }
 
 fn is_video(path: &Path) -> bool {
@@ -169,6 +164,7 @@ pub(crate) fn dialog<S: 'static>(
     dark: bool,
     phase: &Phase,
     files: &[UploadFileUi],
+    overall: u64,
     lens_mut: fn(&mut S) -> &mut UploadPanel,
     w: f32,
 ) -> El {
@@ -181,7 +177,7 @@ pub(crate) fn dialog<S: 'static>(
     let card_w = 714.0_f32.min((w - 32.0).max(0.0));
     let mut body = card(p, dark, "upload-dialog", card_w)
         .child(header(p, &title, close, lens_mut))
-        .child(summary(p, dark, phase, &counts, files))
+        .child(summary(p, dark, phase, &counts, overall))
         .child(tiles(p, phase, &counts))
         .child(rows(p, dark, files));
     body = match phase {
@@ -217,10 +213,12 @@ pub(crate) fn dialog<S: 'static>(
                     lens_mut,
                 ));
             }
-            body.child(quiet_button::<S>(
+            body.child(footer_button::<S>(
                 p,
                 "upload-dismiss",
                 "Close",
+                FooterKind::Quiet,
+                true,
                 UploadUiEvent::CloseRequested,
                 lens_mut,
             ))
@@ -232,15 +230,19 @@ pub(crate) fn dialog<S: 'static>(
 fn title_for(phase: &Phase, counts: &Counts, total: usize) -> (String, String) {
     match phase {
         Phase::Finished => {
-            // `UploadCompletion.tsx:115-131`: done, partial and failed titles.
-            let title = if counts.failed == 0 && counts.cancelled == 0 {
-                "Your upload is done!"
-            } else if counts.completed > 0 {
-                "Some uploads failed"
+            // `UploadCompletion.tsx:115-131`: failures decide first. A stop
+            // with completed files and no failures is "Upload stopped", never
+            // "Some uploads failed" above a Failed tile of 0.
+            let title = if counts.failed > 0 {
+                if counts.completed > 0 {
+                    "Some uploads failed"
+                } else {
+                    "Uploads failed"
+                }
             } else if counts.cancelled > 0 {
                 "Upload stopped"
             } else {
-                "Uploads failed"
+                "Your upload is done!"
             };
             (title.to_string(), counts_text(counts, total))
         }
@@ -269,35 +271,33 @@ fn counts_text(counts: &Counts, total: usize) -> String {
     parts.join(" \u{b7} ")
 }
 
-/// Aggregate summary: headline counts plus the overall bar while active
-/// (`UploadProgressDialog.tsx:108-199`: headline, supporting counts, 14 pt
-/// determinate bar, "N%" caption).
-fn summary(p: &Palette, dark: bool, phase: &Phase, counts: &Counts, files: &[UploadFileUi]) -> El {
-    let (_, subtitle) = title_for(phase, counts, files.len());
+/// Aggregate summary: headline counts plus the session bar while active
+/// (`UploadProgressDialog.tsx:108-199`). `overall` is the panel's session
+/// percent, monotone within a session.
+fn summary(p: &Palette, dark: bool, phase: &Phase, counts: &Counts, overall: u64) -> El {
+    let total = counts.settled() + counts.active;
+    let (_, subtitle) = title_for(phase, counts, total);
     let mut stack = col()
         .key("upload-summary")
         .w_full()
         .gap(10.0)
         .child(text(subtitle).font(type_::SMALL).color(p.text_muted));
     if matches!(phase, Phase::Active) {
-        let (done, total) = aggregate(files);
-        let pct = percent(done, total);
         stack = stack
-            .child(bar(p, dark, pct, 14.0, "upload-overall-bar".to_string()))
+            .child(bar(p, dark, overall, 14.0, "upload-overall-bar".to_string()))
             .child(
                 row()
                     .w_full()
                     .justify_end()
-                    .child(text(format!("{pct}%")).font(type_::MINI).color(p.text_muted)),
+                    .child(text(format!("{overall}%")).font(type_::MINI).color(p.text_muted)),
             );
     }
     stack
 }
 
-/// The determinate bar: track plus fractional fill (`mainProgressSx`: 14 tall,
-/// radius 200, green fill). The track is the card's contrast fill: light uses
-/// the paper track on the shell card, dark the faint fill (paper-on-paper
-/// would be invisible).
+/// The determinate bar: track plus fractional fill (`mainProgressSx`). The
+/// track is the card's contrast fill (dark uses the faint fill; paper-on-
+/// paper would be invisible).
 fn bar(p: &Palette, dark: bool, pct: u64, height: f32, key: String) -> El {
     let fraction = (pct as f32 / 100.0).clamp(0.0, 1.0);
     el().key(key)
@@ -317,9 +317,9 @@ fn bar(p: &Palette, dark: bool, pct: u64, height: f32, key: String) -> El {
         )
 }
 
-/// Stat tiles: In progress/Completed/Skipped/Failed while active, the three
+/// Stat tiles: In progress/Completed/Skipped/Failed while active, the
 /// terminal tiles (plus Cancelled when any) when done
-/// (`UploadProgressDetails.tsx:131-144`, `doneStatConfigs`).
+/// (`UploadProgressDetails.tsx`, `doneStatConfigs`).
 fn tiles(p: &Palette, phase: &Phase, counts: &Counts) -> El {
     let mut grid = row().key("upload-stats").w_full().gap(10.0);
     if matches!(phase, Phase::Active) {
@@ -379,15 +379,20 @@ fn tile(p: &Palette, key: &'static str, label: &str, value: usize, dot: Color) -
         .child(text(value.to_string()).font(type_::SMALL).color(p.text))
 }
 
-/// Per-file rows in a bounded scroll (`maxRowsListHeight` 181 while active,
-/// 300 when done; `UploadFileList.tsx` rows are 60 pt).
+/// Per-file rows in a bounded scroll viewport (`maxRowsListHeight` 181
+/// while active, 300 when done; `UploadFileList.tsx` rows are 60 pt). The
+/// `.scroll(...)` sits on the element carrying the `max_h` bound: an
+/// unbounded inner viewport would lay out at full content height and the
+/// outer clip would hide every row past the cap with no way to reach it.
 fn rows(p: &Palette, dark: bool, files: &[UploadFileUi]) -> El {
     let done = files.iter().all(|f| f.state.settled());
-    let list = col()
+    let mut list = col()
         .key("upload-rows")
         .w_full()
         .max_h(if done { 300.0 } else { 181.0 })
-        .clip_rounded(radius::TILE);
+        .min_h(0.0)
+        .clip_rounded(radius::TILE)
+        .scroll(rune::ScrollSpec { stick_bottom: false });
     if files.is_empty() {
         return list.child(
             el().key("upload-rows-empty")
@@ -398,11 +403,10 @@ fn rows(p: &Palette, dark: bool, files: &[UploadFileUi]) -> El {
                 .child(text("Getting your upload ready").font(type_::SMALL).color(p.text_muted)),
         );
     }
-    let mut scroll = col().key("upload-rows-scroll").w_full();
     for file in files {
-        scroll = scroll.child(file_row(p, dark, file));
+        list = list.child(file_row(p, dark, file));
     }
-    list.child(scroll.scroll(rune::ScrollSpec { stick_bottom: false }))
+    list
 }
 
 fn file_row(p: &Palette, dark: bool, file: &UploadFileUi) -> El {

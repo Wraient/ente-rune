@@ -357,3 +357,201 @@ fn albums_fixture_is_nonempty() {
     assert!(!albums.is_empty());
     assert!(albums.iter().any(|a| a.name == "Camera"));
 }
+
+#[test]
+fn session_percent_never_rewinds_across_stages_and_files() {
+    // F1: the session bar counts finished files at full weight and never
+    // resets at a stage or file boundary (the aggregate used to sum only the
+    // current stages' bytes, rewinding on every transition).
+    let mut panel = dropped();
+    let (session, jobs) = session_of(&panel);
+    let mut seen = vec![panel.session_percent()];
+    push_reply(&mut panel, &mut seen, session, jobs[0], Stage::Hash, 100, 100);
+    push_reply(&mut panel, &mut seen, session, jobs[0], Stage::Encrypt, 5, 100);
+    push_reply(&mut panel, &mut seen, session, jobs[0], Stage::Put, 10, 117);
+    panel.dispatch(UploadUiEvent::EngineReply(UploadReply::Finished {
+        session,
+        job: jobs[0],
+        outcome: Outcome::Uploaded(1),
+    }));
+    seen.push(panel.session_percent());
+    push_reply(&mut panel, &mut seen, session, jobs[1], Stage::Put, 50, 100);
+    panel.dispatch(UploadUiEvent::EngineReply(UploadReply::Finished {
+        session,
+        job: jobs[1],
+        outcome: Outcome::Uploaded(2),
+    }));
+    seen.push(panel.session_percent());
+    assert_eq!(seen, vec![0, 50, 50, 50, 50, 75, 100]);
+    for pair in seen.windows(2) {
+        assert!(pair[1] >= pair[0], "session bar rewound: {seen:?}");
+    }
+}
+
+fn push_reply(
+    panel: &mut UploadPanel,
+    seen: &mut Vec<u64>,
+    session: UploadSession,
+    job: JobId,
+    stage: Stage,
+    done: u64,
+    total: u64,
+) {
+    panel.dispatch(UploadUiEvent::EngineReply(UploadReply::Progress {
+        session,
+        job,
+        stage,
+        done,
+        total,
+    }));
+    seen.push(panel.session_percent());
+}
+
+#[test]
+fn long_file_list_scrolls_the_last_row_into_view() {
+    // F2: 12 rows overflow the 181 pt active cap; the viewport (not an
+    // unbounded inner box) scrolls, so a wheel reaches the last row and it
+    // paints inside the window.
+    let mut panel = UploadPanel::new();
+    let many: Vec<PathBuf> = (0..12).map(|i| PathBuf::from(format!("photo{i:02}.jpg"))).collect();
+    panel.dispatch(UploadUiEvent::FilesDropped {
+        paths: many,
+        active_collection: Some(11),
+    });
+    let (_, jobs) = session_of(&panel);
+    let last_key = format!("upload-file-{}", jobs[11].get());
+    let mut rt = rendered(panel, true);
+    let viewport = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("upload-rows"))
+        .expect("rows viewport mounts");
+    assert!(
+        viewport.rect[3] <= 181.5,
+        "viewport must be capped, got {:?}",
+        viewport.rect
+    );
+    let last = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(last_key.as_str()))
+        .expect("last row mounts");
+    assert!(
+        last.rect[1] + last.rect[3] > viewport.rect[1] + viewport.rect[3] + 100.0,
+        "12 rows must overflow the cap, last {last:?} vs viewport {viewport:?}"
+    );
+    assert_eq!(
+        rt.scroll_at_bottom("upload-rows"),
+        Some(false),
+        "an overflowing list must not start at the bottom"
+    );
+    let (vcx, vcy) = (
+        viewport.rect[0] + viewport.rect[2] / 2.0,
+        viewport.rect[1] + viewport.rect[3] / 2.0,
+    );
+    let mut bottom = false;
+    for _ in 0..60 {
+        rt.wheel(vcx, vcy, -240.0);
+        rt.frame(1.0 / 60.0);
+        if rt.scroll_at_bottom("upload-rows") == Some(true) {
+            bottom = true;
+            break;
+        }
+    }
+    assert!(bottom, "wheel never reached the bottom of the file list");
+    let (x, y) = rt.find(&last_key).expect("last row has no position after scrolling");
+    assert!(
+        rt.contains(&last_key, x, y),
+        "the last row must paint under its own position after scrolling"
+    );
+}
+
+#[test]
+fn already_present_counts_as_skipped() {
+    // F3: the official counts an already-present file as skipped, not
+    // completed (`upload-progress-stats.ts:35-47`); the row still says
+    // "Already uploaded".
+    let mut panel = dropped();
+    let (session, jobs) = session_of(&panel);
+    for job in jobs {
+        panel.dispatch(UploadUiEvent::EngineReply(UploadReply::Finished {
+            session,
+            job,
+            outcome: Outcome::AlreadyPresent(9),
+        }));
+    }
+    assert!(matches!(panel.state(), UploadUiState::Done { .. }));
+    let rt = rendered(panel, true);
+    let shown = texts(&rt);
+    assert!(
+        shown.iter().any(|t| t == "0 uploaded · 2 skipped"),
+        "duplicates must count as skipped, not uploaded: {shown:?}"
+    );
+    assert!(
+        shown.iter().filter(|t| *t == "Already uploaded").count() == 2,
+        "both rows name the duplicate: {shown:?}"
+    );
+    assert!(
+        shown.iter().any(|t| t == "Your upload is done!"),
+        "a fully skipped session still completes: {shown:?}"
+    );
+}
+
+#[test]
+fn added_to_collection_counts_as_completed() {
+    // The link-into-album outcome is the arrival the user asked for, so it
+    // counts as Completed here (unlike the official's `addedSymlink`, which
+    // no stat list includes); the row text stays explicit.
+    let mut panel = dropped();
+    let (session, jobs) = session_of(&panel);
+    panel.dispatch(UploadUiEvent::EngineReply(UploadReply::Finished {
+        session,
+        job: jobs[0],
+        outcome: Outcome::AddedToCollection(77),
+    }));
+    panel.dispatch(UploadUiEvent::EngineReply(UploadReply::Finished {
+        session,
+        job: jobs[1],
+        outcome: Outcome::Uploaded(78),
+    }));
+    assert!(matches!(panel.state(), UploadUiState::Done { .. }));
+    let shown = texts(&rendered(panel, true));
+    assert!(
+        shown.iter().any(|t| t == "2 uploaded"),
+        "linked files count as completed: {shown:?}"
+    );
+    assert!(
+        shown.iter().any(|t| t == "Added to album"),
+        "the link row names itself: {shown:?}"
+    );
+}
+
+#[test]
+fn stopped_session_titles_upload_stopped() {
+    // F4: a stop with completed files and no failures is "Upload stopped",
+    // never "Some uploads failed" above a Failed tile of 0.
+    let mut panel = dropped();
+    let (session, jobs) = session_of(&panel);
+    panel.dispatch(UploadUiEvent::EngineReply(UploadReply::Finished {
+        session,
+        job: jobs[0],
+        outcome: Outcome::Uploaded(1),
+    }));
+    panel.dispatch(UploadUiEvent::CancelRequested);
+    panel.dispatch(UploadUiEvent::StopConfirmed);
+    panel.dispatch(UploadUiEvent::EngineReply(UploadReply::Cancelled {
+        session,
+        job: jobs[1],
+    }));
+    assert!(matches!(panel.state(), UploadUiState::Done { .. }));
+    let shown = texts(&rendered(panel, true));
+    assert!(
+        shown.iter().any(|t| t == "Upload stopped"),
+        "stopped sessions need their own title: {shown:?}"
+    );
+    let counts = shown.iter().find(|t| t.contains("cancelled")).expect("counts line");
+    assert!(
+        !counts.to_lowercase().contains("fail"),
+        "no failure wording without failures: {shown:?}"
+    );
+}

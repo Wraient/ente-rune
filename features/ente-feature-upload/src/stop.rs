@@ -12,7 +12,7 @@ use rune::{Color, El, Tx, col, el, row, text};
 
 use crate::machine::{UploadFileUi, UploadUiEvent};
 use crate::progress::Counts;
-use crate::view::{FooterKind, UploadPanel, card, footer_button, header, quiet_button};
+use crate::view::{FooterKind, UploadPanel, card, footer_button, header};
 
 /// The stop dialog pinned over the progress card (`stopConfirmationPaperSx`:
 /// `min(488px, calc(100svw - 32px))`, radius 20). `files` is the
@@ -70,10 +70,12 @@ pub(crate) fn overlay<S: 'static>(
                     UploadUiEvent::StopConfirmed,
                     lens_mut,
                 ))
-                .child(quiet_button::<S>(
+                .child(footer_button::<S>(
                     p,
                     "upload-keep-uploading",
                     "Keep uploading",
+                    FooterKind::Quiet,
+                    true,
                     UploadUiEvent::StopDismissed,
                     lens_mut,
                 )),

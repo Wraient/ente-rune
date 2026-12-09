@@ -13,23 +13,22 @@
 //! `UploadProgressDetails.tsx` (stat tiles, per-file status rows, retry/close),
 //! `UploadFileList.tsx` (60 pt rows, file-type glyph by extension, reason
 //! text) and `StopUploadConfirmationDialog.tsx` (488 wide, counts, danger
-//! confirm); the album surface follows `web/apps/photos/src/components/
-//! CollectionSelector.tsx` (600 wide, "Upload to album" title, a "New album"
-//! entry above the existing albums).
+//! confirm). The album-choice surface lands in slice U2b.
 //!
 //! Deliberate simplifications (presentation only; the machine is the
 //! contract): no draggable minimized snackbar (the machine has no minimized
-//! state, so the dialog stays open), no album cover art (covers need engine
-//! pixels the panel must not fetch; rows show the name and item count
-//! instead), and no search/category tabs in the album list (the slice brief
-//! scopes the surface to existing albums plus the "New album" entry).
+//! state), and no album cover art (covers need engine pixels the panel must
+//! not fetch).
+
+use std::collections::BTreeMap;
 
 use ente_ui::tokens::{Palette, radius, type_};
+use ente_upload::JobId;
 use rune::color::srgb_decode;
 use rune::{Color, El, Tx, col, el, row, text};
 
-use crate::machine::{UploadUiEffect, UploadUiEvent, UploadUiState};
-use crate::progress::Phase;
+use crate::machine::{FileUiState, UploadUiEffect, UploadUiEvent, UploadUiState};
+use crate::progress::{Phase, percent};
 use crate::step::step;
 
 /// One existing album the shell offers for the upload destination. The
@@ -42,12 +41,14 @@ pub struct AlbumOption {
     pub file_count: u64,
 }
 
-/// Feature-owned upload view state: the session machine and the effect
-/// outbox the shell link drains. (The new-album name buffer lands with the
-/// choice surface in slice U2b.)
+/// Feature-owned upload view state: the session machine, the effect outbox
+/// the shell link drains, and display-only per-file high-water marks (see
+/// [`session_percent`](UploadPanel::session_percent)). The marks never gate
+/// a transition; `step` alone decides state.
 pub struct UploadPanel {
     state: UploadUiState,
     effects: Vec<UploadUiEffect>,
+    floors: BTreeMap<JobId, u64>,
 }
 
 impl UploadPanel {
@@ -56,6 +57,7 @@ impl UploadPanel {
         Self {
             state: UploadUiState::default(),
             effects: Vec::new(),
+            floors: BTreeMap::new(),
         }
     }
 
@@ -64,16 +66,89 @@ impl UploadPanel {
         &self.state
     }
 
-    /// Runs one event through the real [`step`](crate::step::step) and queues
-    /// its effects for [`take_effects`](Self::take_effects).
+    /// Runs one event through the real [`step`](crate::step::step), queues
+    /// its effects for [`take_effects`](Self::take_effects), and syncs the
+    /// display floors to the new state.
     pub fn dispatch(&mut self, event: UploadUiEvent) {
         let effects = step(&mut self.state, event);
         self.effects.extend(effects);
+        self.sync_floors();
     }
 
     /// Drains the queued [`UploadUiEffect`]s in dispatch order.
     pub fn take_effects(&mut self) -> Vec<UploadUiEffect> {
         std::mem::take(&mut self.effects)
+    }
+
+    /// Session aggregate percent, 0–100, file-count weighted like the
+    /// official bar (`upload-manager.ts:264-275`). Per-file sizes are
+    /// deliberately *not* used: the UI state carries only the current
+    /// stage's bytes, which re-base every stage, so byte totals would rewind
+    /// the bar. Per-file floors keep it monotone; settled files count full
+    /// weight. Empty sessions report 0.
+    pub fn session_percent(&self) -> u64 {
+        let files = match &self.state {
+            UploadUiState::Uploading { files, .. }
+            | UploadUiState::ConfirmingStop { files, .. }
+            | UploadUiState::Cancelling { files, .. }
+            | UploadUiState::Done { files, .. } => files,
+            UploadUiState::Idle { .. } | UploadUiState::ChoosingCollection { .. } => return 0,
+        };
+        if files.is_empty() {
+            return 0;
+        }
+        let mut sum = 0u64;
+        for file in files {
+            sum += match &file.state {
+                FileUiState::Pending => 0,
+                FileUiState::Uploading { done, total, .. } => {
+                    let live = percent(*done, *total);
+                    self.floors.get(&file.job).copied().unwrap_or(0).max(live)
+                }
+                // Every settled file counts at full weight toward session
+                // completion, whatever its outcome; success and failure are
+                // reported separately by the counts, as officially.
+                _ => 100,
+            };
+        }
+        sum / files.len() as u64
+    }
+
+    /// Syncs display floors to the post-step state: drops floors for jobs no
+    /// longer present and for files back at `Pending` (a retry restarts the
+    /// file honestly); ratchets the rest.
+    fn sync_floors(&mut self) {
+        let live: Vec<(JobId, Option<u64>)> = match &self.state {
+            UploadUiState::Uploading { files, .. }
+            | UploadUiState::ConfirmingStop { files, .. }
+            | UploadUiState::Cancelling { files, .. }
+            | UploadUiState::Done { files, .. } => files
+                .iter()
+                .map(|file| {
+                    let current = match &file.state {
+                        FileUiState::Uploading { done, total, .. } => Some(percent(*done, *total)),
+                        _ => None,
+                    };
+                    (file.job, current)
+                })
+                .collect(),
+            UploadUiState::Idle { .. } | UploadUiState::ChoosingCollection { .. } => Vec::new(),
+        };
+        self.floors
+            .retain(|job, _| live.iter().any(|(live_job, _)| live_job == job));
+        for (job, current) in live {
+            match current {
+                Some(pct) => {
+                    self.floors
+                        .entry(job)
+                        .and_modify(|floor| *floor = (*floor).max(pct))
+                        .or_insert(pct);
+                }
+                None => {
+                    self.floors.remove(&job);
+                }
+            }
+        }
     }
 }
 
@@ -83,13 +158,14 @@ impl Default for UploadPanel {
     }
 }
 
-/// The dismissal the scrim click and Escape share: one handler, so Escape can
-/// never double-fire with a click (Rune routes modal Escape to the same
-/// dismiss at `crates/rune/src/runtime/input/focus/keys.rs:75-83`).
+/// The dismissal the scrim click and Escape share (Rune routes modal
+/// Escape to the same dismiss at `focus/keys.rs:75-83`; one handler, so no
+/// double-fire).
 fn dismiss_event(state: &UploadUiState) -> Option<UploadUiEvent> {
     match state {
-        UploadUiState::Idle { .. } => None,
-        UploadUiState::ChoosingCollection { .. } => Some(UploadUiEvent::CollectionSelectorCancelled),
+        // Idle and Choosing mount no panel in U2a (the choice surface is
+        // U2b), so there is nothing to dismiss.
+        UploadUiState::Idle { .. } | UploadUiState::ChoosingCollection { .. } => None,
         UploadUiState::Uploading { .. } => Some(UploadUiEvent::CancelRequested),
         UploadUiState::ConfirmingStop { .. } => Some(UploadUiEvent::StopDismissed),
         UploadUiState::Cancelling { .. } => None,
@@ -113,22 +189,23 @@ pub fn view<S: 'static>(
     window: (f32, f32),
 ) -> Option<El> {
     let (w, h) = window;
+    let overall = panel.session_percent();
     let card = match panel.state() {
         UploadUiState::Idle { .. } => return None,
         // The collection-choice surface lands in slice U2b; until then the
         // choice state mounts no panel (never an implicit half-panel).
         UploadUiState::ChoosingCollection { .. } => return None,
         UploadUiState::Uploading { files, .. } => {
-            crate::progress::dialog::<S>(p, dark, &Phase::Active, files, lens_mut, w)
+            crate::progress::dialog::<S>(p, dark, &Phase::Active, files, overall, lens_mut, w)
         }
         UploadUiState::ConfirmingStop { files, .. } => {
-            crate::progress::dialog::<S>(p, dark, &Phase::Active, files, lens_mut, w)
+            crate::progress::dialog::<S>(p, dark, &Phase::Active, files, overall, lens_mut, w)
         }
         UploadUiState::Cancelling { files, .. } => {
-            crate::progress::dialog::<S>(p, dark, &Phase::Stopping, files, lens_mut, w)
+            crate::progress::dialog::<S>(p, dark, &Phase::Stopping, files, overall, lens_mut, w)
         }
         UploadUiState::Done { files, .. } => {
-            crate::progress::dialog::<S>(p, dark, &Phase::Finished, files, lens_mut, w)
+            crate::progress::dialog::<S>(p, dark, &Phase::Finished, files, overall, lens_mut, w)
         }
     };
     let dismiss = move |s: &mut S, _tx: &mut Tx| {
@@ -302,15 +379,4 @@ pub(crate) fn footer_button<S: 'static>(
     } else {
         button
     }
-}
-
-/// Secondary footer button: quiet fill, same 52 pt box.
-pub(crate) fn quiet_button<S: 'static>(
-    p: &Palette,
-    key: &'static str,
-    label: &str,
-    event: UploadUiEvent,
-    lens_mut: fn(&mut S) -> &mut UploadPanel,
-) -> El {
-    footer_button::<S>(p, key, label, FooterKind::Quiet, true, event, lens_mut)
 }
