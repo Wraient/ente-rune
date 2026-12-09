@@ -46,7 +46,12 @@ pub enum ExecutorSlot {
 pub enum EngineState {
     /// Fixture libraries, and every gallery before the shell links an engine.
     Off,
-    Linked(EngineHandle),
+    Linked {
+        engine: EngineHandle,
+        /// This consumer's thumbnail identity; answers echo it, and the albums overview
+        /// holds its own, so the two features never mistake each other's answers.
+        thumb_owner: ente_sync::ThumbOwner,
+    },
 }
 
 pub struct Services {
@@ -116,14 +121,25 @@ impl Services {
     }
 
     /// Adopts the shell's engine. Commands then go to that runtime; the shell feeds its
-    /// events back through `Gallery::handle(GalleryEvent::Engine(..))`.
+    /// events back through `Gallery::handle(GalleryEvent::Engine(..))`. The gallery mints
+    /// its own thumbnail owner: the albums overview holds a separate one, so the two
+    /// features fence independently.
     pub fn link_engine(&mut self, engine: EngineHandle) {
-        self.engine = EngineState::Linked(engine);
+        let thumb_owner = engine.thumb_owner();
+        self.engine = EngineState::Linked { engine, thumb_owner };
     }
 
     pub fn engine(&self) -> Option<&EngineHandle> {
         match &self.engine {
-            EngineState::Linked(engine) => Some(engine),
+            EngineState::Linked { engine, .. } => Some(engine),
+            EngineState::Off => None,
+        }
+    }
+
+    /// This consumer's thumbnail identity, once the shell has linked an engine.
+    pub fn thumb_owner(&self) -> Option<ente_sync::ThumbOwner> {
+        match &self.engine {
+            EngineState::Linked { thumb_owner, .. } => Some(*thumb_owner),
             EngineState::Off => None,
         }
     }
@@ -173,19 +189,26 @@ impl Services {
                         events.push(failure(Operation::Timeline, e));
                     }
                 }
-                GalleryEffect::Sync => {
-                    if let Err(e) = self.send(Command::Sync) {
+                GalleryEffect::Sync { generation } => {
+                    if let Err(e) = self.send(Command::Sync { generation }) {
                         events.push(failure(Operation::Sync, e));
                     }
                 }
                 GalleryEffect::RequestThumbnails { requests, generation } => {
-                    let command = Command::RequestThumbnails {
-                        requests: requests.clone(),
-                        priority: 1,
-                        generation,
-                    };
-                    if self.send(command).is_err() {
-                        events.push(GalleryEvent::RequestFailed { requests, generation });
+                    match self.thumb_owner() {
+                        Some(owner) => {
+                            let command = Command::RequestThumbnails {
+                                requests: requests.clone(),
+                                priority: 1,
+                                generation,
+                                owner,
+                            };
+                            if self.send(command).is_err() {
+                                events.push(GalleryEvent::RequestFailed { requests, generation });
+                            }
+                        }
+                        // No linked engine: the same terminal answer a refused send owns.
+                        None => events.push(GalleryEvent::RequestFailed { requests, generation }),
                     }
                 }
                 GalleryEffect::CancelThumbnails { requests, generation } => {
@@ -194,7 +217,13 @@ impl Services {
                     // holds and only the dropped batch's bandwidth is wasted. A re-admitted
                     // tile's new token supersedes the orphan at the engine anyway (issue #18).
                     // Retained tiles are never named here, so their fetches keep running.
-                    let _ = self.send(Command::CancelThumbnails { requests, generation });
+                    if let Some(owner) = self.thumb_owner() {
+                        let _ = self.send(Command::CancelThumbnails {
+                            requests,
+                            generation,
+                            owner,
+                        });
+                    }
                 }
                 GalleryEffect::CancelDecodes { requests } => {
                     if let ExecutorSlot::Started(pool) = &self.executor {
@@ -268,7 +297,7 @@ impl Services {
 
     fn send(&self, command: Command) -> Result<(), String> {
         match &self.engine {
-            EngineState::Linked(engine) => engine.send(command).map_err(|e| e.to_string()),
+            EngineState::Linked { engine, .. } => engine.send(command).map_err(|e| e.to_string()),
             EngineState::Off => Err("the engine is not running".into()),
         }
     }

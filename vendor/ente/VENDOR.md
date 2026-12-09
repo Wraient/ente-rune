@@ -25,6 +25,12 @@ transitions (`has_auth_response`, `send_recovery_ott`, `recover_with_key`), mirr
 the key leg decrypts the held response locally with no round-trip. It also wraps the joined
 mnemonic buffer in `Zeroizing` in `auth/recovery.rs`, so the intermediate key copy wipes on
 drop instead of lingering in freed heap memory.
+Production patch: scripts/patches/ente-login-two-factor-recovery.patch adds
+`LoginFlow` second-factor recovery states (`start_two_factor_recovery`,
+`finish_two_factor_recovery`), mirroring `web/packages/accounts/pages/two-factor/recover.tsx:64-141`:
+the start fetches the encrypted envelope for the active TOTP or passkey session, and the key
+leg decrypts it locally, removes the factor, then unlocks with a held KEK or continues at the
+password step.
 Production patch: scripts/patches/ente-stream-random-access.patch adds
 ente_core::crypto::random_access, the random-access secretstream primitive (HChaCha20 key
 derivation, the MAC-derived nonce chain, per-chunk MAC/tag verification) used by

@@ -82,24 +82,32 @@ impl Events {
         if matches!(&event, Event::SessionStorage(_)) {
             queue.retain(|e| !matches!(e, Event::SessionStorage(_)));
         }
-        // At most one overload notice is queued: one generation's notices merge, and an older
-        // generation's notice is stale (generations only grow; `drain_events` drops it anyway).
-        // Its requests are unique by (id, token) and at most `MAX_PENDING`; past that it only says `overflowed`.
+        // At most one overload notice is queued per owner and generation: one generation's
+        // notices merge, and an older generation's notice is stale (its fence only grows;
+        // `drain_events` drops it anyway). Notices never merge across owners: tokens and
+        // watermarks live in each consumer's own attempt space. Its requests are unique by
+        // (id, token) and at most `MAX_PENDING`; past that it only says `overflowed`.
         if let Event::ThumbnailsOverloaded {
             generation,
             requests,
             overflowed,
             watermark,
+            owner,
         } = &mut event
         {
-            queue.retain(|e| !matches!(e, Event::ThumbnailsOverloaded { generation: g, .. } if g < generation));
+            queue.retain(
+                |e| !matches!(e, Event::ThumbnailsOverloaded { generation: g, owner: o, .. } if o == owner && g < generation),
+            );
             let queued = queue.iter_mut().find_map(|e| match e {
                 Event::ThumbnailsOverloaded {
+                    generation: queued_generation,
                     requests,
                     overflowed,
                     watermark,
-                    ..
-                } => Some((requests, overflowed, watermark)),
+                    owner: queued_owner,
+                } if queued_owner == owner && queued_generation == generation => {
+                    Some((requests, overflowed, watermark))
+                }
                 _ => None,
             });
             let merged = queued.is_some();

@@ -10,7 +10,7 @@ use ente_core::{
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
-    sync::{Arc, Mutex, atomic::AtomicU64},
+    sync::{Arc, Mutex},
 };
 use tokio::time::{Duration, timeout};
 
@@ -205,7 +205,7 @@ async fn a_file_page_deletion_is_reported_by_the_real_sync() -> Result<()> {
             client(server.origin.clone(), master_key)?,
             store.clone(),
             &events,
-            Arc::new(AtomicU64::new(2)),
+            2,
             Arc::new(Mutex::new(replica::RemovalLedger::default())),
         ),
     )
@@ -250,7 +250,7 @@ async fn a_later_album_membership_restores_a_reported_removal_before_a_failed_st
             client(server.origin.clone(), master_key)?,
             store.clone(),
             &events,
-            Arc::new(AtomicU64::new(4)),
+            4,
             Arc::new(Mutex::new(replica::RemovalLedger::default())),
         ),
     )
@@ -373,7 +373,7 @@ async fn trash_keeps_the_envelope_of_a_collection_deleted_in_the_same_sync() -> 
             client(server.origin.clone(), master_key)?,
             store.clone(),
             &events,
-            Arc::new(AtomicU64::new(1)),
+            1,
             Arc::new(Mutex::new(replica::RemovalLedger::default())),
         ),
     )

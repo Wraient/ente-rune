@@ -64,6 +64,31 @@ async fn mixed_current_and_neighbour_tickets_from_one_counter_all_admit() {
 }
 
 #[tokio::test]
+async fn separate_fetches_never_share_a_plaintext_path() {
+    // Production names each fetch's plaintext by ticket
+    // (`viewer_fetch.rs:45-48`), so the process-global cleanup worker can
+    // never unlink another fetch's file. A harness that reuses one path does:
+    // the removal queued when the first lease drops can race the second
+    // fetch's write and lease install, failing it with NotFound.
+    let mut h = Harness::new();
+    let mut paths = Vec::new();
+    for attempt in 1..=2 {
+        let fake = h.fake(0);
+        h.fetch(attempt, fake.clone());
+        tokio::time::timeout(Duration::from_secs(10), fake.entered.notified())
+            .await
+            .expect("fetch never entered");
+        fake.release.notify_one();
+        let Some(ViewerAnswer::Fetched(file)) = h.reply().await.take() else {
+            panic!("fetch {attempt} did not return a lease")
+        };
+        paths.push(file.path().to_path_buf());
+    }
+    assert_ne!(paths[0], paths[1], "two fetches shared one plaintext path");
+    h.settled().await;
+}
+
+#[tokio::test]
 async fn split_counter_tickets_are_rejected_as_stale() {
     // The regression this pins: two counters (the slots' for neighbours, the
     // source machine's for the current photo) let a neighbour ticket of 4

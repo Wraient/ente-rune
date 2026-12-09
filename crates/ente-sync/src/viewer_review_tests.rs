@@ -451,6 +451,7 @@ fn process_decode_lane_child() {
             clock: clock.clone(),
             wake: wake.clone(),
             dir: tempfile::tempdir().unwrap(),
+            next_plaintext: AtomicU64::new(0),
         };
         let old_lane = Arc::downgrade(h.runner.lane());
         h.command(ViewerCommand::Decode {
@@ -493,6 +494,7 @@ fn process_decode_lane_child() {
             clock,
             wake,
             dir: tempfile::tempdir().unwrap(),
+            next_plaintext: AtomicU64::new(0),
         };
         h.decode(2);
         assert!(matches!(
@@ -532,13 +534,7 @@ async fn progress_is_coalesced_per_ticket_and_reply_cap_refuses_only_new_work() 
     )));
     lock(&h.runner.events.queue).clear();
     let (commands, mut receiver) = tokio::sync::mpsc::channel(32);
-    let engine = crate::Engine::fixture_with_bound(
-        commands,
-        h.runner.events.clone(),
-        Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        1,
-        usize::MAX,
-    );
+    let engine = crate::Engine::fixture_with_bound(commands, h.runner.events.clone(), 1, usize::MAX);
     for attempt in 1..=3 {
         h.runner
             .fence(h.ticket(attempt), h.deadline())

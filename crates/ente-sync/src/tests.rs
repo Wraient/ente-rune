@@ -53,13 +53,7 @@ fn undrained_viewer_wakes_refuse_new_timers() {
     // timers can always be retired.
     let events = test_events();
     let (commands, receiver) = tokio::sync::mpsc::channel(32);
-    let engine = crate::Engine::fixture_with_bound(
-        commands,
-        events.clone(),
-        Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        1,
-        usize::MAX,
-    );
+    let engine = crate::Engine::fixture_with_bound(commands, events.clone(), 1, usize::MAX);
     let _receiver = receiver;
     let mut refused_at = None;
     for id in 0..100u64 {
@@ -215,8 +209,6 @@ async fn serve_cached_thumbnail(store: Store) -> Result<Option<Vec<u8>>> {
             epoch: 0,
         },
         33,
-        1,
-        Arc::new(AtomicU64::new(1)),
     )
     .await
 }
@@ -291,7 +283,7 @@ fn replica_of_another_endpoint_or_account_is_wiped_before_use() -> Result<()> {
 fn thumbnail_of_file_deleted_during_fetch_is_not_published() -> Result<()> {
     let store = Mutex::new(replica_with_file(33)?);
     let events = test_events();
-    publish_thumbnail(&events, &store, 33, 1, 330, vec![1, 2]);
+    publish_thumbnail(&events, &store, 33, 1, 330, ThumbOwner::test(1), vec![1, 2]);
     // Sync deletes the file while a second fetch of its thumbnail is in flight.
     lock(&store).apply_files(
         1,
@@ -303,7 +295,7 @@ fn thumbnail_of_file_deleted_during_fetch_is_not_published() -> Result<()> {
         &[],
         3,
     )?;
-    publish_thumbnail(&events, &store, 33, 1, 330, vec![1, 2]);
+    publish_thumbnail(&events, &store, 33, 1, 330, ThumbOwner::test(1), vec![1, 2]);
     let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
     assert!(
         matches!(
@@ -590,7 +582,7 @@ async fn committed_collection_removal_is_reported_before_following_page_fails() 
             Arc::new(client),
             store.clone(),
             &events,
-            Arc::new(AtomicU64::new(9)),
+            9,
             Arc::new(Mutex::new(replica::RemovalLedger::default())),
         ),
     )

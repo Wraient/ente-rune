@@ -112,10 +112,9 @@ impl LoginView {
     #[must_use]
     pub fn help_events(&self) -> Vec<AuthEvent> {
         match &self.auth {
-            AuthState::Recovery {
-                kind: crate::machine::RecoveryKind::Account,
-                ..
-            } => {
+            AuthState::Recovery { .. } => {
+                // `RecoveryForm.tsx:149-160` renders the link for both recovery
+                // kinds (`two-factor/recover.tsx:62-76` opens the contact dialog).
                 vec![AuthEvent::ShowNoRecoveryKeyHelp]
             }
             AuthState::Failed { error, return_to } if error.kind().restores_form() => {
@@ -123,18 +122,14 @@ impl LoginView {
                     // reason: the live form keeps its key for correction, so a
                     // retryable failure over it restores the form before
                     // opening help — one click, like the primary button.
-                    FormSnapshot::Recovery {
-                        kind: crate::machine::RecoveryKind::Account,
-                        ..
-                    } => {
+                    FormSnapshot::Recovery { .. } => {
                         vec![AuthEvent::Retry, AuthEvent::ShowNoRecoveryKeyHelp]
                     }
                     FormSnapshot::Email(_)
                     | FormSnapshot::EmailCode { .. }
                     | FormSnapshot::Password { .. }
                     | FormSnapshot::SecondFactor(_)
-                    | FormSnapshot::PasskeyWaiting { .. }
-                    | FormSnapshot::Recovery { .. } => Vec::new(),
+                    | FormSnapshot::PasskeyWaiting { .. } => Vec::new(),
                 }
             }
             AuthState::Email(_)
@@ -142,7 +137,6 @@ impl LoginView {
             | AuthState::Password { .. }
             | AuthState::SecondFactor(_)
             | AuthState::PasskeyWaiting { .. }
-            | AuthState::Recovery { .. }
             | AuthState::RecoveryHelp { .. }
             | AuthState::Booting
             | AuthState::Busy { .. }

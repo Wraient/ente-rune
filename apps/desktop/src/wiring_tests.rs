@@ -7,6 +7,7 @@
 use super::*;
 
 mod passkey;
+mod recovery;
 mod totp;
 use crate::startup::app_with_engine_wake;
 use ente_core::b64;

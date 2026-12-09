@@ -1490,6 +1490,7 @@ dependencies = [
  "jiff",
  "rune",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1497,7 +1498,9 @@ name = "ente-feature-upload"
 version = "0.1.0"
 dependencies = [
  "ente-sync",
+ "ente-ui",
  "ente-upload",
+ "rune",
 ]
 
 [[package]]

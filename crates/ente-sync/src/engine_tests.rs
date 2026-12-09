@@ -10,24 +10,32 @@ fn req(id: i64, token: u64) -> ThumbRequest {
     ThumbRequest { id, token }
 }
 
+fn owner() -> ThumbOwner {
+    ThumbOwner::test(1)
+}
+
 fn thumbs(reqs: &[(i64, u64)], generation: u64) -> Ev<&'static str> {
+    thumbs_for(owner(), reqs, generation)
+}
+
+fn thumbs_for(owner: ThumbOwner, reqs: &[(i64, u64)], generation: u64) -> Ev<&'static str> {
     Ev::Thumbnails {
         requests: reqs.iter().map(|&(id, token)| req(id, token)).collect(),
         priority: 1,
         generation,
-        current: generation,
+        owner,
     }
 }
 
 fn cancel(reqs: &[(i64, u64)], generation: u64) -> Ev<&'static str> {
-    cancel_at(reqs, generation, generation)
+    cancel_for(owner(), reqs, generation)
 }
 
-fn cancel_at(reqs: &[(i64, u64)], generation: u64, current: u64) -> Ev<&'static str> {
+fn cancel_for(owner: ThumbOwner, reqs: &[(i64, u64)], generation: u64) -> Ev<&'static str> {
     Ev::CancelThumbnails {
         requests: reqs.iter().map(|&(id, token)| req(id, token)).collect(),
         generation,
-        current,
+        owner,
     }
 }
 
@@ -49,7 +57,7 @@ fn signed_out_requests_report_login_required_and_start_nothing() {
         engine.step(thumbs(&[(1, 11)], 0)),
         vec![Fx::LoginRequired(Operation::Thumbnail)]
     );
-    assert!(engine.step(Ev::Pump { current: 0, backlog: 0 }).is_empty());
+    assert!(engine.step(Ev::Pump { backlog: 0 }).is_empty());
 }
 
 #[test]
@@ -77,33 +85,24 @@ fn sync_is_not_reentrant_and_stale_finish_is_ignored() {
 fn newer_generation_supersedes_queued_and_aborts_running_thumbnails() {
     let mut engine = signed_in();
     engine.step(thumbs(&[(1, 11), (2, 12)], 1));
-    let first = started(&engine.step(Ev::Pump { current: 1, backlog: 0 }));
+    let first = started(&engine.step(Ev::Pump { backlog: 0 }));
     assert_eq!(first.len(), 2);
     engine.step(thumbs(&[(3, 13)], 1));
     // The UI moved on: generation 2 aborts both running jobs and drops queued id 3.
     let effects = engine.step(thumbs(&[(4, 14)], 2));
     assert_eq!(effects, vec![Fx::Abort(first[0].0), Fx::Abort(first[1].0)]);
-    let next = started(&engine.step(Ev::Pump { current: 2, backlog: 0 }));
+    let next = started(&engine.step(Ev::Pump { backlog: 0 }));
     assert_eq!(next.iter().map(|s| s.1).collect::<Vec<_>>(), vec![4]);
     // The aborted job's answer is never delivered.
-    assert!(
-        engine
-            .step(Ev::MediaFinished {
-                ticket: first[0].0,
-                current: 2
-            })
-            .is_empty()
-    );
+    assert!(engine.step(Ev::MediaFinished { ticket: first[0].0 }).is_empty());
     assert_eq!(
-        engine.step(Ev::MediaFinished {
-            ticket: next[0].0,
-            current: 2
-        }),
+        engine.step(Ev::MediaFinished { ticket: next[0].0 }),
         vec![Fx::Deliver(Job {
             id: 4,
             generation: 2,
             token: 14,
             priority: 1,
+            owner: owner(),
         })]
     );
 }
@@ -112,14 +111,14 @@ fn newer_generation_supersedes_queued_and_aborts_running_thumbnails() {
 fn cancellation_by_generation_only_honours_the_current_generation() {
     let mut engine = signed_in();
     engine.step(thumbs(&[(1, 11)], 1));
-    let running = started(&engine.step(Ev::Pump { current: 1, backlog: 0 }));
+    let running = started(&engine.step(Ev::Pump { backlog: 0 }));
     // A request or cancel naming an old generation changes nothing.
-    assert!(engine.step(cancel_at(&[(1, 11)], 0, 1)).is_empty());
+    assert!(engine.step(cancel(&[(1, 11)], 0)).is_empty());
     let stale = Ev::Thumbnails {
         requests: vec![req(9, 99)],
         priority: 1,
         generation: 0,
-        current: 1,
+        owner: owner(),
     };
     assert!(engine.step(stale).is_empty());
     engine.step(thumbs(&[(2, 12)], 1));
@@ -128,16 +127,9 @@ fn cancellation_by_generation_only_honours_the_current_generation() {
         engine.step(cancel(&[(1, 11), (2, 12)], 2)),
         vec![Fx::Abort(running[0].0)]
     );
-    assert!(started(&engine.step(Ev::Pump { current: 2, backlog: 0 })).is_empty());
+    assert!(started(&engine.step(Ev::Pump { backlog: 0 })).is_empty());
     // A result finishing after the generation moved is discarded.
-    assert!(
-        engine
-            .step(Ev::MediaFinished {
-                ticket: running[0].0,
-                current: 2
-            })
-            .is_empty()
-    );
+    assert!(engine.step(Ev::MediaFinished { ticket: running[0].0 }).is_empty());
 }
 
 #[test]
@@ -146,7 +138,7 @@ fn cancel_by_ids_aborts_only_dropped_thumbnails_without_a_generation_bump() {
     let mut engine = signed_in();
     // All four start running (4 < MAX_ACTIVE): visible 1, 2 and ring 3, 4.
     engine.step(thumbs(&[(1, 1), (2, 2), (3, 3), (4, 4)], 0));
-    let running = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
+    let running = started(&engine.step(Ev::Pump { backlog: 0 }));
     assert_eq!(running.len(), 4.min(MAX_ACTIVE));
     // Drop only ring tiles 3 and 4 at the same generation.
     let effects = engine.step(cancel(&[(3, 3), (4, 4)], 0));
@@ -170,15 +162,13 @@ fn cancel_by_ids_aborts_only_dropped_thumbnails_without_a_generation_bump() {
     for (ticket, id) in &running_ids {
         if *id == 1 || *id == 2 {
             assert_eq!(
-                engine.step(Ev::MediaFinished {
-                    ticket: *ticket,
-                    current: 0
-                }),
+                engine.step(Ev::MediaFinished { ticket: *ticket }),
                 vec![Fx::Deliver(Job {
                     id: *id,
                     generation: 0,
                     token: *id as u64,
                     priority: 1,
+                    owner: owner(),
                 })]
             );
         }
@@ -186,14 +176,7 @@ fn cancel_by_ids_aborts_only_dropped_thumbnails_without_a_generation_bump() {
     // A late answer for an aborted drop is never delivered.
     for (ticket, id) in &running_ids {
         if *id == 3 || *id == 4 {
-            assert!(
-                engine
-                    .step(Ev::MediaFinished {
-                        ticket: *ticket,
-                        current: 0
-                    })
-                    .is_empty()
-            );
+            assert!(engine.step(Ev::MediaFinished { ticket: *ticket }).is_empty());
         }
     }
 }
@@ -205,31 +188,24 @@ fn readmit_with_new_token_supersedes_running_old_token_job() {
     // mistaken for the new request's.
     let mut engine = signed_in();
     engine.step(thumbs(&[(1, 11)], 0));
-    let running = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
+    let running = started(&engine.step(Ev::Pump { backlog: 0 }));
     assert_eq!(running.len(), 1);
     let effects = engine.step(thumbs(&[(1, 12)], 0));
     assert_eq!(effects, vec![Fx::Abort(running[0].0)]);
-    let next = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
+    let next = started(&engine.step(Ev::Pump { backlog: 0 }));
     assert_eq!(next.len(), 1);
     assert!(
-        engine
-            .step(Ev::MediaFinished {
-                ticket: running[0].0,
-                current: 0
-            })
-            .is_empty(),
+        engine.step(Ev::MediaFinished { ticket: running[0].0 }).is_empty(),
         "the orphaned old-token answer must never deliver"
     );
     assert_eq!(
-        engine.step(Ev::MediaFinished {
-            ticket: next[0].0,
-            current: 0
-        }),
+        engine.step(Ev::MediaFinished { ticket: next[0].0 }),
         vec![Fx::Deliver(Job {
             id: 1,
             generation: 0,
             token: 12,
             priority: 1,
+            owner: owner(),
         })]
     );
 }
@@ -238,31 +214,22 @@ fn readmit_with_new_token_supersedes_running_old_token_job() {
 fn stale_token_cancel_aborts_only_the_matching_attempt() {
     let mut engine = signed_in();
     engine.step(thumbs(&[(1, 11), (2, 22)], 0));
-    let running = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
+    let running = started(&engine.step(Ev::Pump { backlog: 0 }));
     assert_eq!(running.len(), 2);
     // A cancel naming a token that is no longer current changes nothing.
     assert!(engine.step(cancel(&[(1, 99)], 0)).is_empty());
     let first = running.iter().find(|(_, id)| *id == 1).expect("tile 1 running").0;
     assert_eq!(engine.step(cancel(&[(1, 11)], 0)), vec![Fx::Abort(first)]);
-    assert!(
-        engine
-            .step(Ev::MediaFinished {
-                ticket: first,
-                current: 0
-            })
-            .is_empty()
-    );
+    assert!(engine.step(Ev::MediaFinished { ticket: first }).is_empty());
     let second = running.iter().find(|(_, id)| *id == 2).expect("tile 2 running").0;
     assert_eq!(
-        engine.step(Ev::MediaFinished {
-            ticket: second,
-            current: 0
-        }),
+        engine.step(Ev::MediaFinished { ticket: second }),
         vec![Fx::Deliver(Job {
             id: 2,
             generation: 0,
             token: 22,
             priority: 1,
+            owner: owner(),
         })]
     );
 }
@@ -276,34 +243,27 @@ fn same_token_rerequest_after_cancel_is_not_deduped_against_the_aborted_ticket()
     // no longer claim the attempt's identity.
     let mut engine = signed_in();
     engine.step(thumbs(&[(1, 11)], 0));
-    let running = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
+    let running = started(&engine.step(Ev::Pump { backlog: 0 }));
     assert_eq!(running.len(), 1);
     assert_eq!(engine.step(cancel(&[(1, 11)], 0)), vec![Fx::Abort(running[0].0)]);
     // Before the aborted job's completion arrives, the same attempt is requested again.
     // The only effect is the harmless second abort of the already-cancelled ticket; the
     // attempt itself is queued like a fresh request.
     assert_eq!(engine.step(thumbs(&[(1, 11)], 0)), vec![Fx::Abort(running[0].0)]);
-    let next = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
+    let next = started(&engine.step(Ev::Pump { backlog: 0 }));
     assert_eq!(next.len(), 1);
     assert!(
-        engine
-            .step(Ev::MediaFinished {
-                ticket: running[0].0,
-                current: 0
-            })
-            .is_empty(),
+        engine.step(Ev::MediaFinished { ticket: running[0].0 }).is_empty(),
         "the aborted orphan's answer must never deliver"
     );
     assert_eq!(
-        engine.step(Ev::MediaFinished {
-            ticket: next[0].0,
-            current: 0
-        }),
+        engine.step(Ev::MediaFinished { ticket: next[0].0 }),
         vec![Fx::Deliver(Job {
             id: 1,
             generation: 0,
             token: 11,
             priority: 1,
+            owner: owner(),
         })]
     );
 }
@@ -315,33 +275,26 @@ fn cancelled_tickets_stay_counted_until_their_answer_arrives() {
     let mut engine = signed_in();
     let all: Vec<(i64, u64)> = (0..MAX_ACTIVE as i64).map(|id| (id, id as u64)).collect();
     engine.step(thumbs(&all, 0));
-    let running = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
+    let running = started(&engine.step(Ev::Pump { backlog: 0 }));
     assert_eq!(running.len(), MAX_ACTIVE);
     let effects = engine.step(cancel(&all, 0));
     assert_eq!(effects.len(), MAX_ACTIVE);
     engine.step(thumbs(&[(100, 1)], 0));
     assert!(
-        started(&engine.step(Ev::Pump { current: 0, backlog: 0 })).is_empty(),
+        started(&engine.step(Ev::Pump { backlog: 0 })).is_empty(),
         "aborted tickets must still count toward MAX_ACTIVE until their answers arrive"
     );
     // Each completion frees exactly one slot and never delivers.
     for (i, (ticket, _)) in running.iter().enumerate() {
-        assert!(
-            engine
-                .step(Ev::MediaFinished {
-                    ticket: *ticket,
-                    current: 0
-                })
-                .is_empty()
-        );
-        let fresh = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
+        assert!(engine.step(Ev::MediaFinished { ticket: *ticket }).is_empty());
+        let fresh = started(&engine.step(Ev::Pump { backlog: 0 }));
         assert_eq!(
             fresh.len(),
             usize::from(i == 0),
             "only the first completion frees a slot for id 100"
         );
     }
-    assert!(started(&engine.step(Ev::Pump { current: 0, backlog: 0 })).is_empty());
+    assert!(started(&engine.step(Ev::Pump { backlog: 0 })).is_empty());
 }
 
 #[test]
@@ -352,7 +305,7 @@ fn same_token_duplicate_request_dedups_without_queuing_twice() {
         engine.step(thumbs(&[(1, 11)], 0)).is_empty(),
         "an exact duplicate must not queue twice"
     );
-    let running = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
+    let running = started(&engine.step(Ev::Pump { backlog: 0 }));
     assert_eq!(running.len(), 1);
     assert!(engine.step(thumbs(&[(1, 11)], 0)).is_empty());
 }
@@ -363,26 +316,18 @@ fn pump_starts_thumbnails_in_queue_order() {
     // admission is a plain FIFO and no cancel predicate can name viewer work.
     let mut engine = signed_in();
     engine.step(thumbs(&[(1, 11), (2, 12), (3, 13)], 0));
-    let first = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
+    let first = started(&engine.step(Ev::Pump { backlog: 0 }));
     assert_eq!(first.len(), 3, "plain FIFO without a serial full-file gate");
     assert_eq!(first.iter().map(|s| s.1).collect::<Vec<_>>(), vec![1, 2, 3]);
     // Cancelling one id aborts only its job; the others keep running.
     let effects = engine.step(cancel(&[(2, 12)], 0));
     assert_eq!(effects, vec![Fx::Abort(first[1].0)]);
     assert!(
-        engine
-            .step(Ev::MediaFinished {
-                ticket: first[1].0,
-                current: 0
-            })
-            .is_empty(),
+        engine.step(Ev::MediaFinished { ticket: first[1].0 }).is_empty(),
         "the aborted job's answer is never delivered"
     );
     assert!(matches!(
-        engine.step(Ev::MediaFinished {
-            ticket: first[0].0,
-            current: 0
-        })[..],
+        engine.step(Ev::MediaFinished { ticket: first[0].0 })[..],
         [Fx::Deliver(Job { id: 1, .. })]
     ));
 }
@@ -392,18 +337,9 @@ fn concurrency_and_backlog_bound_started_jobs() {
     let mut engine = signed_in();
     let reqs: Vec<(i64, u64)> = (0..20).map(|id| (id, id as u64)).collect();
     engine.step(thumbs(&reqs, 0));
-    assert!(
-        started(&engine.step(Ev::Pump {
-            current: 0,
-            backlog: MAX_BACKLOG
-        }))
-        .is_empty()
-    );
-    assert_eq!(
-        started(&engine.step(Ev::Pump { current: 0, backlog: 0 })).len(),
-        MAX_ACTIVE
-    );
-    assert!(started(&engine.step(Ev::Pump { current: 0, backlog: 0 })).is_empty());
+    assert!(started(&engine.step(Ev::Pump { backlog: MAX_BACKLOG })).is_empty());
+    assert_eq!(started(&engine.step(Ev::Pump { backlog: 0 })).len(), MAX_ACTIVE);
+    assert!(started(&engine.step(Ev::Pump { backlog: 0 })).is_empty());
 }
 
 #[test]
@@ -411,7 +347,7 @@ fn sign_out_stops_everything_before_cleanup_and_late_answers_change_nothing() {
     let mut engine = signed_in();
     engine.step(Ev::SyncRequested);
     engine.step(thumbs(&[(2, 22)], 0));
-    let running = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
+    let running = started(&engine.step(Ev::Pump { backlog: 0 }));
     let effects = engine.step(Ev::SignOut);
     assert_eq!(effects[0], Fx::StopSync);
     assert_eq!(effects[1], Fx::Abort(running[0].0));
@@ -425,14 +361,7 @@ fn sign_out_stops_everything_before_cleanup_and_late_answers_change_nothing() {
         ]
     );
     assert!(engine.session().is_none());
-    assert!(
-        engine
-            .step(Ev::MediaFinished {
-                ticket: running[0].0,
-                current: 0
-            })
-            .is_empty()
-    );
+    assert!(engine.step(Ev::MediaFinished { ticket: running[0].0 }).is_empty());
     assert!(engine.step(Ev::SyncFinished { attempt: 1 }).is_empty());
     // Retrying logout while signed out still runs cleanup.
     assert_eq!(engine.step(Ev::SignOut), vec![Fx::SignedOut { session: None }]);
@@ -458,6 +387,7 @@ fn thumbnails_beyond_the_pending_bound_are_reported_not_dropped() {
             generation: 1,
             requests: (256..300).map(|id| req(id, id as u64)).collect(),
             watermark: 299,
+            owner: owner(),
         }]
     );
     // Repeats of queued ids are not rejected; the queue is still full for new ones.
@@ -467,9 +397,10 @@ fn thumbnails_beyond_the_pending_bound_are_reported_not_dropped() {
             generation: 1,
             requests: vec![req(400, 400)],
             watermark: 400,
+            owner: owner(),
         }]
     );
-    let started = started(&engine.step(Ev::Pump { current: 1, backlog: 0 }));
+    let started = started(&engine.step(Ev::Pump { backlog: 0 }));
     assert_eq!(started.len(), MAX_ACTIVE);
     assert!(
         engine.step(thumbs(&[(400, 400)], 1)).is_empty(),
@@ -502,11 +433,8 @@ fn aborted_sign_out_keeps_the_session_for_the_retry_and_blocks_work() {
 fn cache_trims_every_eight_mib_and_when_the_batch_ends() {
     let mut engine = signed_in();
     engine.step(thumbs(&[(1, 1), (2, 2)], 0));
-    let running = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
-    engine.step(Ev::MediaFinished {
-        ticket: running[0].0,
-        current: 0,
-    });
+    let running = started(&engine.step(Ev::Pump { backlog: 0 }));
+    engine.step(Ev::MediaFinished { ticket: running[0].0 });
     assert!(engine.step(Ev::Published { bytes: 1 }).is_empty());
     assert_eq!(
         engine.step(Ev::Published {
@@ -514,10 +442,7 @@ fn cache_trims_every_eight_mib_and_when_the_batch_ends() {
         }),
         vec![Fx::TrimCache]
     );
-    engine.step(Ev::MediaFinished {
-        ticket: running[1].0,
-        current: 0,
-    });
+    engine.step(Ev::MediaFinished { ticket: running[1].0 });
     assert_eq!(engine.step(Ev::Published { bytes: 0 }), vec![Fx::TrimCache]);
 }
 
@@ -529,9 +454,9 @@ fn empty_cancel_at_a_newer_generation_aborts_stale_orphans() {
     let mut engine = signed_in();
     let reqs: Vec<(i64, u64)> = (0..10).map(|id| (id, id as u64)).collect();
     engine.step(thumbs(&reqs, 0));
-    let running = started(&engine.step(Ev::Pump { current: 0, backlog: 0 }));
+    let running = started(&engine.step(Ev::Pump { backlog: 0 }));
     assert_eq!(running.len(), MAX_ACTIVE, "8 running, 2 queued");
-    let effects = engine.step(cancel_at(&[], 1, 1));
+    let effects = engine.step(cancel(&[], 1));
     let mut aborted: Vec<Ticket> = effects
         .iter()
         .filter_map(|e| match e {
@@ -544,16 +469,150 @@ fn empty_cancel_at_a_newer_generation_aborts_stale_orphans() {
     expected.sort_unstable();
     assert_eq!(aborted, expected, "every running orphan must abort: {effects:?}");
     // The two queued orphans are dropped too: nothing may start at the new generation.
-    assert!(started(&engine.step(Ev::Pump { current: 1, backlog: 0 })).is_empty());
+    assert!(started(&engine.step(Ev::Pump { backlog: 0 })).is_empty());
     for (ticket, _) in &running {
         assert!(
-            engine
-                .step(Ev::MediaFinished {
-                    ticket: *ticket,
-                    current: 1
-                })
-                .is_empty(),
+            engine.step(Ev::MediaFinished { ticket: *ticket }).is_empty(),
             "an orphaned answer must never deliver after the fence"
         );
     }
+}
+
+#[test]
+fn two_owners_sharing_one_file_keep_their_own_jobs_and_answers() {
+    // The gallery timeline and the albums overview fetch through one scheduler. When both
+    // admit the same file (an album cover that is also a timeline tile) with different
+    // attempt tokens, neither supersedes the other: each keeps its job and its answer.
+    let albums = ThumbOwner::test(2);
+    let mut engine = signed_in();
+    engine.step(thumbs(&[(1, 11)], 0));
+    engine.step(thumbs_for(albums, &[(1, 22)], 0));
+    let running = started(&engine.step(Ev::Pump { backlog: 0 }));
+    assert_eq!(running.len(), 2, "both owners' jobs run: {running:?}");
+    let mut delivered: Vec<(i64, u64, ThumbOwner)> = Vec::new();
+    for (ticket, _) in &running {
+        for effect in engine.step(Ev::MediaFinished { ticket: *ticket }) {
+            if let Fx::Deliver(job) = effect {
+                delivered.push((job.id, job.token, job.owner));
+            }
+        }
+    }
+    delivered.sort_unstable();
+    assert_eq!(
+        delivered,
+        vec![(1, 11, owner()), (1, 22, albums)],
+        "each owner gets its own answer for the shared file"
+    );
+}
+
+#[test]
+fn one_owners_fence_leaves_the_other_owners_jobs_alone() {
+    // A Clear by one consumer bumps only its own fence: the other consumer's queued and
+    // running jobs keep running and still deliver, and its next Pump starts nothing new
+    // for the fenced owner only.
+    let albums = ThumbOwner::test(2);
+    let mut engine = signed_in();
+    engine.step(thumbs(&[(1, 11)], 0));
+    engine.step(thumbs_for(albums, &[(2, 22)], 0));
+    let running = started(&engine.step(Ev::Pump { backlog: 0 }));
+    assert_eq!(running.len(), 2);
+    let gallery_ticket = running.iter().find(|(_, id)| *id == 1).expect("gallery running").0;
+    let albums_ticket = running.iter().find(|(_, id)| *id == 2).expect("albums running").0;
+    // The gallery fences to generation 1 with a fresh batch; its old job aborts.
+    let effects = engine.step(thumbs(&[(3, 33)], 1));
+    assert_eq!(effects, vec![Fx::Abort(gallery_ticket)]);
+    // The albums job is untouched: it still delivers at the old fence.
+    assert_eq!(
+        engine.step(Ev::MediaFinished { ticket: albums_ticket }),
+        vec![Fx::Deliver(Job {
+            id: 2,
+            generation: 0,
+            token: 22,
+            priority: 1,
+            owner: albums,
+        })]
+    );
+    // The gallery orphan never delivers; the fresh batch starts and delivers.
+    assert!(engine.step(Ev::MediaFinished { ticket: gallery_ticket }).is_empty());
+    let next = started(&engine.step(Ev::Pump { backlog: 0 }));
+    assert_eq!(next.iter().map(|s| s.1).collect::<Vec<_>>(), vec![3]);
+    assert_eq!(
+        engine.step(Ev::MediaFinished { ticket: next[0].0 }),
+        vec![Fx::Deliver(Job {
+            id: 3,
+            generation: 1,
+            token: 33,
+            priority: 1,
+            owner: owner(),
+        })]
+    );
+}
+
+#[test]
+fn one_owners_cancel_leaves_the_other_owners_jobs_alone() {
+    // A scroll-away cancel names one owner's attempt: the other owner's job for a
+    // different file keeps running, and even same-file jobs coexist.
+    let albums = ThumbOwner::test(2);
+    let mut engine = signed_in();
+    engine.step(thumbs(&[(1, 11)], 0));
+    engine.step(thumbs_for(albums, &[(2, 22)], 0));
+    let running = started(&engine.step(Ev::Pump { backlog: 0 }));
+    assert_eq!(running.len(), 2);
+    let gallery_ticket = running.iter().find(|(_, id)| *id == 1).expect("gallery running").0;
+    assert_eq!(engine.step(cancel(&[(1, 11)], 0)), vec![Fx::Abort(gallery_ticket)]);
+    let albums_ticket = running.iter().find(|(_, id)| *id == 2).expect("albums running").0;
+    assert_eq!(
+        engine.step(Ev::MediaFinished { ticket: albums_ticket }),
+        vec![Fx::Deliver(Job {
+            id: 2,
+            generation: 0,
+            token: 22,
+            priority: 1,
+            owner: albums,
+        })]
+    );
+    assert!(engine.step(Ev::MediaFinished { ticket: gallery_ticket }).is_empty());
+}
+
+#[test]
+fn same_attempt_across_owners_survives_one_owners_cancel() {
+    // Attempt tokens restart per consumer, so both owners can queue the same file with the
+    // same token. One owner's scroll-away cancel must drop only its own queued entry: the
+    // other owner's identical attempt keeps its job and its answer.
+    let albums = ThumbOwner::test(2);
+    let mut engine = signed_in();
+    let fillers: Vec<(i64, u64)> = (100..100 + MAX_ACTIVE as i64).map(|id| (id, id as u64)).collect();
+    engine.step(thumbs(&fillers, 0));
+    let running = started(&engine.step(Ev::Pump { backlog: 0 }));
+    assert_eq!(running.len(), MAX_ACTIVE);
+    engine.step(thumbs(&[(1, 11)], 0));
+    engine.step(thumbs_for(albums, &[(1, 11)], 0));
+    assert!(
+        engine.step(cancel(&[(1, 11)], 0)).is_empty(),
+        "no running job names the cancelled attempt"
+    );
+    // Free one lane: the albums owner's identical attempt starts and delivers.
+    let freed = running[0].0;
+    assert_eq!(
+        engine.step(Ev::MediaFinished { ticket: freed }),
+        vec![Fx::Deliver(Job {
+            id: 100,
+            generation: 0,
+            token: 100,
+            priority: 1,
+            owner: owner(),
+        })]
+    );
+    let next = started(&engine.step(Ev::Pump { backlog: 0 }));
+    assert_eq!(next.iter().map(|s| s.1).collect::<Vec<_>>(), vec![1]);
+    assert_eq!(
+        engine.step(Ev::MediaFinished { ticket: next[0].0 }),
+        vec![Fx::Deliver(Job {
+            id: 1,
+            generation: 0,
+            token: 11,
+            priority: 1,
+            owner: albums,
+        })]
+    );
 }

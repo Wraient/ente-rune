@@ -108,7 +108,7 @@ fn passkey_stalled_screen_promotes_reopen_and_checking_disables_actions() {
 #[test]
 fn two_factor_screen_matches_the_official_totp_form() {
     // `TwoFactorForm.tsx:64-106`: title/subtitle, six boxes, `Verify`, and footer
-    // links. `Lost two-factor device` stays inert until recovery (#99).
+    // links. `Lost two-factor device` starts second-factor recovery (#99).
     let mut rt = headless_scene_rt("auth-2fa");
     assert!(rt.find("auth-two-factor-screen").is_some());
     assert!(rt.find("auth-placeholder").is_none());
@@ -126,13 +126,17 @@ fn two_factor_screen_matches_the_official_totp_form() {
     assert!(rt.find("auth-lost-device").is_some());
     assert!(rt.find("auth-change-email").is_some());
 
-    let before = rt.state.auth.auth().clone();
+    // The link sends `RecoverTwoFactor(Totp)`; scene mode has no engine, so the
+    // attempt settles terminally over the still-usable TOTP form (issue #28).
     press(&mut rt, "auth-lost-device");
-    assert_eq!(
-        rt.state.auth.auth(),
-        &before,
-        "the inert lost-device link must not change the form"
-    );
+    match rt.state.auth.auth() {
+        ente_feature_auth::AuthState::Failed { return_to, .. } => assert!(matches!(
+            return_to.as_ref(),
+            ente_feature_auth::FormSnapshot::SecondFactor(opts)
+                if opts.factors.accepts_code()
+        )),
+        other => panic!("lost-device must start TOTP recovery, got {other:?}"),
+    }
 }
 
 #[test]
@@ -342,4 +346,23 @@ fn enter_on_passkey_waiting_checks_status_not_reopen() {
         ente_feature_auth::AuthState::Failed { error, .. }
         if error.kind() == ente_feature_auth::AuthErrorKind::Transient
     ));
+}
+
+#[test]
+fn passkey_only_second_factor_shows_the_passkey_recovery_link() {
+    // The passkey-only `SecondFactor` screen (Back from waiting) uses the passkey
+    // page's copy and action (`PasskeyVerificationForm.tsx:120-125`); the TOTP
+    // link would be rejected by the machine.
+    let mut rt = headless_scene_rt("auth-passkey-only");
+    let shown = texts(&rt);
+    assert!(shown.iter().any(|t| t == "Recover account"), "{shown:?}");
+    assert!(shown.iter().all(|t| t != "Lost two-factor device"), "{shown:?}");
+    press(&mut rt, "auth-lost-device");
+    match rt.state.auth.auth() {
+        ente_feature_auth::AuthState::Failed { return_to, .. } => assert!(matches!(
+            return_to.as_ref(),
+            ente_feature_auth::FormSnapshot::SecondFactor(opts) if opts.factors.passkey_target().is_some()
+        )),
+        other => panic!("the passkey recovery link must send a command, got {other:?}"),
+    }
 }

@@ -105,40 +105,6 @@ fn cache_budget_and_atomic_private_files() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn stale_thumbnail_generation_never_touches_disk_or_network() -> Result<()> {
-    let session = session::Client {
-        session: Session::new(
-            ApiConfig::new("https://test.invalid".into()),
-            7,
-            Key::generate(),
-            Key::generate(),
-            SecretKey::try_from_slice(&[4; 32])?,
-        )?,
-        thumbnails: ente_core::http::Api::new(
-            ente_core::http::Http::new()?,
-            ApiConfig::new("https://test.invalid".into()),
-        ),
-        production: false,
-        token: ente_core::crypto::SecretString::new("test-token".into()),
-    };
-    let result = media::thumbnail(
-        Arc::new(session),
-        Arc::new(Mutex::new(Store::memory()?)),
-        media::ThumbnailCache {
-            dir: PathBuf::from("/does-not-exist"),
-            gate: media::CacheGate::default(),
-            epoch: 0,
-        },
-        1,
-        1,
-        Arc::new(AtomicU64::new(2)),
-    )
-    .await?;
-    assert!(result.is_none());
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
 async fn cached_thumbnail_uses_private_disk_without_network() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut jpeg = std::io::Cursor::new(Vec::new());
@@ -169,8 +135,6 @@ async fn cached_thumbnail_uses_private_disk_without_network() -> Result<()> {
             epoch: 0,
         },
         33,
-        1,
-        Arc::new(AtomicU64::new(1)),
     )
     .await?
     .unwrap();

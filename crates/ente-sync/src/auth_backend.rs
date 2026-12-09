@@ -21,6 +21,7 @@ impl From<AccountsError> for AuthFailureKind {
             AccountsError::IncorrectTotp => Self::IncorrectTotp,
             AccountsError::TotpRateLimited => Self::TotpRateLimited,
             AccountsError::IncorrectRecoveryKey | AccountsError::MalformedRecoveryKey => Self::IncorrectRecoveryKey,
+            AccountsError::TwoFactorRecoveryNotConfigured => Self::TwoFactorRecoveryNotConfigured,
             AccountsError::SrpSessionExpired
             | AccountsError::SecondFactorSessionExpired
             | AccountsError::SessionInvalid => Self::SessionExpired,
@@ -96,7 +97,10 @@ async fn execute_typed(client: &AccountsClient, session: FlowState, command: Aut
             }
             return match flow.send_recovery_ott(client).await? {
                 LoginStep::EmailCode => Ok(Output::Answer(Answer::Challenge(AuthState::EmailCode, flow))),
-                LoginStep::Password | LoginStep::SecondFactor { .. } | LoginStep::Complete(_) => {
+                LoginStep::Password
+                | LoginStep::SecondFactor { .. }
+                | LoginStep::SecondFactorRecovery
+                | LoginStep::Complete(_) => {
                     // reason: `send_recovery_ott` only ever yields `EmailCode`;
                     // any other step is a protocol violation, never a code submit.
                     Err(AuthFailureKind::Other)
@@ -106,17 +110,53 @@ async fn execute_typed(client: &AccountsClient, session: FlowState, command: Aut
         AuthCommand::Recovery(key) => {
             // Official `recover.tsx:60-78`: the recovery key decrypts the held
             // response locally; any failure is the field error, never a page.
+            // Second-factor recovery shares the command but holds the envelope
+            // from `GET /users/two-factor/recover` instead
+            // (`two-factor/recover.tsx:66-140`).
             let mut flow = flow.ok_or(AuthFailureKind::Other)?;
+            if flow.two_factor_recovery_pending() {
+                return match flow.finish_two_factor_recovery(client, &key).await? {
+                    LoginStep::Complete(account) => Ok(Output::Commit(account)),
+                    // The email-OTT path holds no KEK, so removal continues at the
+                    // password step (`two-factor/recover.tsx:110` → `/credentials`).
+                    LoginStep::Password => Ok(Output::Answer(Answer::Challenge(AuthState::Password, flow))),
+                    // reason: the key leg either unlocks or defers to the password
+                    // step; anything else would strand the recovery form busy.
+                    LoginStep::EmailCode | LoginStep::SecondFactor { .. } | LoginStep::SecondFactorRecovery => {
+                        Err(AuthFailureKind::Other)
+                    }
+                };
+            }
             return match flow.recover_with_key(&key)? {
                 LoginStep::Complete(account) => Ok(Output::Commit(account)),
-                LoginStep::EmailCode | LoginStep::Password | LoginStep::SecondFactor { .. } => {
+                LoginStep::EmailCode
+                | LoginStep::Password
+                | LoginStep::SecondFactor { .. }
+                | LoginStep::SecondFactorRecovery => {
                     // reason: `recover_with_key` only ever completes; anything
                     // else would leave the recovery form busy with no answer.
                     Err(AuthFailureKind::Other)
                 }
             };
         }
-        AuthCommand::StartTwoFactorRecovery | AuthCommand::Logout => {
+        AuthCommand::StartTwoFactorRecovery(kind) => {
+            // Official `two-factor/recover.tsx:64-90` / `passkeys/recover.tsx`:
+            // fetch the recovery envelope for the active challenge's session.
+            let mut flow = flow.ok_or(AuthFailureKind::Other)?;
+            return match flow.start_two_factor_recovery(client, vendor_kind(kind)).await? {
+                LoginStep::SecondFactorRecovery => Ok(Output::Answer(Answer::Challenge(
+                    AuthState::TwoFactorRecoveryReady { kind },
+                    flow,
+                ))),
+                // reason: the start only fetches an envelope; any other step would
+                // be a protocol violation reported as a terminal failure.
+                LoginStep::EmailCode
+                | LoginStep::Password
+                | LoginStep::SecondFactor { .. }
+                | LoginStep::Complete(_) => Err(AuthFailureKind::Other),
+            };
+        }
+        AuthCommand::Logout => {
             return Ok(Output::Answer(Answer::Outcome(AuthOutcome::Unsupported)));
         }
     };
@@ -129,8 +169,18 @@ async fn execute_typed(client: &AccountsClient, session: FlowState, command: Aut
         Some(LoginStep::SecondFactor { totp, passkey }) => {
             second_factor(totp, passkey, || flow.passkey_url(client, "ente://app/passkeys/finish"))
         }
+        // reason: every command that can yield this step returns above; reaching
+        // it here is a protocol violation, not a screen.
+        Some(LoginStep::SecondFactorRecovery) => return Err(AuthFailureKind::Other),
     };
     Ok(Output::Answer(Answer::Challenge(state, flow)))
+}
+
+fn vendor_kind(kind: crate::auth::TwoFactorType) -> ente_accounts::models::TwoFactorType {
+    match kind {
+        crate::auth::TwoFactorType::Totp => ente_accounts::models::TwoFactorType::Totp,
+        crate::auth::TwoFactorType::Passkey => ente_accounts::models::TwoFactorType::Passkey,
+    }
 }
 
 fn second_factor(totp: bool, passkey: bool, url: impl FnOnce() -> ente_accounts::Result<String>) -> AuthState {

@@ -3,7 +3,7 @@
 use ente_ui::tokens::auth::{AuthPalette, space as aspace, type_ as atype};
 use rune::{El, Tx, col, row, text};
 
-use crate::machine::{AuthEvent, AuthState, FormSnapshot};
+use crate::machine::{AuthEvent, AuthState, FormSnapshot, TwoFactorKind};
 use crate::view::{CodeValidity, LoginView, ServerError};
 use crate::widgets::{error_message, header, primary_button, secondary_button, text_link};
 
@@ -39,6 +39,15 @@ pub(super) fn second_factor_screen<S: 'static>(
     };
     let accepts_code = opts.is_none_or(|o| o.factors.accepts_code());
     let has_passkey = opts.is_some_and(|o| o.factors.passkey_target().is_some());
+    // Official recovery link per factor: the TOTP page routes to `/two-factor/recover`
+    // (`TwoFactorForm.tsx:93-99`), the passkey page to the passkey recovery page
+    // (`PasskeyVerificationForm.tsx:120-125`). A passkey-only `SecondFactor` is the
+    // `Go back` destination from the waiting screen, so it needs its own link.
+    let recovery = match opts {
+        Some(o) if o.factors.accepts_code() => Some(("Lost two-factor device", TwoFactorKind::Totp)),
+        Some(o) if o.factors.passkey_target().is_some() => Some(("Recover account", TwoFactorKind::Passkey)),
+        Some(_) | None => None,
+    };
     // reason: the error persists until the next edit, like formik's `setFieldValue`;
     // an incomplete `Enter` arms the inline `Required` (`TwoFactorForm.tsx:28-32`).
     let error = match mode.failed() {
@@ -107,15 +116,26 @@ pub(super) fn second_factor_screen<S: 'static>(
         row()
             .gap(16.0)
             .justify_between()
-            // reason: 2FA recovery lands later; inert until then (`TwoFactorForm.tsx:93-99`).
-            .child(text_link(
-                ap,
-                "auth-lost-device",
-                "Lost two-factor device",
-                false,
-                false,
-                |_: &mut S, _: &mut Tx| {},
-            ))
+            .child(match recovery {
+                Some((label, kind)) => text_link(
+                    ap,
+                    "auth-lost-device",
+                    label,
+                    !busy,
+                    false,
+                    recovery_press(lens_mut, kind),
+                ),
+                // reason: every second-factor state carries its factors; this only
+                // covers a defensive `None`, keeping the footer row's geometry.
+                None => text_link(
+                    ap,
+                    "auth-lost-device",
+                    "Lost two-factor device",
+                    false,
+                    false,
+                    |_: &mut S, _: &mut Tx| {},
+                ),
+            })
             .child(text_link(
                 ap,
                 "auth-change-email",
@@ -126,6 +146,18 @@ pub(super) fn second_factor_screen<S: 'static>(
             )),
     );
     body.child(footer)
+}
+
+/// A factor's recovery link: `RecoverTwoFactor(kind)`, chained after `Retry`
+/// when it sits under a failed form so one click opens recovery.
+fn recovery_press<S: 'static>(
+    lens_mut: fn(&mut S) -> &mut LoginView,
+    kind: TwoFactorKind,
+) -> impl Fn(&mut S, &mut Tx) + 'static {
+    move |s: &mut S, tx: &mut Tx| {
+        let events = super::passkey::press_events(s, lens_mut, AuthEvent::RecoverTwoFactor(kind));
+        run(s, lens_mut, events, tx);
+    }
 }
 
 fn open_passkey_press<S: 'static>(lens_mut: fn(&mut S) -> &mut LoginView) -> impl Fn(&mut S, &mut Tx) + 'static {

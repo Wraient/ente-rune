@@ -1,8 +1,8 @@
 # S3 auth flow design: login / sign-out UI
 
 Status: machine, first-factor screens, interactive login wiring, TOTP second factor,
-passkey second factor and account recovery implemented (slices B1, 98a, 98b, 99a);
-2FA recovery pending. Owner:
+passkey second factor, account recovery and second-factor recovery implemented
+(slices B1, 98a, 98b, 99). Owner:
 `features/ente-feature-auth`.
 Reference rev: ente `82415ed` (`82415edd33928745d9b0ac1b2eccbe6755d7ee7d`,
 matching `vendor/ente/VENDOR.md`), verified directly against the official
@@ -173,8 +173,8 @@ Engine changes (the original plan below is kept for history; the landed contract
 3. **Recovery + Passkey + Resend commands** — `PollPasskey` and the `ente://` redirect
    landed in #32 by keeping the vendored `LoginFlow` and its recorded snapshot patch
    (`VENDOR.md`), not by a second runner over `ente_accounts` pub APIs. `Resend` is
-   implemented, as is account recovery (#99); 2FA recovery and tagged logout still
-   return `Unsupported` and remain later slices (#28).
+   implemented, as are account recovery and second-factor recovery (#99); tagged logout
+   still returns `Unsupported` and remains a later slice (#28).
 
 ### 2.1 `LoginFlow` + `lifecycle` → UI machine map (`AGENTS.md` "Upstream machines")
 
@@ -193,7 +193,7 @@ Upstream: `vendor/ente/accounts/src/login.rs:13-231` and
 | `verify_totp` (`login.rs:91-97`) → `Complete` | `SecondFactor --SubmitCode--> Busy --EngineAuthChanged(SignedIn)--> SignedIn` | `IncorrectTotp` (`error.rs:77`) |
 | `passkey_url` + `poll_passkey` + deep link (`login.rs:112-143`, `PasskeyVerificationForm.tsx`) | `SecondFactor --OpenPasskey--> PasskeyWaiting --CheckPasskeyStatus--> Checking --EnginePasskeyPending / SignedIn--> Stalled / SignedIn`; `PasskeyDeepLinkArrived` → `Busy` → `SignedIn` | No 2s background polling timer (§1.2) |
 | Account recovery (`recover.tsx:42-78`, `login::recover_account`, `login.rs:208-231`) | `Password --RecoverAccount--> Busy`: if `AuthResponse` already held (`Password(Some)`), → `Recovery(Account)`; if `Password(None)` (SRP), sends login OTT → `EmailCode(AccountRecovery)` → (optional 2FA) → `Recovery(Account)` → `Busy` → `SignedIn` | Solves missing `AuthResponse` on SRP path |
-| 2FA recovery (`two-factor/recover.tsx:66-140`, `passkeys/recover.tsx`, `lifecycle::recover_two_factor`, `lifecycle.rs:227-251`) | `SecondFactor` / `PasskeyWaiting` `--RecoverTwoFactor(Totp or Passkey)--> Busy --EngineTwoFactorRecoveryReady--> Recovery(TwoFactor) --SubmitRecovery--> Busy` → `SignedIn` (if KEK held), `Recovery(Account)` (if in `AccountRecovery` flow), or `Password` (if came via `EmailCode`) | `TwoFactorRecoveryNotConfigured` → contact-support error back to `SecondFactor`/`PasskeyWaiting` |
+| 2FA recovery (`two-factor/recover.tsx:66-140`, `passkeys/recover.tsx`, `lifecycle::recover_two_factor`, `lifecycle.rs:227-251`) | `SecondFactor` / `PasskeyWaiting` `--RecoverTwoFactor(Totp or Passkey)--> Busy --EngineTwoFactorRecoveryReady--> Recovery(TwoFactor) --SubmitRecovery--> Busy` → `SignedIn` (if KEK held), `Recovery(Account)` (if in `AccountRecovery` flow), or `Password` (if came via `EmailCode`) | The engine retains the original challenge beside the envelope, so `Back` (`recover.tsx:81`) can still complete it; `TwoFactorRecoveryNotConfigured` shows its contact copy over the second-factor form |
 | `Complete(account)` → `vault.save` (`runner.rs:315-346`) | `Busy --EngineAuthChanged(SignedIn)--> SignedIn`; save fail → `Failed(SaveFailed, Email)` | Save failure never resumes a partial session |
 
 Deliberate UI additions over `LoginFlow`: `Booting` (anti-flash resume), `Email` entry
@@ -204,9 +204,9 @@ dialog), `SigningOutConfirm` / `SigningOutInProgress` / `SignOutNotAdmitted` /
 
 ### 2.2 App wiring (slice 1: login end to end)
 
-Landed in `apps/desktop` with small `ente-sync` and feature additions; 2FA
-recovery, passkey UI and tagged logout remain later slices (account recovery
-landed in #99).
+Landed in `apps/desktop` with small `ente-sync` and feature additions; passkey
+UI landed in 98b, account recovery and second-factor recovery in #99, and tagged
+logout remains a later slice.
 
 - **Boot (`apps/desktop/src/boot.rs`).** `BootState::{Starting, FirstFrame, Launching,
   Resuming(Engine), Ready(Engine), Failed(Engine), Unavailable, Fixture}` and a total
@@ -272,12 +272,11 @@ landed in #99).
   `"Confirm it’s you with the second factor you set up."`, `"Login with TOTP"` /
   `"Login with passkey"`) — an intentional difference recorded in
   `docs/parity/ledger.md` (both factors remain one press apart, no modal first).
-  `Lost two-factor device` is drawn inert because 2FA recovery is a later slice.
-  2FA recovery and tagged logout wiring remain later slices (#99 ships account
-  recovery only). The 2FA-recovery screens are placeholders with no control
-  that emits their effects, so those effects are explicit no-ops in
-  `effects.rs`: the shell answers the attempt terminally as `Unsupported`
-  instead of leaving the form `Busy`.
+  `Lost two-factor device` opens second-factor recovery (`TwoFactorForm.tsx:93-99`
+  → `/two-factor/recover`); `RecoverTwoFactor(Totp)` fetches the recovery envelope
+  for the TOTP session, the key form decrypts it locally, and removal continues at
+  the password step or signs in with a held KEK. Tagged logout remains a later
+  slice (#28).
 - **Logout (slice B2).** The signed-in navigation rail exposes the official red **Logout**
   row; it opens a centered confirmation dialog (`"Are you sure you want to logout?"`,
   Cancel / Logout). Confirming enters a non-cancelable `"Logging out…"` dialog and sends
@@ -726,7 +725,7 @@ copy, `is_retryable()`):
 | `Http` transport (`:8`) | `"Couldn't connect. Check your connection and try again."` | yes | `Failed` → `return_to` |
 | `MissingKeyAttributes`, `InvalidKeyAttributes`, `Protocol`, `Decode`, `Serialization`, `Crypto`, `Srp`, `MissingField`, `InvalidInput`, `SessionIdsUnsupported`, unexpected API status | `"Something went wrong, please try again"` (detail logged without secrets) | yes | `Failed` → `return_to` (user may `Retry` or `Restart`) |
 | Save session failure (`runner.rs:341-344`) | `"Could not save the session. Nothing was kept; please try again."` | no (restart-only) | `Failed` → `Email(empty)` |
-| `AuthOutcome::Unsupported` (2FA recovery and tagged passkey commands in this slice; #28 — account recovery is wired since #99) | `"This sign-in option isn't available yet. Try signing in another way."` | no (terminal) | `Failed` over the form (`Back` starts over) |
+| `AuthOutcome::Unsupported` (tagged logout in this slice; #28 — account and second-factor recovery are wired since #99) | `"This sign-in option isn't available yet. Try signing in another way."` | no (terminal) | `Failed` over the form (`Back` starts over) |
 | Fatal engine failure (the worker exited — vault/replica open at boot via `Vault::new` `?` at `runner.rs:80-84`, `Store::open` `?` at `runner.rs:143-144`, `resume()` `?` at `runner.rs:93`, or any later `runner.command(command).await?` at `runner.rs:124` — reported as `Event::Error { operation: Engine }` before the thread ends at `lib.rs:337-356`) | `"The background engine isn't running. Try again to restart it."` | no (terminal: restart-only) | `BootFailed` from any state (only `Restart` → `Booting` + `RestartEngine`) |
 
 Expiry (`SrpSessionExpired`, `SecondFactorSessionExpired`, `SessionInvalid`) errors end

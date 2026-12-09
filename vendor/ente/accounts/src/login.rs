@@ -6,14 +6,21 @@ use ente_core::{
 use crate::{
     AccountSecrets, AccountsClient, AuthenticatedAccount, Error, Result,
     auth::{self, KeyAttributes, SrpAttributes, derive_kek, get_recovery_key, payload},
-    models::AuthResponse,
+    models::{AuthResponse, TwoFactorRecoveryResponse, TwoFactorType},
     security,
 };
 
 pub enum LoginStep {
     EmailCode,
     Password,
-    SecondFactor { totp: bool, passkey: bool },
+    SecondFactor {
+        totp: bool,
+        passkey: bool,
+    },
+    /// `GET /users/two-factor/recover` answered for the active challenge; the
+    /// recovery key leg submits into the same flow
+    /// (`web/packages/accounts/pages/two-factor/recover.tsx:64-141`).
+    SecondFactorRecovery,
     Complete(Box<AuthenticatedAccount>),
 }
 
@@ -22,6 +29,16 @@ enum State {
     Password(Option<AuthResponse>),
     SecondFactor {
         response: AuthResponse,
+        kek: Option<SecretVec>,
+    },
+    /// Second-factor recovery: the envelope from `GET /users/two-factor/recover`
+    /// plus the original challenge, kept until the key leg. The challenge stays
+    /// valid while recovering, so `Go back` can still complete it.
+    SecondFactorRecovery {
+        response: AuthResponse,
+        kind: TwoFactorType,
+        session_id: String,
+        recovery: TwoFactorRecoveryResponse,
         kek: Option<SecretVec>,
     },
     Complete,
@@ -42,6 +59,19 @@ impl LoginFlow {
             State::Password(response) => State::Password(response.clone()),
             State::SecondFactor { response, kek } => State::SecondFactor {
                 response: response.clone(),
+                kek: kek.as_ref().map(|key| SecretVec::new(key.to_vec())),
+            },
+            State::SecondFactorRecovery {
+                response,
+                kind,
+                session_id,
+                recovery,
+                kek,
+            } => State::SecondFactorRecovery {
+                response: response.clone(),
+                kind: *kind,
+                session_id: session_id.clone(),
+                recovery: recovery.clone(),
                 kek: kek.as_ref().map(|key| SecretVec::new(key.to_vec())),
             },
             State::Complete => State::Complete,
@@ -142,7 +172,7 @@ impl LoginFlow {
     pub async fn submit_code(&mut self, client: &AccountsClient, code: &str) -> Result<LoginStep> {
         let (response, kek) = match &self.state {
             State::EmailCode => (client.verify_email(&self.email, code, None).await?, None),
-            State::SecondFactor { response, kek } => {
+            State::SecondFactor { response, kek } | State::SecondFactorRecovery { response, kek, .. } => {
                 let id = response
                     .get_two_factor_session_id()
                     .ok_or_else(|| Error::InvalidInput("Authenticator code is not expected".into()))?;
@@ -190,7 +220,9 @@ impl LoginFlow {
             return Ok(None);
         };
         let kek = match &self.state {
-            State::SecondFactor { kek, .. } => kek.as_ref().map(|key| SecretVec::new(key.to_vec())),
+            State::SecondFactor { kek, .. } | State::SecondFactorRecovery { kek, .. } => {
+                kek.as_ref().map(|key| SecretVec::new(key.to_vec()))
+            }
             _ => None,
         };
         self.advance(verified, kek).map(Some)
@@ -198,9 +230,76 @@ impl LoginFlow {
 
     fn passkey_response(&self) -> Result<&AuthResponse> {
         match &self.state {
-            State::SecondFactor { response, .. } if response.is_passkey_required() => Ok(response),
+            State::SecondFactor { response, .. } | State::SecondFactorRecovery { response, .. }
+                if response.is_passkey_required() =>
+            {
+                Ok(response)
+            }
             _ => Err(Error::InvalidInput("Passkey is not expected".into())),
         }
+    }
+
+    /// Whether the flow holds the envelope from `GET /users/two-factor/recover`
+    /// (`two-factor/recover.tsx:64-90`), so the next `Recovery` submits the key leg.
+    pub fn two_factor_recovery_pending(&self) -> bool {
+        matches!(self.state, State::SecondFactorRecovery { .. })
+    }
+
+    /// Fetch the recovery envelope for the active second-factor challenge
+    /// (`web/packages/accounts/pages/two-factor/recover.tsx:64-90`,
+    /// `passkeys/recover.tsx:1-5`). The flow keeps the challenge session and
+    /// any KEK it already held, so the key leg finishes without re-authenticating.
+    pub async fn start_two_factor_recovery(
+        &mut self,
+        client: &AccountsClient,
+        kind: TwoFactorType,
+    ) -> Result<LoginStep> {
+        let (response, kek) = match &self.state {
+            State::SecondFactor { response, kek } => (response, kek),
+            // `Go back` leaves the challenge usable; starting recovery again
+            // reuses that same challenge (`recover.tsx` `router.back`).
+            State::SecondFactorRecovery { response, kek, .. } => (response, kek),
+            _ => return Err(Error::InvalidInput("Second factor recovery is not expected".into())),
+        };
+        let session_id = match kind {
+            TwoFactorType::Totp => response.get_two_factor_session_id().cloned(),
+            TwoFactorType::Passkey => response.passkey_session_id.clone().filter(|id| !id.is_empty()),
+        };
+        let session_id = session_id.ok_or_else(|| Error::InvalidInput("Second factor session is not held".into()))?;
+        let recovery = client.get_two_factor_recovery(&session_id, kind).await?;
+        let kek = kek.as_ref().map(|key| SecretVec::new(key.to_vec()));
+        self.state = State::SecondFactorRecovery {
+            response: response.clone(),
+            kind,
+            session_id,
+            recovery,
+            kek,
+        };
+        Ok(LoginStep::SecondFactorRecovery)
+    }
+
+    /// Decrypt the held envelope with the recovery key, remove the factor and
+    /// continue like a verified code: the SRP path unlocks with its KEK, the
+    /// email-OTT path stores the returned response for the password step
+    /// (`two-factor/recover.tsx:103-124` routes to `/credentials`).
+    pub async fn finish_two_factor_recovery(
+        &mut self,
+        client: &AccountsClient,
+        recovery_key: &str,
+    ) -> Result<LoginStep> {
+        let State::SecondFactorRecovery {
+            kind,
+            session_id,
+            recovery,
+            kek,
+            ..
+        } = &self.state
+        else {
+            return Err(Error::InvalidInput("Second factor recovery is not expected".into()));
+        };
+        let verified = crate::lifecycle::recover_two_factor(client, *kind, session_id, recovery, recovery_key).await?;
+        let kek = kek.as_ref().map(|key| SecretVec::new(key.to_vec()));
+        self.advance(verified.into(), kek)
     }
 
     fn advance(&mut self, response: AuthResponse, kek: Option<SecretVec>) -> Result<LoginStep> {

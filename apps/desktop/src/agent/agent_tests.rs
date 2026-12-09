@@ -151,6 +151,141 @@ fn wait_timeout_reports_a_diagnostic() {
     assert!(error.contains("state"), "no state dump: {reply}");
 }
 
+/// `wait idle` must not pass while gallery tiles are still loading (#148):
+/// frame quiet and a stable tree both hold while engine thumbnail fetches
+/// are in flight (a decode submit changes no visible state and pixels are
+/// not in the tree), so the verdict also requires snapshot readiness.
+#[test]
+fn idle_waits_for_in_flight_thumbnails() {
+    use ente_feature_gallery::machine::{GalleryEvent, TileState};
+    use ente_sync::Event as EngineEvent;
+
+    let (mut driver, _dir) = session(None);
+    // Drain the engine's startup answer first: left queued, it would clear
+    // the staged gallery mid-wait (AuthChanged outside SignedIn clears tiles).
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": {"key": "auth-email-screen"}, "timeout_ms": 60_000}),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
+    );
+    let files: Vec<ente_store::File> = (1..=8)
+        .map(|id| ente_store::File {
+            id,
+            title: format!("{id}.jpg"),
+            creation_time: 1_764_590_400_000_000 - id * 1_000,
+            kind: "image".into(),
+            width: None,
+            height: None,
+            visibility: "visible".into(),
+        })
+        .collect();
+    // Stage a signed-in, measured gallery whose visible tiles are admitted
+    // (Requested) with no engine answers behind them: stepping the model
+    // only keeps every effect unrun, so nothing can complete or fail.
+    driver.update_for_test(|s| {
+        s.auth = ente_feature_auth::LoginView::new(ente_feature_auth::AuthState::SignedIn(
+            ente_feature_auth::SignedInSession {
+                user_id: 1,
+                resumed: true,
+                storage: None,
+            },
+        ));
+        let m = &mut s.gallery.model;
+        let signed_in = || {
+            GalleryEvent::Engine(EngineEvent::AuthChanged(ente_sync::auth::AuthState::SignedIn {
+                user_id: 1,
+                resumed: true,
+            }))
+        };
+        for event in [
+            GalleryEvent::Resized {
+                width: 1024.0,
+                scale: 1.0,
+            },
+            signed_in(),
+            GalleryEvent::Engine(EngineEvent::Timeline(files.clone())),
+            GalleryEvent::VisibleRows(0..3),
+            GalleryEvent::Engine(EngineEvent::SyncDone(ente_store::Counts {
+                collections: 1,
+                files: 8,
+                trash: 0,
+            })),
+            GalleryEvent::Engine(EngineEvent::Timeline(files)),
+        ] {
+            let _ = ente_feature_gallery::machine::step(m, event);
+        }
+    });
+    let mut loading = 0usize;
+    driver.update_for_test(|s| loading = s.gallery.model.loading());
+    assert!(loading > 0, "staged gallery must have loading tiles, got {loading}");
+
+    // Quiet frames and a stable tree must not pass idle while tiles load.
+    let reply = run_fails(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 3000}),
+    );
+    assert!(
+        reply["error"].as_str().is_some_and(|e| e.contains("timed out")),
+        "idle bypassed loading tiles: {reply}"
+    );
+
+    // Answer every admitted tile through the real machine path; completions
+    // can admit ring tiles that were waiting for budget, so loop to quiescence.
+    for _ in 0..16 {
+        driver.update_for_test(|s| {
+            let m = &mut s.gallery.model;
+            let requested: Vec<(i64, u64, u64)> = m
+                .tiles
+                .iter()
+                .filter_map(|(id, t)| match t.state {
+                    TileState::Requested { generation, token, .. } => Some((*id, generation, token)),
+                    _ => None,
+                })
+                .collect();
+            for (id, generation, token) in requested {
+                let _ = ente_feature_gallery::machine::step(
+                    m,
+                    GalleryEvent::Engine(EngineEvent::ThumbnailReady {
+                        id,
+                        generation,
+                        token,
+                        jpeg: vec![1, 2, 3],
+                        // The driver test steps the machine directly, bypassing the
+                        // shell's owner routing; the unallocated owner is the convention
+                        // for unlinked/machine-level driving.
+                        owner: ente_sync::ThumbOwner::default(),
+                    }),
+                );
+                let _ = ente_feature_gallery::machine::step(
+                    m,
+                    GalleryEvent::Decoded(ente_media::Decoded {
+                        id,
+                        generation,
+                        token,
+                        result: Ok(ente_media::Rgba {
+                            width: 1,
+                            height: 1,
+                            pixels: vec![0, 0, 0, 255],
+                        }),
+                    }),
+                );
+            }
+        });
+        let mut remaining = 0usize;
+        driver.update_for_test(|s| remaining = s.gallery.model.loading());
+        if remaining == 0 {
+            break;
+        }
+    }
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
+    );
+}
+
 #[test]
 fn idle_after_quiescence() {
     let (mut driver, _dir) = session(None);

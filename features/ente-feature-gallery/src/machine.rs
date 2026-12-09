@@ -249,7 +249,11 @@ pub enum GalleryEffect {
     LoadTimeline {
         offset: usize,
     },
-    Sync,
+    /// Run a diff sync; staged removals and restores are scoped to this gallery
+    /// generation, so a mid-sync Clear moves the gallery past them.
+    Sync {
+        generation: u64,
+    },
     RequestThumbnails {
         requests: Vec<TileToken>,
         generation: u64,
@@ -408,7 +412,9 @@ pub fn step(m: &mut Model, event: GalleryEvent) -> Vec<GalleryEffect> {
                 ..
             } => {
                 m.feed = FeedState::Syncing;
-                fx.push(GalleryEffect::Sync);
+                fx.push(GalleryEffect::Sync {
+                    generation: m.tiles.generation(),
+                });
                 fx.push(GalleryEffect::Rebuild);
             }
             FeedState::Failed {

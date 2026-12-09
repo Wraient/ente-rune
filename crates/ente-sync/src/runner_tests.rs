@@ -44,7 +44,7 @@ pub(super) fn signed_in_runner(dir: &std::path::Path) -> Result<Runner> {
         waker: Arc::new(|| ()),
         drained: Arc::new(tokio::sync::Notify::new()),
     };
-    let mut runner = Runner::new(config, vault, events, Arc::new(AtomicU64::new(0)), 1)?;
+    let mut runner = Runner::new(config, vault, events, 1)?;
     runner.store = Arc::new(Mutex::new(replica_with_file(33)?));
     crate::enter_owner_cache(&runner.config.cache_dir, &replica_owner(ORIGIN, 7))?;
     runner.scheduler = Scheduler::new(Some(client(7)?));
@@ -162,13 +162,13 @@ async fn cancelled_thumbnail_write_counts_toward_byte_budget() -> Result<()> {
         ],
         priority: 1,
         generation: 1,
-        current: 1,
+        owner: crate::ThumbOwner::test(1),
     });
     // The effects are deliberately not performed: no job runs, two stay active so the
     // batch is not idle and only counted bytes can trigger the trim below.
     let ticket = runner
         .scheduler
-        .step(EngineEvent::Pump { current: 1, backlog: 0 })
+        .step(EngineEvent::Pump { backlog: 0 })
         .into_iter()
         .find_map(|e| match e {
             EngineEffect::StartMedia { ticket, .. } => Some(ticket),
@@ -195,7 +195,6 @@ async fn cancelled_thumbnail_write_counts_toward_byte_budget() -> Result<()> {
     // detached write, then prove the trim it triggers through a loud failure.
     runner.gate.write(epoch, &cache.join("11.jpg"), &bytes)?;
     std::fs::remove_dir_all(cache)?;
-    runner.generation.store(2, Ordering::Release); // the UI moved on mid-write
     let id = runner.media.spawn(std::future::pending()).id();
     runner
         .media_finished(Ok((
@@ -225,24 +224,20 @@ async fn failed_thumbnail_reports_its_id_and_generation() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut runner = signed_in_runner(dir.path())?;
     // File 33's stored envelope ("{}") cannot be opened, so the fetch fails offline.
-    runner.generation.store(4, Ordering::Release);
     tokio::time::timeout(
         Duration::from_secs(5),
         runner.apply(EngineEvent::Thumbnails {
             requests: vec![crate::ThumbRequest { id: 33, token: 330 }],
             priority: 1,
             generation: 4,
-            current: 4,
+            owner: crate::ThumbOwner::test(1),
         }),
     )
     .await
     .expect("thumbnail request applied");
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        runner.apply(EngineEvent::Pump { current: 4, backlog: 0 }),
-    )
-    .await
-    .expect("pump started the thumbnail job");
+    tokio::time::timeout(Duration::from_secs(5), runner.apply(EngineEvent::Pump { backlog: 0 }))
+        .await
+        .expect("pump started the thumbnail job");
     let done = tokio::time::timeout(Duration::from_secs(5), runner.media.join_next_with_id())
         .await
         .expect("thumbnail job finished")
@@ -286,7 +281,7 @@ async fn resume_reports_storage_after_sign_in() -> Result<()> {
         waker: Arc::new(|| ()),
         drained: Arc::new(tokio::sync::Notify::new()),
     };
-    let mut runner = Runner::new(config, vault, events, Arc::new(AtomicU64::new(0)), 1)?;
+    let mut runner = Runner::new(config, vault, events, 1)?;
     tokio::time::timeout(std::time::Duration::from_secs(5), runner.resume())
         .await
         .expect("resume finished")?;
@@ -333,7 +328,7 @@ fn fenced_runner(dir: &std::path::Path, reason: FenceReason) -> Result<Runner> {
         waker: Arc::new(|| ()),
         drained: Arc::new(tokio::sync::Notify::new()),
     };
-    Runner::new(config, vault, events, Arc::new(AtomicU64::new(0)), 1)
+    Runner::new(config, vault, events, 1)
 }
 
 /// CodeRabbit review 6185893793: a failed save's fence must not make an ordinary login
@@ -457,7 +452,7 @@ async fn resume_removes_the_fence_on_a_blocking_thread() -> Result<()> {
         waker: Arc::new(|| ()),
         drained: Arc::new(tokio::sync::Notify::new()),
     };
-    let mut runner = Runner::new(config, vault, events, Arc::new(AtomicU64::new(0)), 1)?;
+    let mut runner = Runner::new(config, vault, events, 1)?;
     let runtime_thread = std::thread::current().id();
     runner.vault.clear_fence_threads();
     tokio::time::timeout(Duration::from_secs(5), runner.resume())
@@ -568,18 +563,11 @@ async fn viewer_initialization_failure_child() -> Result<()> {
         waker: Arc::new(|| {}),
         drained: Arc::new(tokio::sync::Notify::new()),
     };
-    let mut runner = Runner::new_with_viewer(
-        config,
-        vault.clone(),
-        events,
-        Arc::new(AtomicU64::new(0)),
-        1,
-        |events, clock| {
-            crate::viewer::ViewerRunner::with_lane(events, clock, |_| {
-                Err(std::io::Error::other("fixture worker initialization failure"))
-            })
-        },
-    )?;
+    let mut runner = Runner::new_with_viewer(config, vault.clone(), events, 1, |events, clock| {
+        crate::viewer::ViewerRunner::with_lane(events, clock, |_| {
+            Err(std::io::Error::other("fixture worker initialization failure"))
+        })
+    })?;
     runner.store = Arc::new(Mutex::new(replica_with_file(33)?));
     runner.resume().await?;
     assert_eq!(runner.auth, AuthState::SignedOut);
@@ -704,3 +692,71 @@ fn a_full_feature_lane_and_a_pending_auth_command_leave_a_worker_for_logout() ->
 
 #[path = "auth_runner_recovery_tests.rs"]
 mod auth_recovery_tests;
+
+#[tokio::test(flavor = "current_thread")]
+async fn logout_then_login_serves_thumbnails_at_the_new_generation() -> Result<()> {
+    // Regression pin for the frozen global thumbnail fence: after a sign-out Clear
+    // fences to generation 1, the next session's fetches must still be served — the
+    // media lane used to compare every job against an atomic nobody stored to anymore,
+    // so every post-login thumbnail failed as "not available", cached ones included.
+    // This drives the real scheduler, the real media worker (disk-cache hit, no
+    // network) and the real publish path: no faked answers anywhere.
+    use std::time::Duration;
+    let dir = tempfile::tempdir()?;
+    let mut runner = signed_in_runner(dir.path())?;
+    let owner = crate::ThumbOwner::test(1);
+    let cached = b"cached-cover-bytes".to_vec();
+    std::fs::write(runner.cache_of(7)?.join("33.jpg"), &cached)?;
+    let fetch = |id, token, generation| EngineEvent::Thumbnails {
+        requests: vec![crate::ThumbRequest { id, token }],
+        priority: 1,
+        generation,
+        owner,
+    };
+    // First session: the cached thumbnail is served through the worker.
+    tokio::time::timeout(Duration::from_secs(5), runner.apply(fetch(33, 330, 0))).await?;
+    tokio::time::timeout(Duration::from_secs(5), runner.apply(EngineEvent::Pump { backlog: 0 })).await?;
+    let done = tokio::time::timeout(Duration::from_secs(5), runner.media.join_next_with_id())
+        .await?
+        .context("no thumbnail job started")?;
+    tokio::time::timeout(Duration::from_secs(5), runner.media_finished(done)).await?;
+    assert!(
+        drain(&runner).iter().any(|e| matches!(
+            e,
+            Event::ThumbnailReady {
+                id: 33,
+                generation: 0,
+                ..
+            }
+        )),
+        "the first session must serve the cached thumbnail"
+    );
+    // Sign out: the gallery's Clear fences the owner past its live jobs, and the
+    // session turns over. Log back in and fetch the same file at generation 1.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        runner.apply(EngineEvent::CancelThumbnails {
+            requests: vec![],
+            generation: 1,
+            owner,
+        }),
+    )
+    .await?;
+    runner.scheduler.step(EngineEvent::SignOut);
+    runner.scheduler.step(EngineEvent::SignedIn(client(7)?));
+    tokio::time::timeout(Duration::from_secs(5), runner.apply(fetch(33, 331, 1))).await?;
+    tokio::time::timeout(Duration::from_secs(5), runner.apply(EngineEvent::Pump { backlog: 0 })).await?;
+    let done = tokio::time::timeout(Duration::from_secs(5), runner.media.join_next_with_id())
+        .await?
+        .context("no post-login thumbnail job started")?;
+    tokio::time::timeout(Duration::from_secs(5), runner.media_finished(done)).await?;
+    assert!(
+        drain(&runner).iter().any(|e| matches!(
+            e,
+            Event::ThumbnailReady { id: 33, generation: 1, token: 331, jpeg, .. }
+            if jpeg == &cached
+        )),
+        "the post-login fetch must serve the same cached bytes instead of failing"
+    );
+    Ok(())
+}

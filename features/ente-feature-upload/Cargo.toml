@@ -9,7 +9,9 @@ publish.workspace = true
 
 [dependencies]
 ente-sync.workspace = true
+ente-ui.workspace = true
 ente-upload.workspace = true
+rune.workspace = true
 
 [lints]
 workspace = true
