@@ -159,6 +159,7 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
             generation,
             token,
             jpeg,
+            ..
         } => {
             step_tiles(
                 m,
@@ -181,6 +182,7 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
             requests,
             overflowed,
             watermark,
+            ..
         } => {
             step_tiles(
                 m,

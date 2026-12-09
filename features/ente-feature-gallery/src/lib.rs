@@ -53,6 +53,17 @@ pub enum Screen {
 
 pub use machine::Stats;
 
+/// The thumbnail consumer an engine answer names, if it is one: the gallery steps only
+/// its own owner's answers (see `Gallery::handle`).
+fn thumbnail_owner(event: &ente_sync::Event) -> Option<ente_sync::ThumbOwner> {
+    match event {
+        ente_sync::Event::ThumbnailReady { owner, .. }
+        | ente_sync::Event::ThumbnailFailed { owner, .. }
+        | ente_sync::Event::ThumbnailsOverloaded { owner, .. } => Some(*owner),
+        _ => None,
+    }
+}
+
 pub struct Gallery {
     pub model: Model,
     /// What the scrubber and back-to-top draw from as the list scrolls.
@@ -120,6 +131,15 @@ impl Gallery {
     /// Steps the model and runs the effects (and anything they bounce back). True when the view
     /// must run again.
     pub fn handle(&mut self, event: GalleryEvent, mut tx: Option<&mut Tx>) -> bool {
+        // Thumbnail answers carry their consumer's owner: the albums overview shares the
+        // engine queue, and its answers must not step this gallery's tiles. An unlinked
+        // gallery (fixtures, headless tests) has no owner and accepts everything it is fed.
+        if let GalleryEvent::Engine(ref engine_event) = event
+            && let Some(theirs) = thumbnail_owner(engine_event)
+            && self.services.thumb_owner().is_some_and(|mine| mine != theirs)
+        {
+            return false;
+        }
         let mut rebuild = false;
         let mut queue = vec![event];
         while let Some(event) = queue.pop() {
@@ -445,174 +465,6 @@ mod tests {
     }
 
     #[test]
-    fn burst_of_300_ready_answers_never_moves_a_visible_tile_toward_failed() {
-        use std::sync::Arc;
-
-        // Same day so all 300 items sit in 60 tile rows (62 rows total) and are visible at once.
-        let batch_files: Vec<ente_store::File> = (1..=300)
-            .map(|id| ente_store::File {
-                id,
-                title: format!("{id}.jpg"),
-                creation_time: 1_764_590_400_000_000,
-                kind: "image".into(),
-                width: None,
-                height: None,
-                visibility: "visible".into(),
-            })
-            .collect();
-        let jpeg = ente_media::synthetic::jpeg(1);
-
-        // Route Decode/DecodeGeneration/Paint through real Services + ManualDecodePool while stubbing
-        // only the network Engine's RequestThumbnails queue.
-        fn dispatch(
-            model: &mut Model,
-            services: &mut Services,
-            pending_fetches: &mut Vec<(i64, u64, u64)>,
-            event: GalleryEvent,
-        ) {
-            let mut queue = vec![event];
-            while let Some(ev) = queue.pop() {
-                let mut local = Vec::new();
-                for fx in step(model, ev) {
-                    match fx {
-                        machine::GalleryEffect::RequestThumbnails { requests, generation } => {
-                            pending_fetches.extend(requests.into_iter().map(|r| (r.id, generation, r.token)));
-                        }
-                        machine::GalleryEffect::CancelThumbnails { .. }
-                        | machine::GalleryEffect::LoadTimeline { .. }
-                        | machine::GalleryEffect::Sync => {}
-                        other => local.push(other),
-                    }
-                }
-                let (_, more) = services.run(local, model.now, None);
-                queue.extend(more);
-            }
-        }
-
-        // Listed edges are 160 px at 0.75x and 256 px at 1.25x under the 16 px
-        // budget step; only the latter's 300 x 256 px burst exceeds the pool.
-        for (scale, expect_full) in [(0.75f32, false), (1.25f32, true)] {
-            let waker: Waker = Arc::new(|| {});
-            let mut model = Model::new(Source::Engine, fixture::calendar(), Vec::new());
-            let mut services = Services::new();
-            services.set_executor_factory(|wake| Ok(ente_media::ManualDecodePool::new(512, wake)));
-            for ev in services.start(&waker) {
-                dispatch(&mut model, &mut services, &mut Vec::new(), ev);
-            }
-            let mut pending_fetches = Vec::new();
-            dispatch(
-                &mut model,
-                &mut services,
-                &mut pending_fetches,
-                GalleryEvent::Engine(EngineEvent::AuthChanged(AuthState::SignedIn {
-                    user_id: 1,
-                    resumed: true,
-                })),
-            );
-            dispatch(
-                &mut model,
-                &mut services,
-                &mut pending_fetches,
-                GalleryEvent::Engine(EngineEvent::Timeline(batch_files.clone())),
-            );
-            dispatch(
-                &mut model,
-                &mut services,
-                &mut pending_fetches,
-                GalleryEvent::Resized { width: 1063.0, scale },
-            );
-            dispatch(
-                &mut model,
-                &mut services,
-                &mut pending_fetches,
-                GalleryEvent::VisibleRows(0..62),
-            );
-
-            // Deliver all 300 ThumbnailReady answers in a burst before draining the pool.
-            let mut sent = 0usize;
-            while sent < 300 {
-                let batch = std::mem::take(&mut pending_fetches);
-                assert!(!batch.is_empty(), "stalled after {sent}/300 ready answers");
-                for (id, generation, token) in batch {
-                    dispatch(
-                        &mut model,
-                        &mut services,
-                        &mut pending_fetches,
-                        GalleryEvent::Engine(EngineEvent::ThumbnailReady {
-                            id,
-                            generation,
-                            token,
-                            jpeg: jpeg.clone(),
-                        }),
-                    );
-                    sent += 1;
-                }
-            }
-
-            let saw_backpressure = model
-                .tiles
-                .iter()
-                .any(|(_, t)| matches!(t.state, TileState::Backoff { .. } | TileState::DecodeHeld { .. }));
-            if !expect_full {
-                assert!(
-                    !saw_backpressure,
-                    "160px burst of 300 (~29 MiB) should fit in pool without backpressure"
-                );
-            } else {
-                assert!(
-                    saw_backpressure,
-                    "256px burst of 300 (75 MiB) should trigger DecodePool::Full"
-                );
-            }
-
-            for _ in 0..20 {
-                for (_, tile) in model.tiles.iter() {
-                    match &tile.state {
-                        TileState::Failed => panic!("visible tile failed after burst"),
-                        TileState::Requested { attempt, .. }
-                        | TileState::DecodeHeld { attempt, .. }
-                        | TileState::Decoding { attempt, .. }
-                        | TileState::Deferred { attempt }
-                        | TileState::Backoff { attempt, .. } => {
-                            assert_eq!(*attempt, 0, "pool backpressure incremented attempt: {:?}", tile.state);
-                        }
-                        TileState::Ready { .. } => {}
-                    }
-                }
-                services.drive_decodes();
-                assert_eq!(services.decoding(), 0);
-                for ev in services.drain() {
-                    dispatch(&mut model, &mut services, &mut pending_fetches, ev);
-                }
-                if model.loading() == 0 {
-                    break;
-                }
-                if let Some(due) = model.tiles.next_wake() {
-                    model.now = model.now.max(due);
-                    dispatch(&mut model, &mut services, &mut pending_fetches, GalleryEvent::Wake);
-                    let batch = std::mem::take(&mut pending_fetches);
-                    for (id, generation, token) in batch {
-                        dispatch(
-                            &mut model,
-                            &mut services,
-                            &mut pending_fetches,
-                            GalleryEvent::Engine(EngineEvent::ThumbnailReady {
-                                id,
-                                generation,
-                                token,
-                                jpeg: jpeg.clone(),
-                            }),
-                        );
-                    }
-                }
-            }
-
-            assert_eq!(model.tiles.ready_count(), 300, "scale={scale}");
-            assert_eq!(model.loading(), 0, "scale={scale}");
-        }
-    }
-
-    #[test]
     fn empty_cache_sync_failure_offers_retry_while_terminal_errors_do_not() {
         let spec = AppSpec {
             poll: Some(|h: &mut SyncHarness, now, tx| {
@@ -731,7 +583,6 @@ mod tests {
         assert_eq!(rt.state.gallery.screen(), Screen::Grid);
         assert!(rt.find("gallery-sync-retry").is_none());
     }
-
     #[test]
     fn manual_decoder_drives_gallery_to_settled_without_background_threads() {
         let spec = AppSpec {
@@ -797,3 +648,6 @@ mod scrubber_tests;
 
 #[cfg(test)]
 mod thumb_saturation_tests;
+
+#[cfg(test)]
+mod thumbnail_answers_tests;

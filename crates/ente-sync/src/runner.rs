@@ -107,9 +107,8 @@ pub(crate) async fn run(
     let mut runner = Runner::new(config, vault, events, generation, worker_generation)?;
     runner.resume().await?;
     loop {
-        let current = runner.generation.load(Ordering::Acquire);
         let backlog = lock(&runner.events.queue).len();
-        runner.apply(EngineEvent::Pump { current, backlog }).await;
+        runner.apply(EngineEvent::Pump { backlog }).await;
         let wake = tokio::select! {
             _ = &mut stopped => Wake::Stop,
             () = runner.events.drained.notified() => Wake::Drained,
@@ -222,7 +221,6 @@ impl Runner {
     }
 
     async fn command(&mut self, command: Command) -> Result<()> {
-        let current = self.generation.load(Ordering::Acquire);
         match command {
             Command::Query(request) => self.start_query(request),
             Command::Mutate(request) => crate::mutate::handle(&request),
@@ -253,20 +251,25 @@ impl Runner {
                 requests,
                 priority,
                 generation,
+                owner,
             } => {
                 let event = EngineEvent::Thumbnails {
                     requests,
                     priority,
                     generation,
-                    current,
+                    owner,
                 };
                 self.apply(event).await;
             }
-            Command::CancelThumbnails { requests, generation } => {
+            Command::CancelThumbnails {
+                requests,
+                generation,
+                owner,
+            } => {
                 self.apply(EngineEvent::CancelThumbnails {
                     requests,
                     generation,
-                    current,
+                    owner,
                 })
                 .await;
             }
@@ -523,12 +526,14 @@ impl Runner {
                     generation,
                     requests,
                     watermark,
+                    owner,
                 } => {
                     self.events.push(Event::ThumbnailsOverloaded {
                         generation,
                         requests,
                         overflowed: false,
                         watermark,
+                        owner,
                     });
                 }
                 EngineEffect::TrimCache => {
@@ -581,25 +586,30 @@ impl Runner {
                 (task.ticket, None)
             }
         };
-        let current = self.generation.load(Ordering::Acquire);
-        let deliver = (self
-            .scheduler
-            .step(EngineEvent::MediaFinished { ticket, current })
-            .into_iter())
-        .find_map(|effect| match effect {
-            EngineEffect::Deliver(job) => Some(job),
-            _ => None,
-        });
+        let deliver =
+            (self.scheduler.step(EngineEvent::MediaFinished { ticket }).into_iter()).find_map(|effect| match effect {
+                EngineEffect::Deliver(job) => Some(job),
+                _ => None,
+            });
         if let Some(job) = deliver {
             let failed = |message: String| Event::ThumbnailFailed {
                 id: job.id,
                 generation: job.generation,
                 token: job.token,
                 message,
+                owner: job.owner,
             };
             match result {
                 Some(Ok(Some(Payload::Thumbnail(jpeg)))) => {
-                    publish_thumbnail(&self.events, &self.store, job.id, job.generation, job.token, jpeg);
+                    publish_thumbnail(
+                        &self.events,
+                        &self.store,
+                        job.id,
+                        job.generation,
+                        job.token,
+                        job.owner,
+                        jpeg,
+                    );
                 }
                 // The UI can mark this tile failed and offer a retry.
                 Some(Err(e)) => self.events.push(failed(format!("{e:#}"))),

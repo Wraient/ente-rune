@@ -161,13 +161,13 @@ async fn cancelled_thumbnail_write_counts_toward_byte_budget() -> Result<()> {
         ],
         priority: 1,
         generation: 1,
-        current: 1,
+        owner: crate::ThumbOwner::test(1),
     });
     // The effects are deliberately not performed: no job runs, two stay active so the
     // batch is not idle and only counted bytes can trigger the trim below.
     let ticket = runner
         .scheduler
-        .step(EngineEvent::Pump { current: 1, backlog: 0 })
+        .step(EngineEvent::Pump { backlog: 0 })
         .into_iter()
         .find_map(|e| match e {
             EngineEffect::StartMedia { ticket, .. } => Some(ticket),
@@ -231,17 +231,14 @@ async fn failed_thumbnail_reports_its_id_and_generation() -> Result<()> {
             requests: vec![crate::ThumbRequest { id: 33, token: 330 }],
             priority: 1,
             generation: 4,
-            current: 4,
+            owner: crate::ThumbOwner::test(1),
         }),
     )
     .await
     .expect("thumbnail request applied");
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        runner.apply(EngineEvent::Pump { current: 4, backlog: 0 }),
-    )
-    .await
-    .expect("pump started the thumbnail job");
+    tokio::time::timeout(Duration::from_secs(5), runner.apply(EngineEvent::Pump { backlog: 0 }))
+        .await
+        .expect("pump started the thumbnail job");
     let done = tokio::time::timeout(Duration::from_secs(5), runner.media.join_next_with_id())
         .await
         .expect("thumbnail job finished")

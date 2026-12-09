@@ -20,6 +20,8 @@ mod removal;
 mod replica;
 mod runner;
 mod send_refused;
+mod thumbs;
+pub use thumbs::{ThumbOwner, ThumbRequest};
 pub mod upload_runtime;
 mod upload_source;
 mod upload_store;
@@ -59,7 +61,7 @@ use anyhow::{Context, Result};
 use auth::AuthState;
 use ente_store::{Counts, File, Store};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -123,14 +125,18 @@ pub enum Command {
         requests: Vec<ThumbRequest>,
         priority: u8,
         generation: u64,
+        /// Which feature admitted these attempts; answers echo it and fences apply
+        /// to this owner only.
+        owner: ThumbOwner,
     },
     CancelThumbnails {
         /// In-flight thumbnails to drop: one entry per dropped tile, keyed by the
         /// per-attempt token its admission minted. Retained tiles keep their fetch, so a
         /// `Rest` or scroll reversal never restarts visible downloads (issue #18). Stale
-        /// generations are still rejected by `generation`.
+        /// generations are still rejected by `generation`, scoped to `owner`.
         requests: Vec<ThumbRequest>,
         generation: u64,
+        owner: ThumbOwner,
     },
     /// CPU-bound feature work (the viewer's Fit decode) on this runtime's blocking pool (PLAN D3),
     /// one at a time on auth's worker (one more waits). A refused or never-started job is dropped.
@@ -152,15 +158,6 @@ impl BlockingJob {
         let job = self.0.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
         job();
     }
-}
-
-/// One thumbnail request: the tile plus the per-attempt token its gallery admission minted.
-/// Answers echo the token, so a drop → re-admit at the same generation can never mistake
-/// the old request's answer for the new one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ThumbRequest {
-    pub id: i64,
-    pub token: u64,
 }
 
 #[derive(Debug)]
@@ -212,6 +209,8 @@ pub enum Event {
         generation: u64,
         token: u64,
         jpeg: Vec<u8>,
+        /// The consumer that requested this attempt; each feature matches only its own.
+        owner: ThumbOwner,
     },
     /// This requested thumbnail could not be fetched or decrypted; requesting it again retries.
     ThumbnailFailed {
@@ -219,6 +218,8 @@ pub enum Event {
         generation: u64,
         token: u64,
         message: String,
+        /// The consumer that requested this attempt; each feature matches only its own.
+        owner: ThumbOwner,
     },
     /// These requested thumbnails were not queued because 256 thumbnails are already pending;
     /// nothing is dropped silently. Request them again once earlier ones arrive. Undrained
@@ -233,6 +234,8 @@ pub enum Event {
         requests: Vec<ThumbRequest>,
         overflowed: bool,
         watermark: u64,
+        /// The consumer whose batch was rejected; notices never merge across owners.
+        owner: ThumbOwner,
     },
     Error {
         operation: Operation,
@@ -342,10 +345,14 @@ fn wake(waker: &Arc<dyn Fn() + Send + Sync>) {
 struct EngineCore {
     commands: mpsc::Sender<Command>,
     events: Events,
-    generation: Arc<AtomicU64>,
     worker_generation: u64,
     /// Hands out one [`QueryOwner`] per consumer; answers echo it.
     query_owners: AtomicU64,
+    /// Hands out one [`ThumbOwner`] per thumbnail consumer (gallery, albums); answers echo it.
+    thumb_owners: AtomicU64,
+    /// Per-owner thumbnail generation fence: a fence by one consumer never moves another's.
+    /// `send` raises the sender's entry; `drain_events` drops answers below it.
+    thumb_generations: Mutex<HashMap<ThumbOwner, u64>>,
     /// Live/queued/reserved viewer plaintext files admitted through this handle.
     viewer_plaintext_bound: usize,
 }
@@ -365,6 +372,20 @@ impl EngineHandle {
     /// from different consumers stay distinguishable. Tickets are unique within an owner.
     pub fn query_owner(&self) -> QueryOwner {
         QueryOwner::from_engine(self.core.query_owners.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Allocates a fresh thumbnail consumer identity. The gallery timeline and the albums
+    /// overview each hold one; answers echo it, so equal generations and tokens from the
+    /// two features stay distinguishable and a fence by one never drops the other's jobs.
+    pub fn thumb_owner(&self) -> ThumbOwner {
+        ThumbOwner::from_engine(self.core.thumb_owners.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// The current thumbnail fence for `owner`: what its next request generation must meet.
+    /// Features send at this value and fence with one above it; the scheduler checks answers
+    /// against the same per-owner fence, so consumers never supersede each other.
+    pub fn thumbnail_generation(&self, owner: ThumbOwner) -> u64 {
+        lock(&self.core.thumb_generations).get(&owner).copied().unwrap_or(0)
     }
 
     /// Nonblocking bounded channel. A refusal returns the command and a typed
@@ -422,13 +443,14 @@ impl EngineHandle {
                 reason: SendRefusal::ViewerWakesUndrained,
             });
         }
-        if let Command::CancelThumbnails { generation, .. } = &command {
+        if let Command::CancelThumbnails { generation, owner, .. } = &command {
             // A newer generation still fences immediately even if the command queue is full:
-            // stale answers are dropped at `drain_events`. A same-generation cancel that hits
+            // stale answers are dropped by `drain_events`. A same-generation cancel that hits
             // a full queue is dropped, but that is only wasted bandwidth: answers carry the
             // per-attempt token, so the gallery ignores the orphaned old attempt, and a
             // re-request mints a new token that supersedes the orphan at the scheduler.
-            core.generation.fetch_max(*generation, Ordering::AcqRel);
+            // The fence is per owner: one consumer's fence never moves another's.
+            thumbs::fence_thumb_generation(&core.thumb_generations, *owner, *generation);
         }
         let Ok(permit) = core.commands.try_reserve() else {
             return Err(SendRefused {
@@ -442,8 +464,8 @@ impl EngineHandle {
                 reason: SendRefusal::ViewerPlaintextBound,
             });
         }
-        if let Command::RequestThumbnails { generation, .. } = &command {
-            core.generation.fetch_max(*generation, Ordering::AcqRel);
+        if let Command::RequestThumbnails { generation, owner, .. } = &command {
+            thumbs::fence_thumb_generation(&core.thumb_generations, *owner, *generation);
         }
         permit.send(command);
         drop(queue);
@@ -456,7 +478,7 @@ impl EngineHandle {
 
     fn drain_events_with(&self, on_lock: impl FnOnce()) -> Vec<Event> {
         let core = &self.core;
-        // The generation is read under the queue lock: a newer generation's answer pushed
+        // A thumbnail fence is read under the queue lock: a newer generation's answer pushed
         // between the read and the lock would otherwise be dropped as stale.
         let events = {
             let mut queue = lock_with(&core.events.queue, on_lock);
@@ -466,7 +488,8 @@ impl EngineHandle {
             queue.retain(
                 |e| !matches!(e, Event::AuthResult { ticket, .. } if ticket.generation != core.worker_generation && !matches!(e, Event::AuthResult {outcome: AuthOutcome::Refused(_),..})),
             );
-            drain_current(&mut queue, core.generation.load(Ordering::Acquire))
+            let fenced = lock(&core.thumb_generations);
+            drain_current(&mut queue, &fenced)
         };
         core.events.drained.notify_one();
         events
@@ -560,9 +583,10 @@ impl Engine {
                 core: Arc::new(EngineCore {
                     commands,
                     events,
-                    generation,
                     worker_generation,
                     query_owners: AtomicU64::new(1),
+                    thumb_owners: AtomicU64::new(1),
+                    thumb_generations: Mutex::new(HashMap::new()),
                     viewer_plaintext_bound: send_refused::MAX_VIEWER_PLAINTEXT_FILES,
                 }),
             },
@@ -611,7 +635,7 @@ impl Engine {
     pub(crate) fn fixture_with_bound(
         commands: mpsc::Sender<Command>,
         events: Events,
-        generation: Arc<AtomicU64>,
+        _generation: Arc<AtomicU64>,
         worker_generation: u64,
         viewer_plaintext_bound: usize,
     ) -> Self {
@@ -620,9 +644,10 @@ impl Engine {
                 core: Arc::new(EngineCore {
                     commands,
                     events,
-                    generation,
                     worker_generation,
                     query_owners: AtomicU64::new(1),
+                    thumb_owners: AtomicU64::new(1),
+                    thumb_generations: Mutex::new(HashMap::new()),
                     viewer_plaintext_bound,
                 }),
             },
@@ -659,14 +684,18 @@ impl Drop for Engine {
     }
 }
 
-/// Thumbnail answers queued before a newer generation was requested are never delivered.
-fn drain_current(queue: &mut VecDeque<Event>, generation: u64) -> Vec<Event> {
+/// Thumbnail answers queued before their owner's newer generation was requested are
+/// never delivered. Generations fence per owner, so one consumer's fence never drops
+/// another's answers.
+fn drain_current(queue: &mut VecDeque<Event>, fenced: &HashMap<ThumbOwner, u64>) -> Vec<Event> {
     queue
         .drain(..)
         .filter(|e| match e {
-            Event::ThumbnailReady { generation: g, .. }
-            | Event::ThumbnailFailed { generation: g, .. }
-            | Event::ThumbnailsOverloaded { generation: g, .. } => *g == generation,
+            Event::ThumbnailReady { generation, owner, .. }
+            | Event::ThumbnailFailed { generation, owner, .. }
+            | Event::ThumbnailsOverloaded { generation, owner, .. } => {
+                *generation == fenced.get(owner).copied().unwrap_or(0)
+            }
             _ => true,
         })
         .collect()
@@ -675,7 +704,15 @@ fn drain_current(queue: &mut VecDeque<Event>, generation: u64) -> Vec<Event> {
 /// Sync can delete a file while its thumbnail is fetched or decrypted, so availability is
 /// checked again on the engine thread right before the event is queued. Archived, hidden and
 /// trashed files stay available: their own views request those thumbnails.
-fn publish_thumbnail(events: &Events, store: &Mutex<Store>, id: i64, generation: u64, token: u64, jpeg: Vec<u8>) {
+fn publish_thumbnail(
+    events: &Events,
+    store: &Mutex<Store>,
+    id: i64,
+    generation: u64,
+    token: u64,
+    owner: ThumbOwner,
+    jpeg: Vec<u8>,
+) {
     match lock(store).is_available(id) {
         Ok(true) => {
             events.push(Event::ThumbnailReady {
@@ -683,6 +720,7 @@ fn publish_thumbnail(events: &Events, store: &Mutex<Store>, id: i64, generation:
                 generation,
                 token,
                 jpeg,
+                owner,
             });
         }
         Ok(false) => {
@@ -691,6 +729,7 @@ fn publish_thumbnail(events: &Events, store: &Mutex<Store>, id: i64, generation:
                 generation,
                 token,
                 message: "file is no longer available".into(),
+                owner,
             });
         }
         Err(e) => {
@@ -699,6 +738,7 @@ fn publish_thumbnail(events: &Events, store: &Mutex<Store>, id: i64, generation:
                 generation,
                 token,
                 message: format!("{e:#}"),
+                owner,
             });
         }
     }

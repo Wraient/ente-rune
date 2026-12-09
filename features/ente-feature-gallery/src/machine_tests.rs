@@ -77,6 +77,38 @@ fn token_of(m: &Model, id: i64) -> u64 {
     }
 }
 
+/// Drives a thumbnail answer without a linked engine; the owner is the unallocated
+/// default the handle filter accepts when no engine is linked.
+fn thumb_failed(id: i64, generation: u64, token: u64, message: &str) -> GalleryEvent {
+    GalleryEvent::Engine(EngineEvent::ThumbnailFailed {
+        id,
+        generation,
+        token,
+        message: message.into(),
+        owner: ente_sync::ThumbOwner::default(),
+    })
+}
+
+fn thumb_ready(id: i64, generation: u64, token: u64, jpeg: Vec<u8>) -> GalleryEvent {
+    GalleryEvent::Engine(EngineEvent::ThumbnailReady {
+        id,
+        generation,
+        token,
+        jpeg,
+        owner: ente_sync::ThumbOwner::default(),
+    })
+}
+
+fn thumb_overloaded(requests: Vec<TileToken>, watermark: u64) -> GalleryEvent {
+    GalleryEvent::Engine(EngineEvent::ThumbnailsOverloaded {
+        generation: 0,
+        requests,
+        overflowed: false,
+        watermark,
+        owner: ente_sync::ThumbOwner::default(),
+    })
+}
+
 #[test]
 fn nothing_is_requested_before_the_viewport_is_measured_and_reported() {
     let mut m = fixture_model(100);
@@ -339,29 +371,13 @@ fn thumbnail_failed_marks_tile_failed_and_retries_after_sync() {
     ));
 
     let tok7 = token_of(&m, 7);
-    step(
-        &mut m,
-        GalleryEvent::Engine(EngineEvent::ThumbnailFailed {
-            id: 7,
-            generation: 9,
-            token: tok7,
-            message: "old".into(),
-        }),
-    );
+    step(&mut m, thumb_failed(7, 9, tok7, "old"));
     assert!(matches!(
         m.tiles.get(&7).map(|t| t.state.clone()),
         Some(TileState::Requested { generation: 0, .. })
     ));
 
-    step(
-        &mut m,
-        GalleryEvent::Engine(EngineEvent::ThumbnailFailed {
-            id: 7,
-            generation: 0,
-            token: tok7,
-            message: "network".into(),
-        }),
-    );
+    step(&mut m, thumb_failed(7, 0, tok7, "network"));
     assert_eq!(m.tiles.get(&7).map(|t| t.state.clone()), Some(TileState::Failed));
     assert!(fetch_requests(&step(&mut m, GalleryEvent::VisibleRows(0..3))).is_empty());
 
@@ -482,24 +498,8 @@ fn timeline_prune_cancels_removed_decode_by_id_without_generation_churn() {
     step(&mut m, GalleryEvent::VisibleRows(0..3));
     // Move tile 7 into Decoding (in decode pool) and give tile 6 an overload retry so its attempt is 1.
     let (tok7, tok6) = (token_of(&m, 7), token_of(&m, 6));
-    step(
-        &mut m,
-        GalleryEvent::Engine(EngineEvent::ThumbnailReady {
-            id: 7,
-            generation: 0,
-            token: tok7,
-            jpeg: vec![1],
-        }),
-    );
-    step(
-        &mut m,
-        GalleryEvent::Engine(EngineEvent::ThumbnailsOverloaded {
-            generation: 0,
-            requests: vec![TileToken { id: 6, token: tok6 }],
-            overflowed: false,
-            watermark: 0,
-        }),
-    );
+    step(&mut m, thumb_ready(7, 0, tok7, vec![1]));
+    step(&mut m, thumb_overloaded(vec![TileToken { id: 6, token: tok6 }], 0));
     m.now = m.tiles.next_wake().expect("tile 6 backoff");
     step(&mut m, GalleryEvent::Wake);
     assert!(matches!(
@@ -581,15 +581,7 @@ fn wake_at_effect_preserves_backoff_deadline() {
     step(&mut m, GalleryEvent::VisibleRows(0..3));
     m.now = 1.25;
     let tok1 = token_of(&m, 1);
-    let fx = step(
-        &mut m,
-        GalleryEvent::Engine(EngineEvent::ThumbnailsOverloaded {
-            generation: 0,
-            requests: vec![TileToken { id: 1, token: tok1 }],
-            overflowed: false,
-            watermark: 0,
-        }),
-    );
+    let fx = step(&mut m, thumb_overloaded(vec![TileToken { id: 1, token: tok1 }], 0));
     let due = fx
         .iter()
         .find_map(|e| match e {
@@ -620,15 +612,7 @@ fn synced_reload_does_not_request_failed_tile_that_moved_out_of_window_or_churn_
     assert_eq!(m.tiles.window.len(), 24);
     let (tok2, tok3, tok17) = (token_of(&m, 2), token_of(&m, 3), token_of(&m, 17));
     for (id, token, message) in [(17, tok17, "visible"), (2, tok2, "tail"), (3, tok3, "ring")] {
-        step(
-            &mut m,
-            GalleryEvent::Engine(EngineEvent::ThumbnailFailed {
-                id,
-                generation: 0,
-                token,
-                message: message.into(),
-            }),
-        );
+        step(&mut m, thumb_failed(id, 0, token, message));
     }
     assert_eq!(m.tiles.get(&17).map(|t| t.state.clone()), Some(TileState::Failed));
     assert_eq!(m.tiles.get(&2).map(|t| t.state.clone()), Some(TileState::Failed));
@@ -714,15 +698,7 @@ fn reloading_timeline_at_rest_does_not_restart_ring_prefetch() {
     let px = m.tiles.target_px;
     for id in m.tiles.window.clone() {
         let token = token_of(&m, id);
-        step(
-            &mut m,
-            GalleryEvent::Engine(EngineEvent::ThumbnailReady {
-                id,
-                generation,
-                token,
-                jpeg: vec![1],
-            }),
-        );
+        step(&mut m, thumb_ready(id, generation, token, vec![1]));
         step(
             &mut m,
             GalleryEvent::Decoded(Decoded {

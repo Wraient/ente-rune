@@ -126,6 +126,7 @@ impl Harness {
                 generation,
                 token,
                 jpeg: ente_media::synthetic::jpeg(id as u64),
+                owner: ente_sync::ThumbOwner::default(),
             }));
         }
     }
