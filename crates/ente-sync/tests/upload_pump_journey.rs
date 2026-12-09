@@ -666,3 +666,34 @@ fn unknown_sessions_and_oversized_starts_are_refused() {
     let mut shut = Vec::new();
     rig.pump.shutdown(&mut shut);
 }
+
+/// Regression: the runner constructs the pump lazily inside its async loop
+/// (`runner_upload.rs`), where building the reqwest blocking client used to
+/// panic (blocking-pool handle dropped in async context). Constructing and
+/// driving the pump inside a current-thread runtime — the runner's own
+/// context — must build, upload, and drop without panicking. Off-runtime
+/// construction (every other journey here) cannot see this.
+#[test]
+fn pump_constructs_and_runs_inside_the_async_loop() {
+    let mock = MockServer::start();
+    mock.state.release_gate();
+    let dir = tempfile::tempdir().unwrap_or_else(|_| panic!("tempdir"));
+    let file = write_file(dir.path(), "a.jpg", b"alpha-photo-bytes-0123456789");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|_| panic!("runtime"));
+    let replies = runtime.block_on(async move {
+        let mut rig = Rig::new(&mock, dir.path());
+        rig.command(start(1, &[(1, file)]));
+        rig.drive_until(|reply| matches!(reply, UploadReply::Finished { .. }));
+        rig.take()
+    });
+    assert!(
+        replies.iter().any(|reply| matches!(
+            reply,
+            UploadReply::Finished { job, outcome: Outcome::Uploaded(_), .. } if *job == JobId::new(1)
+        )),
+        "uploaded reply expected, got {replies:?}"
+    );
+}
