@@ -61,7 +61,10 @@ fn passkey_manual_check_stalls_then_signs_in() {
     // `tooling/headless/app.rs` in pinned Rune), so the claim cannot complete
     // or be recorded here; completion is covered by the screen caption tests
     // and the headless scenes, which run the draining loop.
-    assert!(rt.state.scheme_claim_started, "scheme claim started at startup");
+    assert!(
+        matches!(rt.state.scheme_claim, crate::SchemeClaim::Pending(_)),
+        "scheme claim started at startup"
+    );
 
     // No status request before the first manual check.
     let urls = rt.take_url_requests();

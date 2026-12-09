@@ -307,19 +307,21 @@ fn retire_passkey(s: &State, attempt: ente_feature_auth::Attempt) -> bool {
 /// unbundled builds answer `Unsupported`: the waiting caption then stays on the
 /// manual-check copy and the outcome is recorded on the auth view.
 fn poll_scheme_claim(s: &mut State) {
-    if !s.scheme_claim_started {
+    if matches!(s.scheme_claim, crate::SchemeClaim::NotStarted) {
         let Some(handle) = s.app_handle.clone() else { return };
-        s.scheme_claim_started = true;
-        s.scheme_claim = Some(Box::pin(handle.register_url_scheme("ente")));
+        s.scheme_claim = crate::SchemeClaim::Pending(Box::pin(handle.register_url_scheme("ente")));
     }
-    let outcome = s.scheme_claim.as_mut().map(|claim| {
-        claim
-            .as_mut()
-            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
-    });
+    let outcome = match &mut s.scheme_claim {
+        crate::SchemeClaim::Pending(claim) => Some(
+            claim
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop())),
+        ),
+        _ => None,
+    };
     match outcome {
         Some(std::task::Poll::Ready(Ok(()))) => {
-            s.scheme_claim = None;
+            s.scheme_claim = crate::SchemeClaim::Settled;
             s.auth.set_deep_link_registered(true);
         }
         Some(std::task::Poll::Ready(Err(error))) => {
@@ -329,7 +331,7 @@ fn poll_scheme_claim(s: &mut State) {
                 rune::UrlSchemeError::Failed(_) => "failed",
             };
             log::warn!("ente:// scheme registration refused ({kind}); completion stays manual");
-            s.scheme_claim = None;
+            s.scheme_claim = crate::SchemeClaim::Settled;
         }
         _ => {}
     }

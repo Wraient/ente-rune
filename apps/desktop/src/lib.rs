@@ -205,9 +205,8 @@ pub struct State {
     resend: ResendTimer,
     /// Refused poll retirements, retried every drain until admitted.
     pending_retires: Vec<ente_feature_auth::Attempt>,
-    /// In-flight `ente` scheme claim; polled each frame until it settles.
-    scheme_claim: Option<std::pin::Pin<Box<rune::RegisterUrlScheme>>>,
-    scheme_claim_started: bool,
+    /// `ente` scheme-claim phase; the claim future is polled each frame.
+    scheme_claim: SchemeClaim,
     /// This window's own handle, stored at init so the scheme claim lands on
     /// this `App` (a process-global would bind to whichever app set it first).
     app_handle: Option<rune::AppHandle<State>>,
@@ -228,6 +227,14 @@ pub struct State {
     /// distinguish a resubmit from the same refusal dialog merely staying mounted.
     #[cfg(test)]
     pub(crate) auth_logout_requests: u32,
+}
+
+/// `ente` scheme-claim phase: not yet offered to the OS, in flight with the
+/// claim future, or settled (its outcome already recorded on the auth view).
+pub(crate) enum SchemeClaim {
+    NotStarted,
+    Pending(std::pin::Pin<Box<rune::RegisterUrlScheme>>),
+    Settled,
 }
 
 /// A named headless snapshot scene: modifies the initial state for `--snap`.
@@ -271,8 +278,7 @@ impl State {
             engine_config,
             resend: ResendTimer::Idle,
             pending_retires: Vec::new(),
-            scheme_claim: None,
-            scheme_claim_started: false,
+            scheme_claim: SchemeClaim::NotStarted,
             app_handle: None,
             waker: None,
             #[cfg(test)]
