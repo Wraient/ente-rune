@@ -408,8 +408,8 @@ cleanup. The base parent must not be writable by another user; descriptor-relati
 removal remains #62 hardening. Windows rejects symlinks and reparse points but
 cannot verify the profile ACL through `std`, so owner/ACL and by-handle verification remain
 slice-10 per-OS acceptance work. The CI bundle artifacts ship the notices file next to the helper (full LGPL
-texts via its upstream link, with a written source offer in
-`packaging/vips/THIRD-PARTY-NOTICES.md`); an OS installer laying down the same
+texts appended in `packaging/vips/THIRD-PARTY-NOTICES.md`, with
+corresponding-source locations); an OS installer laying down the same
 layout, and recording the Windows reparse-placeholder sweep, remain #62
 acceptance work.
 
