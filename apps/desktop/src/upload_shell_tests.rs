@@ -47,7 +47,7 @@ fn press_upload(rt: &mut Runtime<State>) {
 }
 
 fn choosing(rt: &Runtime<State>) -> (Vec<PathBuf>, ChoicePhase) {
-    match &rt.state.upload {
+    match rt.state.upload.state() {
         UploadUiState::ChoosingCollection { sources, phase, .. } => (sources.clone(), phase.clone()),
         other => panic!("expected ChoosingCollection, got {other:?}"),
     }
@@ -65,7 +65,7 @@ fn pressing_upload_opens_the_multi_file_picker() {
     assert_eq!(kind, FileDialogKind::Open);
     assert!(rt.file_dialog_multiple(), "Upload selects several files at once");
     assert!(
-        matches!(rt.state.upload, UploadUiState::Idle { .. }),
+        matches!(rt.state.upload.state(), UploadUiState::Idle { .. }),
         "the machine waits for the answer"
     );
 }
@@ -90,7 +90,10 @@ fn cancelling_the_picker_leaves_the_machine_idle() {
     press_upload(&mut rt);
     rt.resolve_file_dialog_files(None).expect("cancel the picker");
     settle(&mut rt);
-    assert!(matches!(rt.state.upload, UploadUiState::Idle { next_session: 1 }));
+    assert!(matches!(
+        rt.state.upload.state(),
+        UploadUiState::Idle { next_session: 1 }
+    ));
 }
 
 #[test]
@@ -117,6 +120,56 @@ fn dragging_files_over_the_window_shows_the_hint_until_they_leave() {
     settle(&mut rt);
     assert!(!rt.state.upload_drop_over);
     assert!(rt.find("upload-drop-overlay").is_none());
+}
+
+#[test]
+fn upload_scenes_mount_the_feature_panel_over_the_shell() {
+    for name in ente_feature_upload::fixture::SCENES {
+        let mut rt = runtime();
+        let apply = upload_scenes::scenes()
+            .into_iter()
+            .find(|(scene, _)| scene == name)
+            .unwrap_or_else(|| panic!("scene {name} is registered"))
+            .1;
+        rt.update(|s, _| apply(s));
+        settle(&mut rt);
+        assert!(rt.find("upload-scrim").is_some(), "{name} mounts the panel");
+        let button = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("upload"))
+            .expect("upload button");
+        assert!(!button.focusable, "{name} holds the Upload button");
+    }
+}
+
+#[test]
+fn closing_the_done_panel_returns_to_idle_and_queues_the_dismissal() {
+    let mut rt = runtime();
+    let apply = upload_scenes::scenes()
+        .into_iter()
+        .find(|(scene, _)| *scene == "upload-done")
+        .expect("upload-done scene")
+        .1;
+    rt.update(|s, _| apply(s));
+    settle(&mut rt);
+    let session = match rt.state.upload.state() {
+        UploadUiState::Done { session, .. } => *session,
+        other => panic!("expected Done, got {other:?}"),
+    };
+    let (x, y) = rt.find("upload-close").expect("close control");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    assert!(matches!(rt.state.upload.state(), UploadUiState::Idle { .. }));
+    assert!(
+        rt.state
+            .upload_effects
+            .iter()
+            .any(|effect| matches!(effect, ente_feature_upload::UploadUiEffect::DismissSession { session: s } if *s == session)),
+        "the link drains the dismissal on its next tick: {:?}",
+        rt.state.upload_effects
+    );
 }
 
 #[test]

@@ -14,7 +14,7 @@
 
 use std::path::PathBuf;
 
-use ente_feature_upload::{UploadUiEffect, UploadUiEvent, UploadUiState};
+use ente_feature_upload::{UploadPanel, UploadUiEffect, UploadUiEvent, UploadUiState};
 use ente_ui::tokens::{Palette, type_};
 use rune::{Color, El, FileDialogOptions, Tx, el, text};
 
@@ -23,8 +23,8 @@ use crate::State;
 /// Whether the top-bar Upload button starts a session: the machine accepts `UploadRequested`
 /// only in `Idle`. `Done` ignores it (the finished panel stays up until Close), so the button
 /// is disabled there too rather than pretending a press does something.
-pub(crate) fn button_enabled(state: &UploadUiState) -> bool {
-    matches!(state, UploadUiState::Idle { .. })
+pub(crate) fn button_enabled(panel: &UploadPanel) -> bool {
+    matches!(panel.state(), UploadUiState::Idle { .. })
 }
 
 /// The window takes dropped files only while no upload session is showing; the official
@@ -37,10 +37,10 @@ pub(crate) fn accepts_drop(s: &State) -> bool {
 /// Runs one session event through the feature's `step`, executing the shell-owned picker
 /// effect and queueing the rest for the engine link.
 pub(crate) fn dispatch(s: &mut State, event: UploadUiEvent, tx: &mut Tx) -> bool {
-    let before = s.upload.clone();
-    let effects = ente_feature_upload::step(&mut s.upload, event);
-    let mut changed = s.upload != before;
-    for effect in effects {
+    let before = s.upload.state().clone();
+    s.upload.dispatch(event);
+    let mut changed = s.upload.state() != &before;
+    for effect in s.upload.take_effects() {
         match effect {
             UploadUiEffect::OpenFilePicker => {
                 open_picker(tx);
@@ -109,6 +109,14 @@ pub(crate) fn drop_overlay(dark: bool, p: &Palette) -> El {
         .center()
         .a11y_hidden()
         .child(text("Drop to backup your files").font(type_::H3).color(p.text))
+}
+
+/// Moves effects the panel's own view produced (Close, Retry, Stop, and later the
+/// collection choice) into the shell's outbound buffer. The view dispatches through
+/// `UploadPanel` directly, so the shell collects its outbox once per poll before the
+/// engine link drains the buffer.
+pub(crate) fn collect_effects(s: &mut State) {
+    s.upload_effects.extend(s.upload.take_effects());
 }
 
 /// The engine link's per-frame step (slice U4 fills this): drains

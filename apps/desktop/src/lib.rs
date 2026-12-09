@@ -40,6 +40,7 @@ mod sidebar_tests;
 #[cfg(test)]
 mod sign_out_screen_tests;
 mod startup;
+mod upload_scenes;
 mod upload_shell;
 #[cfg(test)]
 mod upload_shell_tests;
@@ -82,7 +83,7 @@ use ente_feature_gallery::calendar_clock::{self, MidnightEffect, MidnightEvent, 
 use ente_feature_gallery::dates::Calendar;
 use ente_feature_gallery::machine::GalleryEvent;
 use ente_feature_gallery::scrubber::Overlays;
-use ente_feature_upload::{UploadUiEffect, UploadUiState};
+use ente_feature_upload::{UploadPanel, UploadUiEffect};
 #[cfg(test)]
 use ente_sync::Config;
 use ente_sync::EngineHandle;
@@ -173,9 +174,9 @@ pub struct State {
     pub gallery: Gallery,
     /// The Albums overview machine and its paged query/cover services.
     pub albums: Albums,
-    /// The upload session machine; the shell feeds it picker and drop events
-    /// (`upload_shell`).
-    pub upload: UploadUiState,
+    /// The upload panel: the session machine and its effect outbox; the shell
+    /// feeds it picker and drop events (`upload_shell`).
+    pub upload: UploadPanel,
     /// Effects the upload machine produced that the engine link (slice U4,
     /// `upload_link.rs`) has not run yet.
     pub(crate) upload_effects: Vec<UploadUiEffect>,
@@ -272,7 +273,7 @@ impl State {
             section: Section::Photos,
             gallery,
             albums,
-            upload: UploadUiState::default(),
+            upload: UploadPanel::new(),
             upload_effects: Vec::new(),
             upload_drop_over: false,
             auth: LoginView::default(),
@@ -498,6 +499,7 @@ pub fn spec() -> AppSpec<State> {
     ];
     scenes.extend(auth_scenes::scenes());
     scenes.extend(viewer_scenes::scenes());
+    scenes.extend(upload_scenes::scenes());
     AppSpec {
         scenes: Box::leak(scenes.into_boxed_slice()),
         setup: Some(|s, waker| {
@@ -633,7 +635,19 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             px >= ente_ui::tokens::auth::space::TWO_COLUMN_MIN,
         );
     }
-    with_drop_hint(stack(main(s, cx, &p)), s, dark, &p)
+    let mut root = with_drop_hint(stack(main(s, cx, &p)), s, dark, &p);
+    let window = cx.layout_with("root", |r| (r[2], r[3])).unwrap_or(space::WINDOW);
+    if let Some(panel) = upload_panel(s, &p, dark, window) {
+        root = root.child(panel);
+    }
+    root
+}
+
+/// The upload panel over the shell: `None` while idle (`UploadProgress.tsx:33-37` renders
+/// nothing when closed). The album list feeds U2b's choice surface; the albums machine has
+/// no shell mapping for it yet.
+fn upload_panel(s: &State, p: &Palette, dark: bool, window: (f32, f32)) -> Option<El> {
+    ente_feature_upload::view(&s.upload, &[], p, dark, |s: &mut State| &mut s.upload, window)
 }
 
 /// One parent for the shell with or without the viewer over it, so opening and closing the
