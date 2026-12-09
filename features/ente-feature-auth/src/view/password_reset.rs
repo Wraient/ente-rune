@@ -93,8 +93,12 @@ impl LoginView {
     }
 
     /// The reset form's submit: validate the confirm field and arm its hint, then either
-    /// emit the shape-only submit or a no-op submit that only redraws the hint.
+    /// emit the shape-only submit or a no-op submit that only redraws the hint. A weak
+    /// password emits nothing (the primary is disabled; Enter must not bypass it).
     pub(super) fn reset_submit(&mut self) -> Vec<AuthEvent> {
+        if self.new_password_strength.is_weak() {
+            return Vec::new();
+        }
         let confirm_empty = self.confirm_password.text.is_empty();
         let matches = self.new_password.text == self.confirm_password.text;
         step_new_password_validity(

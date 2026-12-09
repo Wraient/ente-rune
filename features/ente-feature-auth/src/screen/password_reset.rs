@@ -16,7 +16,7 @@ use rune::{Align, Autofill, El, Tx, col, el, icon, row, text, text_input};
 use crate::password::{NewPasswordValidity, PasswordShown, PasswordSlot, PasswordStrength};
 use crate::screen::{CONFIRM_PASSWORD_KEY, FormMode, NEW_PASSWORD_KEY, PRIMARY_KEY, primary_press, run};
 use crate::view::{LoginView, ServerError};
-use crate::widgets::{error_message, header, primary_button};
+use crate::widgets::{header, primary_button};
 
 /// The reset card (`change-password.tsx:77-88` with `SetPasswordForm`).
 pub(crate) fn change_password_screen<S: 'static>(
@@ -68,7 +68,18 @@ pub(crate) fn change_password_screen<S: 'static>(
         error.is_some(),
     ));
     if let Some(message) = error {
-        fields = fields.child(error_message(ap, "auth-error", message));
+        // Official `SetPasswordForm` passes the error as MUI `helperText` under the
+        // confirm field (12/16, no message icon); the long `password_generation_failed`
+        // copy wraps there.
+        fields = fields.child(
+            text(message)
+                .key("auth-error")
+                .role("alert")
+                .font(atype::MINI)
+                .color(ap.warning)
+                .w_full()
+                .wrap(),
+        );
     }
     let mut footer = col().gap(aspace::FOOTER_GAP).child(primary_button(
         ap,

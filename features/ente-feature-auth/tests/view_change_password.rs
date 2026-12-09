@@ -66,7 +66,8 @@ fn weak_passwords_are_flagged_and_clear_secrets_wipes_everything() {
     view.set_new_password("password");
     assert_eq!(view.new_password_strength(), PasswordStrength::Weak);
     view.set_confirm_password("password");
-    // The screen disables the primary while weak; the view still reports the strength.
+    // The screen disables the primary while weak; Enter must emit nothing either.
+    assert!(view.primary_events().is_empty());
     assert!(view.new_password_strength().is_weak());
     view.toggle_reset_password(PasswordSlot::Confirm);
     assert_eq!(view.reset_password_shown(PasswordSlot::Confirm), PasswordShown::Shown);
