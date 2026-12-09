@@ -1,0 +1,53 @@
+# Real-account MVP journey against the live Ente service (test account only).
+# Run: set -a; . ~/.config/ente-rune/env; set +a
+#   scripts/agent-drive --clock real tests/agent/real-mvp.jsonl
+# Secrets travel only as type_env names from ENTE_TEST_EMAIL / ENTE_TEST_PASSWORD;
+# this file embeds no credentials and the transcript never carries values.
+# Each run performs one password login (the email screen goes straight to the
+# password screen on the real service) and ends logged out. Never run in CI.
+# Real tile keys are tile-<file id> (runtime data), so the first photo tile is
+# targeted by key family (key_prefix + label), never by a baked-in id.
+
+{"cmd": "wait", "for": {"key": "auth-email-screen"}, "timeout_ms": 120000, "expect": {"state": {"auth": "Email", "root": "Auth"}}}
+{"cmd": "wait", "for": "idle", "timeout_ms": 120000}
+{"cmd": "tap", "key": "auth-email"}
+{"cmd": "type_env", "var": "ENTE_TEST_EMAIL"}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "tap", "key": "auth-primary"}
+{"cmd": "wait", "for": {"key": "auth-password-screen"}, "timeout_ms": 120000, "expect": {"state": {"auth": "Password"}}}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "tap", "key": "auth-password"}
+{"cmd": "type_env", "var": "ENTE_TEST_PASSWORD"}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "tap", "key": "auth-primary"}
+{"cmd": "wait", "for": {"key": "root"}, "timeout_ms": 300000, "expect": {"state": {"auth": "SignedIn"}}}
+{"cmd": "wait", "for": {"key_prefix": "tile-", "label": "Photo"}, "timeout_ms": 600000, "expect": {"state": {"auth": "SignedIn", "gallery": {"screen": "Grid"}}}}
+{"cmd": "wait", "for": "idle", "timeout_ms": 180000}
+{"cmd": "state"}
+{"cmd": "snap"}
+{"cmd": "tap", "key_prefix": "tile-", "label": "Photo"}
+{"cmd": "wait", "for": {"key": "viewer-image"}, "timeout_ms": 300000, "expect": {"state": {"auth": "SignedIn", "viewer": "Open"}}}
+{"cmd": "wait", "for": "idle", "timeout_ms": 120000}
+{"cmd": "snap"}
+{"cmd": "key", "name": "Right"}
+{"cmd": "wait", "for": {"key": "viewer-image"}, "timeout_ms": 300000}
+{"cmd": "wait", "for": "idle", "timeout_ms": 120000}
+{"cmd": "snap"}
+{"cmd": "key", "name": "Right"}
+{"cmd": "wait", "for": {"key": "viewer-image"}, "timeout_ms": 300000}
+{"cmd": "wait", "for": "idle", "timeout_ms": 120000}
+{"cmd": "snap"}
+{"cmd": "key", "name": "Left"}
+{"cmd": "wait", "for": {"key": "viewer-image"}, "timeout_ms": 300000}
+{"cmd": "wait", "for": "idle", "timeout_ms": 120000}
+{"cmd": "snap"}
+{"cmd": "key", "name": "Escape"}
+{"cmd": "wait", "for": {"key": "gallery"}, "timeout_ms": 120000, "expect": {"state": {"viewer": "Closed", "gallery": {"screen": "Grid"}}}}
+{"cmd": "wait", "for": "idle", "timeout_ms": 120000}
+{"cmd": "snap"}
+{"cmd": "tap", "key": "account-sign-out"}
+{"cmd": "wait", "for": {"key": "auth-signout-dialog"}, "timeout_ms": 120000}
+{"cmd": "tap", "key": "auth-signout-confirm"}
+{"cmd": "wait", "for": {"key": "auth-email-screen"}, "timeout_ms": 300000, "expect": {"state": {"auth": "Email", "root": "Auth"}}}
+{"cmd": "wait", "for": "idle", "timeout_ms": 120000}
+{"cmd": "state", "expect": {"state": {"auth": "Email", "root": "Auth", "viewer": "Closed"}}}

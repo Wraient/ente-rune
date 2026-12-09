@@ -488,7 +488,7 @@ pub(crate) fn check_command_fields(command: &serde_json::Value) -> Result<(), St
         .unwrap_or_default();
     let allowed: &[&str] = match cmd {
         "tree" | "a11y" | "state" | "quit" => &["cmd", "expect"],
-        "find" | "tap" | "move" => &["cmd", "expect", "key", "text", "label", "x", "y"],
+        "find" | "tap" | "move" => &["cmd", "expect", "key", "key_prefix", "text", "label", "x", "y"],
         "drag" => &["cmd", "expect", "from", "dy", "dx", "steps"],
         "wheel" => &["cmd", "expect", "dy", "dx", "x", "y"],
         "key" => &["cmd", "expect", "name", "mods"],
@@ -645,6 +645,31 @@ pub(crate) fn focus_key(rt: &rune::Runtime<State>) -> Option<String> {
 /// through, in either direction along the tree path.
 pub(crate) fn hit_lands(target: &str, top: &str) -> bool {
     top == target || top.starts_with(&format!("{target}/")) || target.starts_with(&format!("{top}/"))
+}
+
+/// Centre and tree path of the first element (tree order) whose key starts with
+/// `prefix`, optionally narrowed by label/text substrings. `text` never matches
+/// OTP boxes, as in the plain text search. Real gallery tiles are
+/// `tile-<file id>`, so a scripted journey that must not embed runtime ids
+/// targets the family (`key_prefix: "tile-"`, `label: "Photo"`) instead.
+pub(crate) fn prefix_target(
+    elements: &[rune::ElementInfo],
+    prefix: &str,
+    label: Option<&str>,
+    text: Option<&str>,
+) -> Option<(f32, f32, String, Option<String>)> {
+    let hit = elements.iter().find(|e| {
+        e.key.as_deref().is_some_and(|k| k.starts_with(prefix))
+            && label.is_none_or(|n| e.label.as_ref().is_some_and(|t| t.contains(n)))
+            && text.is_none_or(|n| !is_code_box_row(&e.key, &e.path) && e.text.as_ref().is_some_and(|t| t.contains(n)))
+    })?;
+    let r = hit.rect;
+    Some((
+        r[0] + r[2] * 0.5,
+        r[1] + r[3] * 0.5,
+        format!("key_prefix:{prefix}"),
+        Some(hit.path.clone()),
+    ))
 }
 
 /// One drag interpolation step. The fraction comes first: `dx * i` overflows

@@ -1,7 +1,8 @@
 //! `ente-desktop --agent`: the real app on a headless runtime, driven by JSON lines.
 //!
 //! The engine starts on the driver thread, links into the gallery, and `Runtime::frame`
-//! drains its events through `app_poll`. PR1 pumps the virtual clock (PR2: real clock).
+//! drains its events through `app_poll`. `--clock virtual` pumps the virtual clock;
+//! `--clock real` paces frames by wall time for real-account smoke runs.
 //! Secrets enter only through `type_env`, from variables snapshotted once at startup.
 
 use std::collections::HashMap;
@@ -25,6 +26,17 @@ use crate::{State, boot, configure_app, spec, startup};
 
 /// Frame step for `wait` budgets: 60 Hz virtual time.
 const VIRTUAL_DT: f64 = 1.0 / 60.0;
+/// Largest real-clock frame step: a long REPL pause must not jump timers by it all.
+const MAX_REAL_DT: f64 = 0.25;
+
+/// One pump's `dt`: fixed on the virtual clock, clamped wall elapsed on the real one.
+pub(crate) fn frame_dt(real_clock: bool, elapsed: Duration) -> f64 {
+    if real_clock {
+        elapsed.as_secs_f64().min(MAX_REAL_DT)
+    } else {
+        VIRTUAL_DT
+    }
+}
 /// Default `wait` budget when the command names none.
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 /// Drag step counts above this are rejected before the pointer goes down: the driver
@@ -51,25 +63,26 @@ pub struct Driver {
     /// Driver frames pumped; every reply carries it.
     frame: u64,
     quiet_streak: u64,
-    /// Tree hash at the moment the quiet streak first reached the idle threshold;
-    /// `idle` additionally requires the presented tree to be unchanged since, so a
-    /// layout-affecting arrival (late font, engine answer) resets the verdict instead
-    /// of counting as settled.
+    /// Tree hash at the idle threshold; `idle` also requires it unchanged since.
     idle_tree: Option<u64>,
     seed: SeedState,
     pub(crate) run_dir: PathBuf,
     snap_count: u64,
     gpu: Option<GpuCache>,
+    /// `--clock real`: wall-time pacing instead of the virtual clock.
+    real_clock: bool,
+    /// Previous pump's wall instant (the real-clock `dt` source).
+    last_pump: std::time::Instant,
 }
 
-/// What to build around the engine config: the gallery source, the secret snapshot
-/// and the headless viewport (bundled so `start_with` stays under the argument cap).
+/// Engine-config neighbours (gallery source, secrets, viewport) bundled for `start_with`.
 struct SessionParams {
     gallery_items: Option<usize>,
     secrets: HashMap<String, Secret>,
     size: (f32, f32),
     scale: f32,
     dark: bool,
+    real_clock: bool,
 }
 
 /// Lazily created GPU state for `snap`.
@@ -92,8 +105,7 @@ impl Driver {
                 .get("ENTE_TEST_PASSWORD")
                 .ok_or("--mock needs ENTE_TEST_PASSWORD in the environment")?;
             crate::mock_accounts_tests::once_mock_keyring();
-            // `expose` borrows the zeroizing buffer only for the mock start call;
-            // the stored `Secret` keeps owning (and zeroizing) the value.
+            // `expose` borrows only for this call; the stored `Secret` keeps owning it.
             let server = if options.mock_items.is_some() {
                 crate::mock_accounts_tests::MockAccounts::start_with_empty_library(password.expose())
             } else {
@@ -119,6 +131,7 @@ impl Driver {
                 size,
                 scale,
                 dark,
+                real_clock: options.clock_real,
             },
             run_dir,
         )
@@ -149,6 +162,7 @@ impl Driver {
                 size: ente_ui::tokens::space::WINDOW,
                 scale: 1.0,
                 dark: true,
+                real_clock: false,
             },
             run_dir,
         )
@@ -166,6 +180,7 @@ impl Driver {
             size,
             scale,
             dark,
+            real_clock,
         } = params;
         let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
         // No window: the engine starts on the driver thread before the first frame.
@@ -212,6 +227,8 @@ impl Driver {
             run_dir: run_dir.to_path_buf(),
             snap_count: 0,
             gpu: None,
+            real_clock,
+            last_pump: std::time::Instant::now(),
         };
         // Settle the first frames before commands arrive.
         for _ in 0..3 {
@@ -222,8 +239,7 @@ impl Driver {
 
     /// Execute one command; the envelope always carries `ok` and `frame`.
     pub fn execute(&mut self, command: &serde_json::Value) -> serde_json::Value {
-        // A malformed `expect` is rejected before anything runs: the command must not
-        // perform its action and then report success on an unchecked assertion.
+        // A malformed `expect` is rejected before anything runs (no unchecked success).
         if let Some(expect) = command.get("expect")
             && let Err(error) = validate_expect(expect)
         {
@@ -255,9 +271,8 @@ impl Driver {
         reply
     }
 
-    /// Write the final state/tree dump and shut the engine down. Both teardown
-    /// steps run even when one fails, and the first failure is returned, so a
-    /// failed teardown fails the run instead of exiting 0 behind a good dump.
+    /// Final state/tree dump plus engine shutdown; both steps run even when one
+    /// fails, and the first failure fails the run (never exit 0 behind a dump).
     pub fn finish(&mut self) -> Result<(), String> {
         let dump = serde_json::json!({"frame": self.frame, "state": wire::state_summary(&self.rt), "tree": wire::tree(&self.rt), "focus": wire::focus_key(&self.rt)});
         let dump_path = self.run_dir.join("final.json");
@@ -319,7 +334,9 @@ impl Driver {
 
     /// Pump one frame and account it; the single place frames advance.
     fn pump(&mut self) {
-        if self.rt.frame(VIRTUAL_DT) {
+        let dt = frame_dt(self.real_clock, self.last_pump.elapsed());
+        self.last_pump = std::time::Instant::now();
+        if self.rt.frame(dt) {
             self.quiet_streak = 0;
             self.idle_tree = None;
         } else {
@@ -332,10 +349,8 @@ impl Driver {
         self.reseed_after_sign_in();
     }
 
-    /// Restore the `--mock-items` fixture on the first `SignedIn` frame. The restore
-    /// is re-armed only when the session really leaves: the sign-out confirmation
-    /// and its progress overlay keep the old session, so cancelling must not
-    /// reseed and wipe the gallery (see `seed_signed_in`).
+    /// Restore the `--mock-items` fixture on the first `SignedIn` frame; re-armed
+    /// only when the session really leaves, so cancelling sign-out cannot reseed.
     fn reseed_after_sign_in(&mut self) {
         let signed_in = seed_signed_in(self.rt.state.auth.auth());
         let (next, effects) = seed_step(&self.seed, SeedEvent::AuthChanged { signed_in });
@@ -355,12 +370,10 @@ impl Driver {
         }
     }
 
-    /// Resolve a target: coordinates, an exact key, or a text/label substring.
-    /// Centres follow `Runtime::find` (`runtime/elements.rs:556-559` @45e2375), which
-    /// ignores clipping: the point is only valid for the frame it was resolved on,
-    /// so acts must re-check it (see `verify_hit`). Returns the centre, a match
-    /// description, and the element's tree path when the target named one (raw
-    /// coordinates, links and highlights name no row).
+    /// Resolve a target (coordinates, exact key, or text/label substring) to its
+    /// centre, a match description and its tree path. Centres follow
+    /// `Runtime::find` (`runtime/elements.rs:556-559` @45e2375), ignore clipping
+    /// and are valid for one frame only, so acts must re-check (`verify_hit`).
     fn resolve_target(&self, spec: &serde_json::Value) -> Result<(f32, f32, String, Option<String>), String> {
         if let (Some(x), Some(y)) = (
             spec.get("x").and_then(serde_json::Value::as_f64),
@@ -379,6 +392,17 @@ impl Driver {
             return Ok((x, y, format!("key:{key}"), path));
         }
         let live: Vec<_> = self.rt.elements().into_iter().filter(|e| !e.exiting).collect();
+        // `key_prefix` names a family whose exact keys are runtime data (real
+        // tiles are `tile-<file id>`); see `wire::prefix_target`.
+        if let Some(prefix) = spec.get("key_prefix").and_then(serde_json::Value::as_str) {
+            if prefix.is_empty() {
+                return Err("key_prefix must not be empty".into());
+            }
+            let label = spec.get("label").and_then(serde_json::Value::as_str);
+            let text = spec.get("text").and_then(serde_json::Value::as_str);
+            return wire::prefix_target(&live, prefix, label, text)
+                .ok_or_else(|| format!("no element with key prefix \"{prefix}\""));
+        }
         // Text and label matches share the substring search; only the field differs.
         // `text` skips OTP boxes: their digits render as ordinary text rows, and a
         // `find`/`wait`/`tap {"text": "4"}` must not reveal them one at a time.
@@ -405,15 +429,13 @@ impl Driver {
         if let Some(needle) = spec.get("label").and_then(serde_json::Value::as_str) {
             return find_in(|e| e.label.as_ref(), "label", needle, false);
         }
-        Err("a target needs \"x\"+\"y\", \"key\", \"text\" or \"label\"".into())
+        Err("a target needs \"x\"+\"y\", \"key\", \"key_prefix\", \"text\" or \"label\"".into())
     }
 
-    /// Fail when the resolved point would not hit its target. The centre is valid
-    /// for one frame only: a covering modal, a clipped-away element or a relayout
-    /// after `find` must fail loudly instead of tapping whatever happens to be on
-    /// top. Raw `x`/`y` aims name no target and only fail when nothing is hit at
-    /// all; key/text/label targets additionally fail when the topmost element is
-    /// unrelated to the target (see `wire::hit_lands`).
+    /// Fail when the resolved point would not hit its target: a covering modal,
+    /// clipped or stale centre must fail loudly instead of tapping whatever is
+    /// on top. Raw `x`/`y` aims only fail when nothing is hit; named targets
+    /// also fail when the topmost element is unrelated (`wire::hit_lands`).
     fn verify_hit(&self, matched: &str, path: Option<&str>, x: f32, y: f32) -> Result<(), String> {
         let top = self
             .rt
@@ -522,9 +544,8 @@ impl Driver {
         Ok(serde_json::Value::Object(Default::default()))
     }
 
-    /// Type a secret from the startup snapshot without echoing it. Only
-    /// `^ENTE_TEST_[A-Z_]+$` names resolve, so scripts cannot exfiltrate the rest
-    /// of the environment through this channel.
+    /// Type a secret from the startup snapshot without echoing it; only
+    /// `^ENTE_TEST_[A-Z_]+$` names resolve (no exfiltrating the rest of the env).
     fn cmd_type_env(&mut self, spec: &serde_json::Value) -> Result<serde_json::Value, String> {
         let var = spec
             .get("var")
@@ -539,19 +560,17 @@ impl Driver {
             ));
         }
         let value = self.secrets.get(var).ok_or(format!("type_env: \"{var}\" is not set"))?;
-        // `expose` borrows the zeroizing buffer only for this paste; the stored
-        // `Secret` keeps owning the value and zeroizes it on drop. The paste itself
-        // moves an owned copy into Rune, never into a `Debug` or `Clone` event.
+        // `expose` borrows only for this paste; the stored `Secret` keeps owning
+        // (and zeroizing) the value. Rune gets an owned copy, never a Debug event.
         self.rt.paste(value.expose().to_owned());
         self.pump();
         self.pump();
         Ok(serde_json::Value::Object(Default::default()))
     }
 
-    /// Whether a `type_env` value may be pasted with the current focus. Secret
-    /// values (passwords, codes, tokens: see `is_secret_var`) only reach secure
-    /// Rune fields and the OTP boxes, never a plain field where they would show up
-    /// in the tree, the a11y dump and snapshots. Non-secret names paste anywhere.
+    /// Whether a `type_env` value may be pasted here: secrets (`is_secret_var`)
+    /// only reach secure fields and OTP boxes, never a plain field whose tree,
+    /// a11y dump or snapshots would show them. Non-secret names paste anywhere.
     fn secret_destination_ok(&self, var: &str) -> bool {
         if !is_secret_var(var) {
             return true;
@@ -583,17 +602,12 @@ impl Driver {
         Ok(serde_json::json!({"w": w, "h": h}))
     }
 
-    /// Pump back-to-back until the condition holds on a presented frame: a target
-    /// appears, or the app goes quiet *and* the presented tree stops changing
-    /// (`idle`). Frame quiet alone cannot prove settlement, and the window stays
-    /// short on purpose (a blinking caret requests frames periodically); instead a
-    /// hash of the redacted tree must match across the quiet run, so a late font
-    /// load, engine answer or relayout restarts the verdict instead of passing
-    /// through its gap. The engine runs on its own threads concurrently, so the
-    /// loop ends only when the frame budget (60 Hz virtual time) *and* the
-    /// wall-clock deadline have both expired; it yields and paces past the budget
-    /// so engine threads progress. A timeout fails with a diagnostic dump.
-    /// No `sleep` command exists; the pacing sleep is internal.
+    /// Pump until the condition holds on a presented frame: a target appears, or
+    /// the app goes quiet *and* the presented tree stops changing (`idle`, so a
+    /// late font/engine/relayout restarts the verdict). Virtual runs pump
+    /// back-to-back; `--clock real` paces to the 60 Hz wall grid. The loop ends
+    /// only when the frame budget *and* the wall deadline both expire, so a slow
+    /// engine cannot false-timeout. No `sleep` command exists; pacing is internal.
     fn cmd_wait(&mut self, spec: &serde_json::Value) -> Result<serde_json::Value, String> {
         let timeout_ms = spec
             .get("timeout_ms")
@@ -608,6 +622,7 @@ impl Driver {
         // deadline paces the engine's own threads, which no frame count can bound.
         let budget = ((timeout_ms as f64 / 1000.0) * 60.0).ceil() as u64;
         let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let started = std::time::Instant::now();
         let mut pumped = 0u64;
         loop {
             self.pump();
@@ -618,15 +633,23 @@ impl Driver {
             if pumped >= budget && std::time::Instant::now() >= deadline {
                 break;
             }
-            // Let engine and decode threads run: a tight virtual loop must not starve
-            // the very work the condition waits for.
-            if pumped.is_multiple_of(16) {
-                std::thread::yield_now();
-            }
-            // Past the frame budget, pace instead of spinning: the condition can only
-            // change via async answers now, so burn no more CPU than a poll interval.
-            if pumped >= budget {
-                std::thread::sleep(Duration::from_millis(10));
+            if self.real_clock {
+                // Pace to the 60 Hz wall grid so timers mean wall time, as in
+                // the windowed app; an overrun frame skips the sleep.
+                let target = started + Duration::from_secs_f64(pumped as f64 * VIRTUAL_DT);
+                let now = std::time::Instant::now();
+                if target > now {
+                    std::thread::sleep(target - now);
+                }
+            } else {
+                // Yield so engine threads progress; past the budget, pace at 10 ms
+                // instead of spinning (only async answers can change the condition).
+                if pumped.is_multiple_of(16) {
+                    std::thread::yield_now();
+                }
+                if pumped >= budget {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
         }
         Err(format!(
@@ -637,10 +660,8 @@ impl Driver {
 
     fn wait_satisfied(&mut self, idle: bool, target: Option<&serde_json::Value>) -> bool {
         if idle {
-            // Both the frame requests AND the presented content must have settled.
-            // A mismatch re-snapshots instead of failing: the next check compares
-            // against the new tree, so one late arrival only delays idleness instead
-            // of poisoning it, while a perpetually changing tree never settles.
+            // Frame quiet AND unchanged presented tree; a mismatch re-snapshots
+            // (one late arrival delays idleness, a changing tree never settles).
             if self.quiet_streak < IDLE_QUIET_FRAMES {
                 return false;
             }
@@ -705,8 +726,7 @@ impl Driver {
         };
         let rebuild = gpu.target.as_ref().is_none_or(|(tw, th, _)| *tw != w || *th != h);
         if rebuild {
-            // `Offscreen::new` panics or aborts past the GPU's limits, outside the
-            // `catch_unwind` above, so reject oversized viewports as a command error.
+            // `Offscreen::new` can panic/abort past GPU limits: reject as an error.
             let max = gpu.gpu.device.limits().max_texture_dimension_2d;
             if w > max || h > max {
                 return Err(format!("snap viewport {w}x{h} exceeds the GPU limit {max}"));
@@ -723,10 +743,8 @@ impl Driver {
         Ok((w, h))
     }
 
-    /// Evaluate an `expect`: state shapes, tree/a11y substrings, presented focus.
-    /// Mismatch returns expected vs actual plus a failure snap (null without a GPU,
-    /// null while a code box is presented or a password is revealed: pixels would
-    /// leak the digits or the password).
+    /// Evaluate an `expect`; a mismatch adds expected vs actual plus a failure
+    /// snap (null without a GPU or while secrets are on screen as pixels).
     fn check_expect(
         &mut self,
         expect: &serde_json::Value,

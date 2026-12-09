@@ -27,11 +27,14 @@ pub struct Options {
     pub agent_scale: Option<f32>,
     /// `--theme light|dark`: appearance (agent mode only; default dark).
     pub agent_dark: Option<bool>,
+    /// `--clock real`: pace agent frames by wall time instead of the virtual
+    /// clock (real-account smoke runs; agent mode only).
+    pub clock_real: bool,
     /// Arguments for Rune.
     pub rune: Vec<String>,
 }
 
-pub const USAGE: &str = "ente-desktop [--fixture N] [--bench [OUT.json]] [--report] [--agent [--mock [--mock-items N] | --profile-dir DIR] [--run-dir DIR] [--size WxH] [--scale S] [--theme light|dark]] [rune flags; --scene/--snap use --fixture or an empty synthetic gallery, never the account engine; --help lists them]";
+pub const USAGE: &str = "ente-desktop [--fixture N] [--bench [OUT.json]] [--report] [--agent [--mock [--mock-items N] | --profile-dir DIR] [--run-dir DIR] [--clock virtual|real] [--size WxH] [--scale S] [--theme light|dark]] [rune flags; --scene/--snap use --fixture or an empty synthetic gallery, never the account engine; --help lists them]";
 
 impl Options {
     /// Whether Rune's forwarded flags select a named scene or a headless run (`--snap`,
@@ -132,10 +135,14 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
                 out.mock_items = Some(parse_count(&mut args, "--mock-items")?);
             }
             "--clock" => {
-                // PR1 runs the virtual clock only; PR2 adds the real-clock smoke mode.
                 let which = args.next().ok_or("--clock needs virtual or real")?;
-                if which != "virtual" {
-                    return Err(format!("--clock `{which}` lands in PR2; PR1 runs the virtual clock"));
+                match which.as_str() {
+                    // Default driver pacing: frames back-to-back on virtual time.
+                    // Last `--clock` wins, so clear a previous `real`.
+                    "virtual" => out.clock_real = false,
+                    // Real-account smoke runs pace frames by wall time.
+                    "real" => out.clock_real = true,
+                    other => return Err(format!("--clock `{other}` needs virtual or real")),
                 }
                 saw_clock = true;
             }
@@ -267,6 +274,7 @@ mod tests {
             "--profile-dir /tmp/p",
             "--run-dir /tmp/r",
             "--clock virtual",
+            "--clock real",
         ] {
             assert!(parse(args(flag)).is_err(), "{flag} without --agent must fail");
         }
