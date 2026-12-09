@@ -62,7 +62,6 @@ pub(super) fn fetch_neighbour(s: &mut State, file_id: i64, attempt: u64, queue: 
             attempt,
             failure: ente_feature_viewer::FetchFailure::Transient("the engine could not start the fetch".into()),
         });
-    } else {
     }
 }
 
