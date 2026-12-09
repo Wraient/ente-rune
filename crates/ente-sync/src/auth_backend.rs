@@ -192,8 +192,8 @@ async fn execute_typed(client: &AccountsClient, session: FlowState, command: Aut
     Ok(Output::Answer(Answer::Challenge(state, flow)))
 }
 
-/// The official post-recovery reset (`web/packages/accounts/pages/change-password.tsx:50-63`
-/// + `services/password.worker.ts` at ente `82415ed`): derive the new password KEK, encrypt
+/// The official post-recovery reset (`web/packages/accounts/pages/change-password.tsx:50-63`,
+/// `services/password.worker.ts` at ente `82415ed`): derive the new password KEK, encrypt
 /// the unchanged master key with it, enrol a fresh SRP verifier and send
 /// `POST /users/srp/update` with the updated key attributes. `logOutOtherDevices` is `false`
 /// on the official web path (`rust/bindings/wasm/lib/src/accounts/client.rs:278` at the same

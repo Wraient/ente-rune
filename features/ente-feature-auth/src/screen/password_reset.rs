@@ -106,6 +106,7 @@ pub(crate) fn change_password_screen<S: 'static>(
 
 /// One secure field with its reveal toggle (`TextField.tsx:114-176`), matching the login
 /// password field: 52 pt box, label above, masked buffer with a fixed 20 pt eye.
+#[expect(clippy::too_many_arguments)] // reason: one field builder's plain screen props; a struct would obscure the layout
 fn secure_field<S: 'static>(
     v: &LoginView,
     ap: &AuthPalette,

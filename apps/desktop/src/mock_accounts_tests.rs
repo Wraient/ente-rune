@@ -185,15 +185,15 @@ fn srp_pad(data: &[u8]) -> Vec<u8> {
 
 /// `(srpB, client M1, server M2)` for one setup request.
 fn srp_proofs(srp_user_id: &str, srp_salt: &str, srp_verifier: &str, srp_a: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-    let salt = b64::decode(srp_salt).expect("fixture SRP salt");
-    let verifier = b64::decode(srp_verifier).expect("fixture SRP verifier");
-    let a = b64::decode(srp_a).expect("fixture SRP A");
+    let salt = b64::decode(srp_salt).unwrap_or_else(|e| panic!("fixture SRP salt: {e}"));
+    let verifier = b64::decode(srp_verifier).unwrap_or_else(|e| panic!("fixture SRP verifier: {e}"));
+    let a = b64::decode(srp_a).unwrap_or_else(|e| panic!("fixture SRP A: {e}"));
     let server = ServerG4096::<Sha256>::new();
     let b_private = [0x33u8; 64];
     let b = srp_pad(&server.compute_public_ephemeral(&b_private, &verifier));
     let shared = server
         .process_reply(srp_user_id.as_bytes(), &salt, &b_private, &verifier, &a)
-        .expect("fixture SRP exchange");
+        .unwrap_or_else(|e| panic!("fixture SRP exchange: {e:?}"));
     let a = srp_pad(&a);
     let shared = srp_pad(shared.key());
 
