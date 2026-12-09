@@ -243,7 +243,7 @@ impl Runner {
                 // The gallery stamps its live tiles generation: staged removals belong to
                 // exactly that grid, so a mid-sync Clear moves the gallery past them.
                 self.sync_epoch = generation;
-                self.apply(EngineEvent::SyncRequested).await
+                self.apply(EngineEvent::SyncRequested).await;
             }
             Command::LoadTimeline { limit, offset } => {
                 if self.scheduler.session().is_none() {
