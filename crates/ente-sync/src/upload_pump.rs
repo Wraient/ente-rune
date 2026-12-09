@@ -259,14 +259,19 @@ impl UploadPump {
         self.pool.close();
     }
 
-    /// Created-collection keys first (the replica learns them on the next
-    /// sync), then the replica resolver. Every key lookup goes through here,
-    /// including the refused-job restart path.
-    fn collection_key(&self, collection_id: i64) -> Option<Key> {
+    /// The replica resolver first; when it can supply the key the cached
+    /// created key is retired (the replica copy is the same key after sync),
+    /// which bounds the cache to collections no sync has reached yet. Before
+    /// any sync the created key is the only source. Every lookup goes through
+    /// here, including the refused-job restart path.
+    fn collection_key(&mut self, collection_id: i64) -> Option<Key> {
+        if let Some(key) = (self.resolver)(collection_id) {
+            self.created_keys.remove(&collection_id);
+            return Some(key);
+        }
         self.created_keys
             .get(&collection_id)
             .map(|key| Key::from_bytes(*key.as_bytes()))
-            .or_else(|| (self.resolver)(collection_id))
     }
 
     fn on_start(&mut self, start: UploadStart, out: &mut Vec<UploadReply>) {

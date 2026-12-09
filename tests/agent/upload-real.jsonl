@@ -14,7 +14,7 @@
 #
 # The dropped files must be fresh JPEGs (unique pixels, or the server dedupes
 # them). Generate them once per run:
-#   python3 - <<'PY'
+#   python3 -I - <<'PY'
 #   from PIL import Image, ImageDraw, ImageFont
 #   import random, time, uuid, os
 #   os.makedirs('/tmp/ente-rune-upload-real', exist_ok=True)
@@ -40,6 +40,9 @@
 #   {"cmd": "tap", "key": "upload-album-create"}
 #   {"cmd": "wait", "for": {"key": "upload-dismiss"}, "timeout_ms": 600000}
 # (the duplicate drop at the end still picks the now-existing row).
+# On an empty library also replace the Photo-tile/Grid wait after login
+# with `{"cmd": "wait", "for": {"key": "gallery-empty"}, "timeout_ms": 600000}`
+# (the viewer step then has no tile to open and should be dropped).
 # Notes: the newest gallery tile is targeted by label, never a baked-in id;
 # the album page itself is a later slice, so the viewer proof opens the
 # newest tile from the main gallery; within-session gallery sync can lag the
@@ -66,7 +69,7 @@
 
 # --- Upload both fresh files to the existing test album. ---
 {"cmd": "drop_files", "paths": ["/tmp/ente-rune-upload-real/up-a.jpg", "/tmp/ente-rune-upload-real/up-b.jpg"], "expect": {"state": {"upload": {"state": "ChoosingCollection", "sources": 2}}}}
-{"cmd": "wait", "for": {"key": "upload-albums"}, "timeout_ms": 120000}
+{"cmd": "wait", "for": {"key": "upload-choice"}, "timeout_ms": 120000}
 {"cmd": "tap", "label": "Upload to rune-upload-test"}
 {"cmd": "wait", "for": {"key": "upload-dismiss"}, "timeout_ms": 600000, "expect": {"state": {"upload": {"state": "Done"}}}}
 {"cmd": "state"}
@@ -94,7 +97,7 @@
 
 # --- Duplicate: same file again settles AlreadyPresent, no second upload. ---
 {"cmd": "drop_files", "paths": ["/tmp/ente-rune-upload-real/up-a.jpg"], "expect": {"state": {"upload": {"state": "ChoosingCollection", "sources": 1}}}}
-{"cmd": "wait", "for": {"key": "upload-albums"}, "timeout_ms": 120000}
+{"cmd": "wait", "for": {"key": "upload-choice"}, "timeout_ms": 120000}
 {"cmd": "tap", "label": "Upload to rune-upload-test"}
 {"cmd": "wait", "for": {"key": "upload-dismiss"}, "timeout_ms": 600000, "expect": {"state": {"upload": {"state": "Done"}}}}
 {"cmd": "state"}

@@ -209,12 +209,15 @@ mod tests {
     #[test]
     fn streaming_split_matches_one_shot() {
         let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
-        let one_shot = digest_of(&data);
+        // Independent oracle (Python hashlib md5 of the same bytes), so a
+        // length-dependent error cannot cancel out between the two sides.
+        let expected = "a24f1e3ef66950e1327f210e3997ba2c";
+        assert_eq!(digest_of(&data), expected, "one-shot 1000-byte digest");
         for split in [1usize, 55, 56, 63, 64, 65, 119, 120, 127, 128, 999] {
             let mut hasher = Md5::new();
             hasher.update(&data[..split]);
             hasher.update(&data[split..]);
-            assert_eq!(hex(&hasher.finalize()), one_shot, "split at {split}");
+            assert_eq!(hex(&hasher.finalize()), expected, "split at {split}");
         }
     }
 
