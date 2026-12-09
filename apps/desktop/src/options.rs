@@ -211,6 +211,11 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
             return Err("--clock needs --agent".into());
         }
     }
+    if out.mock_album && !out.mock {
+        // Without --mock the flag would silently do nothing while the
+        // session runs against the production endpoint/profile.
+        return Err("--mock-album needs --mock".into());
+    }
     Ok(out)
 }
 
@@ -249,6 +254,15 @@ mod tests {
         assert_eq!(parse(args("--bench out.json")).unwrap().bench, Some("out.json".into()));
         let o = parse(args("--bench --fixture 5")).unwrap();
         assert_eq!((o.bench, o.fixture), (Some("bench/out/results.json".into()), Some(5)));
+    }
+
+    #[test]
+    fn mock_album_needs_mock() {
+        assert_eq!(
+            parse(args("--agent --mock-album")).unwrap_err(),
+            "--mock-album needs --mock"
+        );
+        assert!(parse(args("--agent --mock --mock-album")).unwrap().mock_album);
     }
 
     #[test]

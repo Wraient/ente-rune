@@ -128,12 +128,14 @@ pub(crate) fn collect_effects(s: &mut State) {
 /// `uncategorized` is offered for uploads (:135-136). Incoming shares are
 /// excluded wholesale: `AlbumEntry` carries no share role, so viewer and
 /// editor shares are indistinguishable here and only writable destinations
-/// may be offered. Order is the Ready list's own order — the albums sort
-/// (priority descending, then the user's sort, then id;
-/// `collection-summary.ts:99-120`) matches the selector's
-/// `sortCollectionSummaries` + `sortPriority` passes
-/// (`CollectionSelector.tsx:144-148`); the selector's active-collection-first
-/// pass has no counterpart yet (this shell has no open album).
+/// may be offered. Order is the selector's own, independent of the overview
+/// (Ready) sort: name A→Z first (`useCollectionsSortBy` default `"name-asc"`,
+/// `CollectionSelector.tsx:96`; `sortCollectionSummaries`,
+/// `collection-summary.ts:99-120`), then the stable `sortPriority` pass
+/// lifting uncategorized and pinned albums ahead
+/// (`CollectionSelector.tsx:144-148`) — net: uncategorized, pinned, then
+/// name A→Z. The selector's active-collection-first pass has no counterpart
+/// yet (this shell has no open album).
 pub(crate) fn album_options(s: &State) -> Vec<AlbumOption> {
     match s.albums.state() {
         AlbumsState::Ready(data) => album_options_from(&data.albums),
@@ -141,9 +143,10 @@ pub(crate) fn album_options(s: &State) -> Vec<AlbumOption> {
     }
 }
 
-/// The eligible subset of `entries`, in entry order; see [`album_options`].
+/// The eligible subset of `entries` in selector order (see
+/// [`album_options`]); the sort is stable, so name ties keep entry order.
 pub(crate) fn album_options_from(entries: &[AlbumEntry]) -> Vec<AlbumOption> {
-    entries
+    let mut eligible: Vec<&AlbumEntry> = entries
         .iter()
         .filter(|entry| {
             matches!(
@@ -151,6 +154,15 @@ pub(crate) fn album_options_from(entries: &[AlbumEntry]) -> Vec<AlbumOption> {
                 AlbumKind::Album | AlbumKind::SharedByMe | AlbumKind::Uncategorized
             )
         })
+        .collect();
+    eligible.sort_by(|a, b| {
+        let rank = |entry: &AlbumEntry| (entry.kind != AlbumKind::Uncategorized, !entry.pinned);
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    eligible
+        .into_iter()
         .map(|entry| AlbumOption {
             id: entry.id,
             name: entry.name.clone(),

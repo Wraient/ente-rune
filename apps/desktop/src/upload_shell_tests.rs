@@ -210,35 +210,37 @@ fn the_button_and_the_drop_target_stop_while_a_selection_is_open() {
 }
 
 #[test]
-fn album_options_keep_only_writable_kinds_in_ready_order() {
+fn album_options_filter_kinds_and_sort_in_selector_order() {
     use ente_feature_albums::machine::{AlbumEntry, AlbumKind};
 
-    fn entry(id: i64, kind: AlbumKind) -> AlbumEntry {
+    fn entry(id: i64, name: &str, kind: AlbumKind, pinned: bool) -> AlbumEntry {
         AlbumEntry {
             id,
-            name: format!("album-{id}"),
+            name: name.to_string(),
             file_count: 3,
             cover_file_id: None,
             kind,
-            pinned: false,
-            updated_us: None,
+            pinned,
+            updated_us: Some(1000 - id),
         }
     }
 
-    // Ready order is the albums sort (priority, then user sort); the mapping
-    // keeps it and drops every kind the upload selector never offers.
+    // Entries arrive in overview (updated-desc) order; the mapping drops
+    // every kind the upload selector never offers and re-sorts into the
+    // selector's own order: uncategorized, pinned, then name A→Z.
     let entries = vec![
-        entry(1, AlbumKind::Favourites),
-        entry(2, AlbumKind::Album),
-        entry(3, AlbumKind::SharedWithMe),
-        entry(4, AlbumKind::SharedByMe),
-        entry(5, AlbumKind::Hidden),
-        entry(6, AlbumKind::Uncategorized),
-        entry(7, AlbumKind::SharedFavourites),
+        entry(1, "aaa-favourites", AlbumKind::Favourites, false),
+        entry(2, "zebra", AlbumKind::Album, false),
+        entry(3, "mmm-incoming", AlbumKind::SharedWithMe, false),
+        entry(4, "Mango", AlbumKind::SharedByMe, true),
+        entry(5, "hhh-hidden", AlbumKind::Hidden, false),
+        entry(6, "zzz-uncategorized", AlbumKind::Uncategorized, false),
+        entry(7, "sss-shared-fav", AlbumKind::SharedFavourites, false),
+        entry(8, "apple", AlbumKind::Album, true),
     ];
     let options = crate::upload_shell::album_options_from(&entries);
     let ids: Vec<i64> = options.iter().map(|o| o.id).collect();
-    assert_eq!(ids, [2, 4, 6]);
-    assert_eq!(options[0].name, "album-2");
+    assert_eq!(ids, [6, 8, 4, 2]);
+    assert_eq!(options[0].name, "zzz-uncategorized");
     assert_eq!(options[0].file_count, 3);
 }
