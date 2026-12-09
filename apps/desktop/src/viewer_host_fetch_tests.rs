@@ -3,7 +3,7 @@
 //! delivered bytes, progress follows the live fetch attempt, slow links are not
 //! deadline-bound, and closing retires the in-flight fetch.
 use super::shell_tests::{runtime, settle_gallery};
-use super::viewer_host_staging_tests::{answer_failed, answer_progress, current, live_token, open_file};
+use super::viewer_host_staging_tests::{answer_failed, answer_progress, current, live_token, open_file, slot_token};
 use super::*;
 use ente_feature_viewer::source::SourcePhase;
 use ente_feature_viewer::{SlotState, ViewerProgress, ViewerState};
@@ -11,7 +11,7 @@ use ente_sync::{ViewerAnswer, ViewerFailure, ViewerTicket};
 use rune::{Key, KeyEvent};
 
 #[test]
-fn a_fetch_failure_colliding_with_an_outstanding_decode_still_fails_the_fetch() {
+fn a_fetch_failure_with_an_outstanding_decode_still_fails_the_fetch() {
     let mut rt = runtime();
     settle_gallery(&mut rt);
     rt.state.gallery.model.tiles.source = ente_feature_gallery::machine::Source::Engine;
@@ -19,10 +19,9 @@ fn a_fetch_failure_colliding_with_an_outstanding_decode_still_fails_the_fetch() 
     let items: Vec<i64> = rt.state.gallery.model.items.iter().map(|item| item.id).collect();
     let (a, b) = (items[0], items[1]);
     open_file(&mut rt, a);
-    // A's decode owns a slots-machine attempt while the source still fetches under its
-    // own counter; the staged admission stands in for the engine decode the fixture
-    // runtime cannot run.
-    let attempt = live_token(&rt, a);
+    // Stage A's fetch delivery under the slot's attempt; the staged admission
+    // stands in for the engine decode the fixture runtime cannot run.
+    let attempt = slot_token(&rt, a);
     rt.state.viewer.dispatch(
         0.0,
         ente_feature_viewer::ViewerEvent::FetchReady {
@@ -39,15 +38,14 @@ fn a_fetch_failure_colliding_with_an_outstanding_decode_still_fails_the_fetch() 
         other => panic!("the slot is decoding: {other:?}"),
     };
     rt.state.pending_decodes.insert((a, decode));
-    // Right to B: B's fetch mints the source attempt A's decode already holds. The
-    // journey must keep that collision, or the test no longer pins the routing.
+    // Right to B while A's decode record is still outstanding.
     rt.key(KeyEvent::from(Key::Right));
     rt.frame(1.0);
     assert_eq!(current(&rt), b);
     let live = live_token(&rt, b);
-    assert_eq!(
+    assert_ne!(
         live, decode,
-        "B's source attempt collides with A's outstanding decode attempt"
+        "one ticket counter: B's fetch attempt never collides with A's decode attempt"
     );
     answer_failed(&mut rt, b, ViewerFailure::Transient);
     assert!(
@@ -55,8 +53,7 @@ fn a_fetch_failure_colliding_with_an_outstanding_decode_still_fails_the_fetch() 
             rt.state.viewer_source.phase(),
             SourcePhase::Retrying { file, attempt, retries: 1, .. } if file == b && attempt == live
         ),
-        "a fetch failure reaches the source machine even when its attempt is an \
-         outstanding decode attempt: {:?}",
+        "a fetch failure reaches the source machine beside an outstanding decode: {:?}",
         rt.state.viewer_source.phase()
     );
 }
@@ -75,6 +72,7 @@ fn a_retryable_decode_failure_redecodes_the_delivered_bytes() {
     let attempt = live_token(&rt, id);
     ente_feature_viewer::source::step(
         &mut rt.state.viewer_source,
+        rt.state.viewer.state_mut().ticket_counter(),
         0.0,
         ente_feature_viewer::source::SourceEvent::Ready {
             file: id,
@@ -87,11 +85,12 @@ fn a_retryable_decode_failure_redecodes_the_delivered_bytes() {
         "the source shows the delivered file: {:?}",
         rt.state.viewer_source.phase()
     );
+    let slot_attempt = slot_token(&rt, id);
     rt.state.viewer.dispatch(
         0.0,
         ente_feature_viewer::ViewerEvent::FetchReady {
             file_id: id,
-            attempt,
+            attempt: slot_attempt,
             source: ente_feature_viewer::FullSource::Synthetic { seed: id as u64 },
         },
     );
@@ -171,10 +170,8 @@ fn download_progress_follows_the_live_fetch_attempt() {
     let items: Vec<i64> = rt.state.gallery.model.items.iter().map(|item| item.id).collect();
     let (a, b) = (items[0], items[1]);
     open_file(&mut rt, a);
-    // Complete A's decode first, so B's later admission diverges deterministically
-    // from its source attempt: the decode allocates from the slots counter while
-    // the source counter advances only per fetch.
-    let first = live_token(&rt, a);
+    // Complete A's decode first, under the slot's attempt.
+    let first = slot_token(&rt, a);
     rt.state.viewer.dispatch(
         0.0,
         ente_feature_viewer::ViewerEvent::FetchReady {
@@ -210,8 +207,9 @@ fn download_progress_follows_the_live_fetch_attempt() {
     rt.key(KeyEvent::from(Key::Right));
     rt.frame(1.0);
     assert_eq!(current(&rt), b);
-    // The second photo's slot attempt already diverges from its source attempt; the
-    // journey must keep that divergence, or the test no longer pins the mapping.
+    // The second photo's slot attempt differs from its source attempt (its
+    // admission and its fetch mint separately from the one counter), so the
+    // mapping must translate between them.
     let ViewerState::Open(open) = rt.state.viewer.state() else {
         panic!("viewer open");
     };
@@ -289,10 +287,9 @@ fn closing_the_viewer_retires_the_in_flight_fetch() {
     let items: Vec<i64> = rt.state.gallery.model.items.iter().map(|item| item.id).collect();
     let (a, b) = (items[0], items[1]);
     open_file(&mut rt, a);
-    // Complete A's decode, so B's later admission diverges deterministically from its
-    // source attempt: the cancel must name the source attempt, not the slot attempt
-    // the effect carries.
-    let attempt = live_token(&rt, a);
+    // Complete A's decode first: the cancel for B must name the source
+    // attempt, not the slot attempt the effect carries.
+    let attempt = slot_token(&rt, a);
     rt.state.viewer.dispatch(
         0.0,
         ente_feature_viewer::ViewerEvent::FetchReady {
@@ -359,9 +356,10 @@ fn closing_the_viewer_retires_the_in_flight_fetch() {
         rt.state.test_sent_viewer,
         [
             viewer_host::TestViewerSent::CancelFetch { attempt: live },
+            viewer_host::TestViewerSent::CancelFetch { attempt: slot },
             viewer_host::TestViewerSent::Close,
         ],
-        "the close retires the live fetch, then the runner"
+        "the close retires the live fetch, the slot's superseded attempt, then the runner"
     );
 }
 
@@ -403,10 +401,8 @@ fn a_decode_failure_during_a_refetch_reaches_the_decode_not_the_source() {
     let items: Vec<i64> = rt.state.gallery.model.items.iter().map(|item| item.id).collect();
     let (a, v) = (items[0], items[1]);
     open_file(&mut rt, a);
-    // A's decode is outstanding when the user detours to a video and back. The
-    // detour issues no source fetch, so the return refetch reuses the decode's
-    // number — a same-file attempt collision the routing must survive.
-    let attempt = live_token(&rt, a);
+    // A's decode is outstanding when the user detours to a video and back.
+    let attempt = slot_token(&rt, a);
     rt.state.viewer.dispatch(
         0.0,
         ente_feature_viewer::ViewerEvent::FetchReady {
@@ -432,12 +428,12 @@ fn a_decode_failure_during_a_refetch_reaches_the_decode_not_the_source() {
     rt.frame(1.0);
     assert_eq!(current(&rt), a);
     let live = live_token(&rt, a);
-    assert_eq!(
+    assert_ne!(
         live, decode,
-        "the return refetch collides with the outstanding decode attempt"
+        "one ticket counter: the return refetch never reuses the decode attempt"
     );
-    // Corrupt bytes fail the decode terminally; the fetch they collide with is
-    // healthy and must not consume a retry for them.
+    // Corrupt bytes fail the decode terminally; the live fetch is healthy
+    // and must not consume a retry for them.
     let ticket = ViewerTicket {
         generation: 0,
         attempt: decode,
@@ -468,7 +464,7 @@ fn a_decode_failure_during_a_refetch_reaches_the_decode_not_the_source() {
             rt.state.viewer_source.phase(),
             SourcePhase::Fetching { file, attempt, .. } if file == a && attempt == live
         ),
-        "the live refetch survives the colliding decode failure: {:?}",
+        "the live refetch survives the decode failure: {:?}",
         rt.state.viewer_source.phase()
     );
 }
@@ -482,7 +478,7 @@ fn a_dropped_decode_stops_shadowing_later_fetch_failures() {
     let items: Vec<i64> = rt.state.gallery.model.items.iter().map(|item| item.id).collect();
     let (a, far) = (items[0], items[5]);
     open_file(&mut rt, a);
-    let attempt = live_token(&rt, a);
+    let attempt = slot_token(&rt, a);
     rt.state.viewer.dispatch(
         0.0,
         ente_feature_viewer::ViewerEvent::FetchReady {

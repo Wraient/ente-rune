@@ -4,7 +4,7 @@
 use super::support::*;
 use super::*;
 use crate::VIEWER_CACHE_BYTES;
-use crate::slots::{FetchFailure, SlotState};
+use crate::slots::{FetchFailure, MAX_SINGLE_IMAGE_BYTES, SlotState};
 use crate::{FileKind, ViewerItem};
 
 #[test]
@@ -350,9 +350,11 @@ fn oversize_decode_parks_without_evicting_neighbours() {
     assert!(fx.is_empty(), "a parked decode emits nothing");
 }
 #[test]
-fn unknown_dims_reserve_the_worst_case() {
-    // No dimensions on file: admission reserves the 128 MiB maximum so the books
-    // bound reality while the bytes fly; a 100 MiB decode fits inside it.
+fn unknown_dims_reserve_at_decode_not_at_fetch() {
+    // No dimensions on file (the engine's gallery items carry none): fetch
+    // admission reserves nothing, so a neighbour still preloads beside a
+    // grown current slide. The bound lands at decode, where the cap is the
+    // remaining budget and the settle accounts the measured bytes.
     fn anon(id: i64) -> ViewerItem {
         ViewerItem {
             id,
@@ -366,7 +368,11 @@ fn unknown_dims_reserve_the_worst_case() {
         }
     }
     let (mut state, fx) = open_of(vec![anon(0), anon(1)], 0);
-    assert_eq!(state.reserved_bytes(), 128 * 1024 * 1024);
+    assert_eq!(
+        state.reserved_bytes(),
+        0,
+        "unknown dims reserve nothing at fetch admission"
+    );
     let attempt = fetch_attempt(&fx, 0);
     let fx = step(
         &mut state,
@@ -377,6 +383,7 @@ fn unknown_dims_reserve_the_worst_case() {
             source: ready_source(0),
         },
     );
+    assert_eq!(decode_cap_issued(&fx, 0), MAX_SINGLE_IMAGE_BYTES);
     let decode = decode_attempt(&fx, 0);
     let fx = step(
         &mut state,
@@ -389,15 +396,25 @@ fn unknown_dims_reserve_the_worst_case() {
     );
     assert!(fx.iter().any(|e| matches!(e, ViewerEffect::PaintFull { .. })));
     assert_eq!(state.reserved_bytes(), 100_000_000);
-    // The neighbour cannot join while the grown current fills the budget.
-    assert!(open_state(&state).slots.iter().all(|s| s.file_id != 1));
-    // Moving on evicts the grown slide and admits the next one.
-    let fx = step(&mut state, 0.0, ViewerEvent::Next);
-    assert!(
-        fx.iter()
-            .any(|e| matches!(e, ViewerEffect::FetchFullFile { file_id: 1, .. }))
+    // The neighbour's fetch preloads beside the 100 MB current slide; under
+    // the old worst-case reservation it could not join at all.
+    let neighbour = fetch_attempt(&fx, 1);
+    assert!(matches!(slot_state(&state, 1), SlotState::Fetching { .. }));
+    // Its decode is capped at the bytes the budget has left.
+    let fx = step(
+        &mut state,
+        0.0,
+        ViewerEvent::FetchReady {
+            file_id: 1,
+            attempt: neighbour,
+            source: ready_source(1),
+        },
     );
-    assert!(state.reserved_bytes() <= VIEWER_CACHE_BYTES);
+    assert_eq!(
+        decode_cap_issued(&fx, 1),
+        VIEWER_CACHE_BYTES - 100_000_000,
+        "a neighbour decode reserves from the remaining budget, not a phantom worst case"
+    );
 }
 
 #[test]

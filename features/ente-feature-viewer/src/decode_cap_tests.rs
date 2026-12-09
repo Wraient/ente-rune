@@ -446,9 +446,11 @@ fn stale_current_estimate_refuses_once_then_retries_at_the_full_cap() {
 #[test]
 fn swiping_onto_a_fetching_slide_keeps_the_cached_neighbour() {
     // Five accurate 48 MiB slides against the 144 MiB budget. Open at 1, let
-    // 0/1/2 load, then Next and Next again before slide 3's fetch finishes:
-    // decoding slide 3 reserves its 48 MiB estimate beside slide 2's cached 48
-    // MiB, so slide 2 stays Ready instead of being evicted and re-fetched.
+    // 1/2 load and 3 start fetching, then Next and Next again before slide 3's
+    // fetch finishes: decoding slide 3 reserves its 48 MiB estimate beside
+    // slide 2's cached 48 MiB, so slide 2 stays Ready instead of being evicted
+    // and re-fetched. The directional window admits 3 (second ahead) before 0
+    // (behind), so 0 never loads here.
     let all = vec![
         big_item(0, 4000, 3000),
         big_item(1, 4000, 3000),
@@ -459,7 +461,7 @@ fn swiping_onto_a_fetching_slide_keeps_the_cached_neighbour() {
     let (mut state, fx) = open_of(all, 1);
     let mut peak = 0;
     track_peak(&mut peak, &state);
-    // Current first, then forward bias: 1, 2, 0. Each completion's effects
+    // Current first, then travel-ahead: 1, 2, 3. Each completion's effects
     // admit the next slide.
     let a1 = fetch_attempt(&fx, 1);
     let fx = step(
@@ -505,28 +507,14 @@ fn swiping_onto_a_fetching_slide_keeps_the_cached_neighbour() {
         },
     );
     track_peak(&mut peak, &state);
-    let a0 = fetch_attempt(&fx, 0);
-    let fx = step(
-        &mut state,
-        0.0,
-        ViewerEvent::FetchReady {
-            file_id: 0,
-            attempt: a0,
-            source: ready_source(0),
-        },
+    // The second ahead (3) admits before the behind slide (0): 3 fetches while
+    // 0 stays out, and the budget holds exactly three estimates.
+    let a3 = fetch_attempt(&fx, 3);
+    assert!(
+        fx.iter()
+            .all(|e| !matches!(e, ViewerEffect::FetchFullFile { file_id: 0, .. })),
+        "the behind slide waits for both ahead slides: {fx:?}"
     );
-    track_peak(&mut peak, &state);
-    let d0 = decode_attempt(&fx, 0);
-    let _ = step(
-        &mut state,
-        0.0,
-        ViewerEvent::Decoded {
-            file_id: 0,
-            attempt: d0,
-            result: Ok(fixture_image(4000, 3000)),
-        },
-    );
-    track_peak(&mut peak, &state);
     assert!(matches!(
         slot_state(&state, 1),
         SlotState::Ready { bytes: 48_000_000, .. }
@@ -535,16 +523,12 @@ fn swiping_onto_a_fetching_slide_keeps_the_cached_neighbour() {
         slot_state(&state, 2),
         SlotState::Ready { bytes: 48_000_000, .. }
     ));
-    assert!(matches!(
-        slot_state(&state, 0),
-        SlotState::Ready { bytes: 48_000_000, .. }
-    ));
+    assert!(matches!(slot_state(&state, 3), SlotState::Fetching { .. }));
     assert_eq!(state.reserved_bytes(), 144_000_000);
-    // First swipe: slide 0 drops out of the window, slide 3 starts fetching.
-    let fx = step(&mut state, 0.0, ViewerEvent::Next);
+    // First swipe: slide 3 is already fetching, slide 4 waits on the full budget.
+    let _ = step(&mut state, 0.0, ViewerEvent::Next);
     track_peak(&mut peak, &state);
     assert_eq!(open_state(&state).index, 2);
-    let a3 = fetch_attempt(&fx, 3);
     // Second swipe before slide 3's fetch finishes: slide 1 drops, slide 3 is
     // now the current slide while still fetching.
     let _ = step(&mut state, 0.0, ViewerEvent::Next);

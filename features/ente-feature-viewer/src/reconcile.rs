@@ -11,7 +11,7 @@ use crate::machine::ViewerEffect;
 use crate::open::OpenViewer;
 use crate::slots::{
     CapSource, DownloadProgress, FailureDisposition, FullSource, MAX_ATTEMPTS, MAX_SINGLE_IMAGE_BYTES, SlotEntry,
-    SlotEvent, SlotState, SlotStep, VIEWER_CACHE_BYTES, estimate_bytes, step_slot,
+    SlotEvent, SlotState, SlotStep, VIEWER_CACHE_BYTES, admission_bytes, dims_known, estimate_bytes, step_slot,
 };
 use crate::{FileKind, Source};
 
@@ -195,8 +195,9 @@ pub(crate) fn downscale_to_box(mut image: ente_media::Rgba, box_w: u32, box_h: u
 /// Places a freshly decoded image: while over budget, evicts non-current slots
 /// farthest from the current slide first. The reservation covered an estimate, but
 /// the decoded bytes are real and can be larger (known dimensions can be stale;
-/// unknown dimensions reserve 128 MiB), so admission-time estimates alone cannot bound the
-/// total. The current slide always paints (its bytes are why the viewer is open; a
+/// unknown dimensions reserve nothing at fetch admission), so admission-time
+/// estimates alone cannot bound the total: the decode cap and this settle are
+/// the bound. The current slide always paints (its bytes are why the viewer is open; a
 /// single image never exceeds the budget alone); a neighbour that still does not
 /// fit parks as `BudgetSkipped` with zero bytes instead of ping-ponging fetch/decode.
 fn settle_ready(open: &mut OpenViewer, file_id: i64, image: ente_media::Rgba, fx: &mut Vec<ViewerEffect>) {
@@ -264,8 +265,9 @@ fn park_slot(open: &mut OpenViewer, pos: usize, known_bytes: usize) {
 
 /// Index of the next eviction victim: the reserved-bytes holder farthest from
 /// the current slide in window order, among slots the predicate keeps. Ties
-/// evict the previous neighbour before the next one, matching forward-biased
-/// admission — the next slide is the one a swipe lands on.
+/// evict the behind-side neighbour first — the window is travel-ordered with
+/// the behind slide earliest, so the earlier entry is the one a swipe lands on
+/// last in both travel directions.
 fn farthest_evictable(
     slots: &[SlotEntry],
     win: &[i64],
@@ -442,12 +444,22 @@ pub(crate) fn decode_cap(
             .iter()
             .find(|it| it.id == file_id)
             .map_or(MAX_SINGLE_IMAGE_BYTES, estimate_bytes);
+        let known = open.items.iter().find(|it| it.id == file_id).is_some_and(dims_known);
         let (cap, issued) = match intent {
             CapSource::Promoted | CapSource::Full => (MAX_SINGLE_IMAGE_BYTES, intent),
             CapSource::Estimate if estimate >= MAX_SINGLE_IMAGE_BYTES => (MAX_SINGLE_IMAGE_BYTES, CapSource::Full),
             CapSource::Estimate => (estimate, CapSource::Estimate),
         };
-        evict_to_fit(open, Some(file_id), cap.saturating_sub(own_bytes), fx);
+        // Unknown dimensions issue the full cap but evict nothing for it:
+        // `settle_ready` bounds by measured bytes once known, and evicting
+        // for a worst case the decode may not need discards the preload.
+        // A promoted attempt has proven larger than its room, so it evicts.
+        let evict_for = if intent == CapSource::Full && !known {
+            0
+        } else {
+            cap.saturating_sub(own_bytes)
+        };
+        evict_to_fit(open, Some(file_id), evict_for, fx);
         return (cap, issued);
     }
     let cap = MAX_SINGLE_IMAGE_BYTES.min(VIEWER_CACHE_BYTES.saturating_sub(open.reserved_bytes() - own_bytes));
@@ -569,8 +581,11 @@ pub(crate) fn reconcile_and_admit(open: &mut OpenViewer, now: f64, fx: &mut Vec<
             .iter()
             .any(|s| s.file_id == cid && matches!(s.state, SlotState::Backoff { .. }))
     });
-    // Admission order is current, next, then previous: forward bias matches the
-    // official forward-heavy preload, while the window itself stays symmetric.
+    // Admission order is current, then the window after it in window order, then
+    // the window before it. The window itself is travel-ordered
+    // (`[behind, current, ahead, ahead + 1]`), so this admits the two
+    // travel-ahead slides before the behind one — matching the official
+    // forward-heavy preload in both travel directions.
     let mut order = Vec::with_capacity(win.len());
     if let Some(cid) = current_image_id {
         order.push(cid);
@@ -619,6 +634,10 @@ pub(crate) fn reconcile_and_admit(open: &mut OpenViewer, now: f64, fx: &mut Vec<
         // `swap_remove` earlier slots, so a saved index would point at the wrong
         // slot (or past the end) by the time the new state is written.
         let estimate = estimate_bytes(item);
+        // Admission reservation is the estimate only when dims are known; an
+        // unknown-dimension slide reserves nothing at fetch time and is
+        // bounded at decode instead (`slots::admission_bytes`).
+        let admission = admission_bytes(item);
         let (retries, intent, known_bytes) = match open.slots.iter().find(|s| s.file_id == fid) {
             None => (
                 promoted_retries.unwrap_or(0),
@@ -627,10 +646,10 @@ pub(crate) fn reconcile_and_admit(open: &mut OpenViewer, now: f64, fx: &mut Vec<
                 } else {
                     CapSource::for_estimate(estimate)
                 },
-                estimate,
+                admission,
             ),
             Some(slot) => match &slot.state {
-                SlotState::Backoff { retries, due, cap, .. } if now >= *due => (*retries, *cap, estimate),
+                SlotState::Backoff { retries, due, cap, .. } if now >= *due => (*retries, *cap, admission),
                 SlotState::BudgetSkipped { known_bytes }
                     if open.reserved_bytes() + *known_bytes <= VIEWER_CACHE_BYTES =>
                 {
@@ -646,15 +665,19 @@ pub(crate) fn reconcile_and_admit(open: &mut OpenViewer, now: f64, fx: &mut Vec<
         };
 
         // The current slide reserves for the cap class it will issue; a
-        // neighbour reserves its size figure (the fit check below bounds it),
-        // whatever class it carries.
+        // neighbour reserves its admission figure (the fit check below
+        // bounds it), whatever class it carries. Only a promoted attempt
+        // reserves the full cap up front; a fresh full-cap attempt reserves
+        // its admission figure (nothing, for unknown dimensions).
         let need = match intent {
-            CapSource::Promoted | CapSource::Full => MAX_SINGLE_IMAGE_BYTES,
-            CapSource::Estimate => known_bytes,
+            CapSource::Promoted => MAX_SINGLE_IMAGE_BYTES,
+            CapSource::Estimate | CapSource::Full => known_bytes,
         };
         if is_current {
             evict_to_fit(open, Some(fid), need, fx);
-        } else if open.reserved_bytes() + known_bytes > VIEWER_CACHE_BYTES {
+        } else if open.reserved_bytes() + known_bytes > VIEWER_CACHE_BYTES
+            || open.reserved_bytes() >= VIEWER_CACHE_BYTES
+        {
             continue;
         }
 

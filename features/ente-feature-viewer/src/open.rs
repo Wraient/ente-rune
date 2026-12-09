@@ -6,6 +6,7 @@
 use crate::machine::{ViewerEffect, ViewerState};
 use crate::reconcile;
 use crate::slots::FailureDisposition;
+use crate::view::ViewerView;
 use crate::viewport::{fit_scale, pan_area};
 use crate::{
     ControlsState, ExifSummary, FULLSCREEN_AUTO_HIDE_SECS, FileKind, MAX_SLOTS, SlotEntry, SlotState, Source,
@@ -34,6 +35,18 @@ pub enum OverlayState {
 pub enum WakeTracker {
     Unarmed,
     Armed { deadline: f64, timer: u64 },
+}
+
+/// Direction of travel for the directional prefetch window. PhotoSwipe's
+/// `preload: [1, 2]` (`photoswipe-core.ts` leaves it unset at 82415ed, so the
+/// 5.4.4 default applies) loads two slides in the travel direction and one
+/// behind; the initial direction is forward, matching PhotoSwipe's
+/// no-difference load.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TravelDir {
+    #[default]
+    Forward,
+    Backward,
 }
 
 /// What the view paints over the current slide while it loads
@@ -73,6 +86,10 @@ pub struct OpenViewer {
     pub(crate) slots: Vec<SlotEntry>,
     pub(crate) next_attempt: u64,
     pub(crate) wake: WakeTracker,
+    /// Last navigation direction. `Next` sets `Forward`, `Prev` sets `Backward`;
+    /// only an actual move changes it, so a clamped press at a short-list end
+    /// keeps the window PhotoSwipe would keep (no slide change, no reload).
+    pub(crate) direction: TravelDir,
 }
 
 impl OpenViewer {
@@ -92,6 +109,17 @@ impl OpenViewer {
         self.slots.iter().find(|s| s.file_id == id)
     }
 
+    /// The live fetch attempt the slots hold for `file_id`, if its slot is
+    /// `Fetching`. The host prefetches window neighbours under this attempt and
+    /// accepts engine answers only for it, so a superseded admission's answer
+    /// stays silent.
+    pub fn fetching_attempt(&self, file_id: i64) -> Option<u64> {
+        self.slots.iter().find_map(|slot| match &slot.state {
+            SlotState::Fetching { attempt, .. } if slot.file_id == file_id => Some(*attempt),
+            _ => None,
+        })
+    }
+
     /// Currently reserved decoded bytes, summed from the live slot states on
     /// demand — never a running total, so the books cannot drift from the
     /// states they account.
@@ -99,16 +127,25 @@ impl OpenViewer {
         self.slots.iter().map(|s| s.state.reserved_bytes()).sum()
     }
 
-    /// Ordered prefetch window `[previous image, current, next image]` of still
-    /// images. Neighbours wrap around the list ends (matching the wrapped
-    /// navigation, and PhotoSwipe's `getLoopedIndex` preloading), looking past
-    /// videos and live photos. Official default is directional `preload: [1, 2]`
-    /// counted in slides; S4 keeps one image each way (see `docs/design/viewer.md`
-    /// for why not `[1, 2]`). Non-images never enter the window (PLAN D8).
+    /// Ordered directional prefetch window `[behind, current, ahead, ahead + 1]`
+    /// of still images in travel order: the current slide, two ahead in the
+    /// travel direction, one behind — PhotoSwipe's `preload: [1, 2]`
+    /// (`photoswipe-core.ts` leaves it unset at 82415ed, so the 5.4.4 default
+    /// in `web/packages/gallery/package.json:21` applies; `getLoopedIndex`
+    /// wraps the ends exactly like the navigation below). Neighbours wrap
+    /// around the list ends and look past videos and live photos (PLAN D8);
+    /// short lists wrap and dedupe instead of staying empty. The order doubles
+    /// as the admission and eviction order: `reconcile` admits current first,
+    /// then the window after it, then the window before it, and equidistant
+    /// eviction drops the earlier (behind-side) entry first.
     pub fn window_ids(&self) -> Vec<i64> {
         let mut ids = Vec::with_capacity(MAX_SLOTS);
-        if let Some(prev) = self.neighbour(-1) {
-            ids.push(prev);
+        let (back, fore) = match self.direction {
+            TravelDir::Forward => (-1, 1),
+            TravelDir::Backward => (1, -1),
+        };
+        if let Some(behind) = self.neighbour_n(back, 1) {
+            ids.push(behind);
         }
         if let Some(current) = self.items.get(self.index)
             && current.kind == FileKind::Image
@@ -116,30 +153,38 @@ impl OpenViewer {
         {
             ids.push(current.id);
         }
-        if let Some(next) = self.neighbour(1)
-            && !ids.contains(&next)
-        {
-            ids.push(next);
+        for n in 1..=2 {
+            if let Some(ahead) = self.neighbour_n(fore, n)
+                && !ids.contains(&ahead)
+            {
+                ids.push(ahead);
+            }
         }
         ids
     }
 
-    /// Nearest still image `step` slides away (`-1` behind, `+1` ahead), wrapping
-    /// around the list ends and skipping the current slide and non-images.
-    fn neighbour(&self, step: isize) -> Option<i64> {
-        if self.items.len() < 2 {
+    /// The `n`th still image `n` image-steps away in direction `dir` (`-1`
+    /// behind, `+1` ahead), wrapping around the list ends and looking past
+    /// non-images and the current slide. `None` on lists with no other still
+    /// image, or when the walk circles back to the current slide first (short
+    /// lists and heavy video mixes: the caller dedupes what this returns).
+    fn neighbour_n(&self, dir: isize, n: usize) -> Option<i64> {
+        if self.items.len() < 2 || n == 0 {
             return None;
         }
         let len = self.items.len() as isize;
         let mut idx = self.index as isize;
+        let mut found = 0;
         for _ in 0..len {
-            idx = (idx + step).rem_euclid(len);
+            idx = (idx + dir).rem_euclid(len);
             if idx as usize == self.index {
                 return None;
             }
-            let item = &self.items[idx as usize];
-            if item.kind == FileKind::Image {
-                return Some(item.id);
+            if self.items[idx as usize].kind == FileKind::Image {
+                found += 1;
+                if found == n {
+                    return Some(self.items[idx as usize].id);
+                }
             }
         }
         None
@@ -242,7 +287,7 @@ impl OpenViewer {
                 let Some(item) = self.items.iter().find(|it| it.id == *id) else {
                     return false;
                 };
-                self.reserved_bytes() + crate::slots::estimate_bytes(item) <= crate::slots::VIEWER_CACHE_BYTES
+                self.reserved_bytes() + crate::slots::admission_bytes(item) <= crate::slots::VIEWER_CACHE_BYTES
             })
             .map(|(_, due)| due)
             .reduce(f64::min);
@@ -266,6 +311,27 @@ impl OpenViewer {
         let attempt = self.next_attempt;
         self.next_attempt += 1;
         attempt
+    }
+}
+
+impl ViewerState {
+    /// The one ticket counter every fetch, decode and timer attempt is minted
+    /// from, preserved across close/open. The host lends it to the source
+    /// machine per step, so every ticket shares one strictly increasing space.
+    pub fn ticket_counter(&mut self) -> &mut u64 {
+        match self {
+            ViewerState::Closed { next_attempt } => next_attempt,
+            ViewerState::Open(open) => &mut open.next_attempt,
+        }
+    }
+}
+
+impl ViewerView {
+    /// Mutable state access for the host's per-step ticket-counter loan (see
+    /// [`ViewerState::ticket_counter`]); dispatch remains the only mutation
+    /// path for transitions themselves.
+    pub fn state_mut(&mut self) -> &mut ViewerState {
+        &mut self.state
     }
 }
 
@@ -332,6 +398,7 @@ pub(crate) fn open_session(
         slots: Vec::new(),
         next_attempt,
         wake: WakeTracker::Unarmed,
+        direction: TravelDir::Forward,
     });
     reconcile::trim_thumbs_to_window(&mut open);
     reconcile::reconcile_and_admit(&mut open, now, &mut fx);

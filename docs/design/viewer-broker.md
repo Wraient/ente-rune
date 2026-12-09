@@ -44,8 +44,23 @@ existing `SourceFailed` bridge. The host executes the slots-owned detail decode 
 natural dimensions and the zoom control/zoom/pan work for grid-opened stills. The host
 retains each delivered `FetchedFile` until
 navigation/close/logout drops it, and the Fit decode job retains its own clone until it
-opens the file — a superseding fetch cannot delete a delivered path before decode. Slice
-3c-2b (next): neighbour prefetch (#58).
+opens the file — a superseding fetch cannot delete a delivered path before decode.
+
+**Slice 3c-2b status (2026-12-08, neighbour prefetch, #58).** The window is
+directional PhotoSwipe `preload: [1, 2]`: current, two ahead in travel
+direction, one behind, wrapping and deduping at list ends and in short lists,
+looking past videos and live photos (video slides are skipped for now). Window
+neighbours the slots admit fetch through the leased engine lane under the
+slot's own attempt; answers carry it, so a superseded prefetch's late answer is
+silent. Admission stays serial through the shared reconcile step, current
+first; a fast swipe's preemption cancels the prefetch before the current
+photo's own fetch, and a superseded prefetch with no follow-up fetch still
+retires promptly instead of orphaning. Delivery installs the lease and drives
+the slot's decode; a refused or engineless send fails the slot through the
+normal bounded retry. A terminally failed current slide admits its neighbours
+at once instead of waiting for navigation. The runner is unchanged: its single
+fetch slot already serializes and retires, staying within the existing
+broker/lease budgets, and a settled window arms nothing.
 
 ## Broker contract
 

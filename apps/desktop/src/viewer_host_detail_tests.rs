@@ -3,7 +3,7 @@
 //! slot machine instead of refetching. Engine answers are staged through `answer` and the
 //! viewer dispatch, covering the host wiring without a real worker.
 use super::shell_tests::{runtime, settle_gallery};
-use super::viewer_host_staging_tests::{answer_failed, answer_progress, current, live_token, open_file};
+use super::viewer_host_staging_tests::{answer_failed, answer_progress, current, live_token, open_file, slot_token};
 use super::*;
 use ente_feature_viewer::source::SourcePhase;
 use ente_feature_viewer::{SlotState, ViewerProgress, ViewerState, ZoomState};
@@ -13,7 +13,7 @@ use rune::{Key, KeyEvent};
 /// Stages a synthetic decode for the live slot, standing in for the engine decode the
 /// fixture runtime cannot run: fetch already completed, decode answers now.
 fn answer_decoded(rt: &mut rune::Runtime<State>, id: i64, width: u32, height: u32) {
-    let attempt = live_token(rt, id);
+    let attempt = slot_token(rt, id);
     let pixels = vec![128u8; width as usize * height as usize * 4];
     let fx = rt.state.viewer.dispatch(
         0.0,
@@ -259,8 +259,9 @@ fn a_fetch_failure_for_a_file_the_source_is_not_fetching_changes_nothing() {
     let (id, other) = (items[0], items[1]);
     open_file(&mut rt, id);
     let before = rt.state.viewer_source.phase();
+    let live = live_token(&rt, id);
     assert!(
-        matches!(before, SourcePhase::Fetching { file, attempt: 1, retries: 0 } if file == id),
+        matches!(before, SourcePhase::Fetching { file, attempt, retries: 0 } if file == id && attempt == live),
         "the request is admitted: {before:?}"
     );
     // The engine can answer a request the viewer already left; it must not fail the live one.
@@ -479,7 +480,7 @@ fn a_decode_failure_must_not_refetch_the_file() {
     open_file(&mut rt, id);
     // Reach Decoding through the staged synthetic decode, then fence the issued
     // decode attempt as the host does when its send is admitted.
-    let attempt = live_token(&rt, id);
+    let attempt = slot_token(&rt, id);
     rt.state.viewer.dispatch(
         0.0,
         ente_feature_viewer::ViewerEvent::FetchReady {
