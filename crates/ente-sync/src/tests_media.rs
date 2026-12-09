@@ -119,6 +119,7 @@ async fn stale_thumbnail_generation_never_touches_disk_or_network() -> Result<()
             ApiConfig::new("https://test.invalid".into()),
         ),
         production: false,
+        token: ente_core::crypto::SecretString::new("test-token".into()),
     };
     let result = media::thumbnail(
         Arc::new(session),
@@ -157,6 +158,7 @@ async fn cached_thumbnail_uses_private_disk_without_network() -> Result<()> {
             ApiConfig::new("https://test.invalid".into()),
         ),
         production: false,
+        token: ente_core::crypto::SecretString::new("test-token".into()),
     };
     let cached = media::thumbnail(
         Arc::new(client),

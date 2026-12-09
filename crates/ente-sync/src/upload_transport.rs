@@ -11,9 +11,17 @@
 //! [`MAX_SINGLE_PUT_BYTES`] so a spool body can never grow memory without bound.
 use ente_core::{b64, crypto::SecretString};
 use ente_upload::{
-    CreateFileRequest, LinkRequest, ObjectDescriptor, Transport, TransportError, UploadUrl, UploadUrlRequest,
+    CommitEvidenceRecord, CreateFileRequest, LinkRequest, ObjectDescriptor, Transport, TransportError, UploadUrl,
+    UploadUrlRequest,
 };
 use std::{io::Read, ops::Deref, time::Duration};
+
+/// Total timeout for authenticated API calls. Signed PUTs deliberately carry no
+/// total timeout: a slow network must not abort a large upload at a fixed bound
+/// (the runner's cancel token stops the body read; see the stage reader).
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+/// Hard bound on collection-diff pages one reconciliation lookup will walk.
+const MAX_DIFF_PAGES: usize = 32;
 
 /// Desktop client package header (`web/packages/base/app.ts:50-53`).
 pub const CLIENT_PACKAGE: &str = "io.ente.photos.desktop";
@@ -30,7 +38,6 @@ pub struct HttpTransport {
 impl HttpTransport {
     pub fn new(endpoint: &str, token: SecretString) -> Result<Self, TransportError> {
         let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(300))
             .build()
             .map_err(|_| TransportError::Transient)?;
         Ok(Self {
@@ -44,6 +51,74 @@ impl HttpTransport {
         request
             .header("X-Auth-Token", self.token.deref())
             .header("X-Client-Package", CLIENT_PACKAGE)
+            .timeout(REQUEST_TIMEOUT)
+    }
+
+    /// Authoritative reconciliation: walks the collection diff
+    /// (`/collections/v2/diff`, `web/packages/new/photos/services/collection.ts:314-322`
+    /// at ref `82415edd`) and reports the committed file id for `evidence` — by file
+    /// id for a link, by object key for a create. `Ok(None)` means the full diff was
+    /// read and nothing matched; every failure is `Err(Transient)` so callers never
+    /// certify absence from an inconclusive check.
+    pub fn committed_file(&self, evidence: &CommitEvidenceRecord) -> Result<Option<i64>, TransportError> {
+        let object_key = evidence.object_key.as_ref().map(|key| key.deref().to_owned());
+        if evidence.file_id.is_none() && object_key.is_none() {
+            return Err(TransportError::Transient);
+        }
+        let mut since: i64 = 0;
+        for _ in 0..MAX_DIFF_PAGES {
+            let path = format!(
+                "/collections/v2/diff?collectionID={}&sinceTime={since}",
+                evidence.collection_id
+            );
+            let response = self
+                .authed(self.client.get(self.url(&path)))
+                .send()
+                .map_err(|_| TransportError::Transient)?;
+            ensure_ok(response.status(), false).map_err(|_| TransportError::Transient)?;
+            let text = response.text().map_err(|_| TransportError::Transient)?;
+            let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|_| TransportError::Transient)?;
+            let Some(diff) = parsed.get("diff").and_then(serde_json::Value::as_array) else {
+                return Err(TransportError::Transient);
+            };
+            let mut page_max = since;
+            for entry in diff {
+                if let Some(updated) = entry.get("updationTime").and_then(serde_json::Value::as_i64) {
+                    page_max = page_max.max(updated);
+                }
+                let deleted = entry
+                    .get("isDeleted")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                    || entry
+                        .pointer("/metadata/encryptedData")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("-");
+                if deleted {
+                    continue;
+                }
+                let id = entry.get("id").and_then(serde_json::Value::as_i64);
+                if let (Some(want), Some(id)) = (evidence.file_id, id)
+                    && want == id
+                {
+                    return Ok(Some(id));
+                }
+                if let (Some(key), Some(id)) = (&object_key, id)
+                    && entry.pointer("/file/objectKey").and_then(serde_json::Value::as_str) == Some(key.as_str())
+                {
+                    return Ok(Some(id));
+                }
+            }
+            since = page_max;
+            if !parsed
+                .get("hasMore")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            {
+                return Ok(None);
+            }
+        }
+        Err(TransportError::Transient)
     }
 
     fn public(&self, request: reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder {
@@ -157,6 +232,11 @@ impl Transport for HttpTransport {
             .body(bytes)
             .send()
             .map_err(|_| TransportError::Transient)?;
+        // An expired signed URL answers 403: the runner refreshes the URL and
+        // replays the same spool ciphertext instead of failing the upload.
+        if response.status().as_u16() == 403 {
+            return Err(TransportError::Expired);
+        }
         ensure_ok(response.status(), false)
     }
 

@@ -208,6 +208,61 @@ fn every_stage_failure_waits_for_explicit_retry_with_a_fresh_attempt() {
     }
 }
 #[test]
+fn expired_put_retry_restarts_at_upload_urls_with_a_fresh_attempt() {
+    let mut s = active(Stage::Put);
+    assert!(
+        step(
+            &mut s,
+            UploadEvent::Failed {
+                attempt: Attempt(7),
+                stage: Stage::Put,
+                reason: Failure::Expired,
+            }
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        step(&mut s, UploadEvent::Retry),
+        vec![UploadEffect::Restart {
+            previous: Attempt(7),
+            attempt: Attempt(8),
+            stage: Stage::UploadUrls,
+        }],
+        "an expired signed URL re-enters UploadUrls (fresh URL, spool replay), never Put or Read"
+    );
+    assert_eq!(
+        s,
+        UploadState::Running {
+            attempt: Attempt(8),
+            stage: Stage::UploadUrls,
+            progress: StageProgress::Unknown,
+        }
+    );
+}
+#[test]
+fn zero_size_failure_retries_from_read() {
+    let mut s = active(Stage::Read);
+    assert!(
+        step(
+            &mut s,
+            UploadEvent::Failed {
+                attempt: Attempt(7),
+                stage: Stage::Read,
+                reason: Failure::ZeroSize,
+            }
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        step(&mut s, UploadEvent::Retry),
+        vec![UploadEffect::Restart {
+            previous: Attempt(7),
+            attempt: Attempt(8),
+            stage: Stage::Read,
+        }]
+    );
+}
+#[test]
 fn old_stage_and_early_create_or_duplicate_answers_change_nothing() {
     let mut s = active(Stage::Thumbnail);
     let before = s;

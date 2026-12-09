@@ -38,6 +38,11 @@ impl FileSource {
     pub fn register(&self, source: SourceId, path: impl Into<PathBuf>) {
         lock(&self.paths).insert(source, path.into());
     }
+
+    /// Drops a registration (session dismissed); reopening it then reports Missing.
+    pub fn unregister(&self, source: SourceId) {
+        lock(&self.paths).remove(&source);
+    }
 }
 
 impl Default for FileSource {
@@ -107,13 +112,17 @@ impl Spool for DiskSpool {
     ) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         let temp = self.temp_path(id);
-        let published = (|| {
+        let published = (|| -> std::io::Result<()> {
             let mut file = std::fs::File::create(&temp)?;
             write(&mut file)?;
             file.flush()?;
             file.sync_all()?;
             drop(file);
-            std::fs::rename(&temp, self.body_path(id))
+            std::fs::rename(&temp, self.body_path(id))?;
+            // Make the rename itself durable, not just the body bytes.
+            #[cfg(unix)]
+            std::fs::File::open(&self.dir)?.sync_all()?;
+            Ok(())
         })();
         if published.is_err() {
             let _ = std::fs::remove_file(&temp);

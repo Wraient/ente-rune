@@ -23,6 +23,7 @@ fn client(user_id: i64) -> Result<Arc<Client>> {
         )?,
         thumbnails: Api::new(Http::new()?, ApiConfig::new(ORIGIN.into())),
         production: false,
+        token: ente_core::crypto::SecretString::new("test-token".into()),
     }))
 }
 

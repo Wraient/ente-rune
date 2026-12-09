@@ -1,0 +1,451 @@
+//! Upload pump: owns one `ente_upload::Runner` on the dedicated upload pool and
+//! translates `UploadCommand`s into runner commands, runner events into
+//! `UploadReply`s. Pump state changes only on the engine thread (the caller
+//! drains worker answers); workers only run stages. Collection keys are
+//! resolved per `Start` through the injected resolver and copied into job specs.
+use crate::upload_runtime::{SinkMsg, SinkReceiver, UploadPool, channel_sink};
+use crate::upload_source::{BasicMetadataReader, DiskSpool, FallbackThumbnailer, FileSource};
+use crate::upload_store::UploadStore;
+use crate::upload_transport::HttpTransport;
+use crate::{
+    CommitLookup, MAX_UPLOAD_FILES, SkipReason, UploadCommand, UploadFileInput, UploadRefusal, UploadReply,
+    UploadSession, UploadStart,
+};
+use ente_core::crypto::{Key, SecretString};
+use ente_upload::{
+    Event as RunnerEvent, Failure, Input, JobId, JobSpec, MediaKind, Runner, Seams, SourceId, StoreError,
+    TransportError,
+};
+use std::{collections::HashMap, path::Path, sync::Arc};
+
+/// Resolves the decrypted collection key for a `Start`, from the replica.
+pub type CollectionKeyResolver = Arc<dyn Fn(i64) -> Option<Key> + Send + Sync>;
+
+struct SessionRec {
+    collection_id: i64,
+    jobs: Vec<JobId>,
+}
+
+/// Mirror of one job's runner-side standing, for routing Retry/Dismiss without
+/// asking the runner (which only answers through events).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct JobState {
+    in_runner: bool,
+    retryable: bool,
+}
+
+pub struct UploadPump {
+    user_id: i64,
+    runner: Runner,
+    rx: SinkReceiver,
+    pool: Arc<UploadPool>,
+    source: Arc<FileSource>,
+    store: Arc<UploadStore>,
+    resolver: CollectionKeyResolver,
+    sessions: HashMap<UploadSession, SessionRec>,
+    job_session: HashMap<JobId, UploadSession>,
+    inputs: HashMap<JobId, UploadFileInput>,
+    job_source: HashMap<JobId, SourceId>,
+    state: HashMap<JobId, JobState>,
+    next_source: u64,
+    closing: bool,
+}
+
+impl UploadPump {
+    /// Builds the pump with production seams: HTTP transport to `endpoint`, the
+    /// journal store at `journal_path` (lookup walks the server collection diff
+    /// through the same transport), disk spool, minimal metadata/thumbnail adapters.
+    pub fn new(
+        user_id: i64,
+        endpoint: &str,
+        token: SecretString,
+        journal_path: impl AsRef<Path>,
+        spool_dir: impl AsRef<Path>,
+        resolver: CollectionKeyResolver,
+        waker: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self, TransportError> {
+        let transport = Arc::new(HttpTransport::new(endpoint, token)?);
+        let lookup_transport = transport.clone();
+        let lookup: CommitLookup = Arc::new(move |evidence| {
+            lookup_transport
+                .committed_file(evidence)
+                .map_err(|_| StoreError::Transient)
+        });
+        let store =
+            Arc::new(UploadStore::with_lookup(journal_path, Some(lookup)).map_err(|_| TransportError::Transient)?);
+        let source = Arc::new(FileSource::new());
+        let seams = Arc::new(Seams {
+            source: source.clone(),
+            spool: Arc::new(DiskSpool::new(spool_dir)),
+            transport,
+            store: store.clone(),
+            metadata: Arc::new(BasicMetadataReader),
+            thumbnails: Arc::new(FallbackThumbnailer),
+        });
+        let (sink, rx) = channel_sink(waker);
+        let pool = Arc::new(UploadPool::new(2));
+        Ok(Self {
+            user_id,
+            runner: Runner::new(Arc::new(sink), pool.clone(), seams),
+            rx,
+            pool,
+            source,
+            store,
+            resolver,
+            sessions: HashMap::new(),
+            job_session: HashMap::new(),
+            inputs: HashMap::new(),
+            job_source: HashMap::new(),
+            state: HashMap::new(),
+            next_source: 1,
+            closing: false,
+        })
+    }
+
+    pub fn user_id(&self) -> i64 {
+        self.user_id
+    }
+
+    /// The journal/duplicate store, for host duplicate seeding.
+    pub fn store(&self) -> &Arc<UploadStore> {
+        &self.store
+    }
+
+    pub fn quiescent(&self) -> bool {
+        self.runner.quiescent()
+    }
+
+    pub fn handle_command(&mut self, command: UploadCommand, out: &mut Vec<UploadReply>) {
+        match command {
+            UploadCommand::Start(start) => self.on_start(start, out),
+            // Creating a collection needs an async-capable client the blocking
+            // transport does not offer; until that slice lands the create fails
+            // terminally (the UI machine shows its failure fallback).
+            UploadCommand::CreateCollection { attempt, .. } => {
+                out.push(UploadReply::CollectionCreateFailed { attempt })
+            }
+            UploadCommand::Cancel { session } => self.on_cancel(session, out),
+            UploadCommand::Retry { session, job } => self.on_retry(session, job, out),
+            UploadCommand::Dismiss { session } => self.on_dismiss(session, out),
+        }
+    }
+
+    /// Feeds every queued worker answer/progress into the runner.
+    pub fn drain(&mut self, out: &mut Vec<UploadReply>) {
+        loop {
+            match self.rx.try_recv() {
+                Ok(SinkMsg::Answer(answer)) => {
+                    let events = self.runner.handle(Input::Answer(answer));
+                    self.map_events(events, out);
+                }
+                Ok(SinkMsg::Progress(progress)) => {
+                    let events = self.runner.handle(Input::Progress(progress));
+                    self.map_events(events, out);
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Shutdown (sign-out/teardown): cancels every runner job, drains what is
+    /// already queued, and closes the pool to new work.
+    pub fn shutdown(&mut self, out: &mut Vec<UploadReply>) {
+        if self.closing {
+            return;
+        }
+        self.closing = true;
+        let events = self.runner.handle(Input::Command(ente_upload::Command::Shutdown));
+        self.map_events(events, out);
+        self.drain(out);
+        self.pool.close();
+    }
+
+    fn on_start(&mut self, start: UploadStart, out: &mut Vec<UploadReply>) {
+        let UploadStart {
+            session,
+            collection_id,
+            files,
+        } = start;
+        let refused = |out: &mut Vec<UploadReply>, reason: UploadRefusal| {
+            out.push(UploadReply::Refused {
+                session,
+                job: None,
+                reason,
+            })
+        };
+        if self.closing || self.sessions.contains_key(&session) || files.is_empty() {
+            return refused(out, UploadRefusal::Closed);
+        }
+        if files.len() > MAX_UPLOAD_FILES {
+            return refused(out, UploadRefusal::TooManyFiles { count: files.len() });
+        }
+        let Some(key) = (self.resolver)(collection_id) else {
+            return refused(out, UploadRefusal::Closed);
+        };
+        let jobs: Vec<JobId> = files.iter().map(|file| file.job).collect();
+        self.sessions.insert(session, SessionRec { collection_id, jobs });
+        for file in files {
+            if self.job_session.contains_key(&file.job) {
+                out.push(UploadReply::Refused {
+                    session,
+                    job: Some(file.job),
+                    reason: UploadRefusal::Closed,
+                });
+                continue;
+            }
+            self.start_file(session, collection_id, &key, &file, out);
+        }
+    }
+
+    fn start_file(
+        &mut self,
+        session: UploadSession,
+        collection_id: i64,
+        key: &Key,
+        file: &UploadFileInput,
+        out: &mut Vec<UploadReply>,
+    ) {
+        let skipped = |out: &mut Vec<UploadReply>, reason: SkipReason| {
+            out.push(UploadReply::Skipped {
+                session,
+                job: file.job,
+                reason,
+            })
+        };
+        // Title/kind come from the path alone (no I/O on the engine thread); the
+        // runner's Read stage reports size/missing/stamp failures from its worker.
+        let Some(title) = file.path.file_name().and_then(|name| name.to_str()) else {
+            return skipped(out, SkipReason::Unsupported);
+        };
+        let Some(kind) = file.path.extension().and_then(|ext| ext.to_str()).and_then(media_kind) else {
+            return skipped(out, SkipReason::Unsupported);
+        };
+        let source_id = SourceId::new(self.next_source);
+        self.next_source = self.next_source.saturating_add(1).max(1);
+        self.source.register(source_id, file.path.clone());
+        self.job_session.insert(file.job, session);
+        self.inputs.insert(file.job, file.clone());
+        self.job_source.insert(file.job, source_id);
+        self.set_state(file.job, true, false);
+        let events = self.runner.handle(Input::Command(ente_upload::Command::Start(JobSpec {
+            job: file.job,
+            source: source_id,
+            collection_id,
+            collection_key: Key::from_bytes(*key.as_bytes()),
+            title: SecretString::new(title.to_owned()),
+            kind,
+        })));
+        self.map_events(events, out);
+    }
+
+    fn on_cancel(&mut self, session: UploadSession, out: &mut Vec<UploadReply>) {
+        let Some(rec) = self.sessions.get(&session) else {
+            out.push(UploadReply::Refused {
+                session,
+                job: None,
+                reason: UploadRefusal::UnknownSession,
+            });
+            return;
+        };
+        for job in rec.jobs.clone() {
+            if self.state.get(&job).is_some_and(|state| state.in_runner) {
+                let events = self.runner.handle(Input::Command(ente_upload::Command::Cancel(job)));
+                self.map_events(events, out);
+            }
+        }
+    }
+
+    fn on_retry(&mut self, session: UploadSession, job: Option<JobId>, out: &mut Vec<UploadReply>) {
+        let Some(rec) = self.sessions.get(&session) else {
+            out.push(UploadReply::Refused {
+                session,
+                job,
+                reason: UploadRefusal::UnknownSession,
+            });
+            return;
+        };
+        let collection_id = rec.collection_id;
+        let targets: Vec<JobId> = match job {
+            Some(job) if rec.jobs.contains(&job) => vec![job],
+            Some(job) => {
+                out.push(UploadReply::Refused {
+                    session,
+                    job: Some(job),
+                    reason: UploadRefusal::UnknownSession,
+                });
+                return;
+            }
+            None => rec
+                .jobs
+                .iter()
+                .copied()
+                .filter(|job| self.state.get(job).is_some_and(|state| state.retryable))
+                .collect(),
+        };
+        for job in targets {
+            let state = self.state.get(&job).copied();
+            if state
+                == Some(JobState {
+                    in_runner: true,
+                    retryable: true,
+                })
+            {
+                let events = self.runner.handle(Input::Command(ente_upload::Command::Retry(job)));
+                self.map_events(events, out);
+            } else if state
+                != Some(JobState {
+                    in_runner: true,
+                    retryable: false,
+                })
+                && state
+                    != Some(JobState {
+                        in_runner: false,
+                        retryable: false,
+                    })
+                && let Some(input) = self.inputs.get(&job).cloned()
+            {
+                // Refused at admission (not in the runner): restart the single file.
+                let Some(key) = (self.resolver)(collection_id) else {
+                    out.push(UploadReply::Refused {
+                        session,
+                        job: Some(job),
+                        reason: UploadRefusal::Closed,
+                    });
+                    continue;
+                };
+                self.set_state(job, true, false);
+                self.start_file(session, collection_id, &key, &input, out);
+            }
+        }
+    }
+
+    fn on_dismiss(&mut self, session: UploadSession, out: &mut Vec<UploadReply>) {
+        let Some(rec) = self.sessions.remove(&session) else {
+            out.push(UploadReply::Refused {
+                session,
+                job: None,
+                reason: UploadRefusal::UnknownSession,
+            });
+            return;
+        };
+        // Cancel drives every retained job to a terminal state (the runner then
+        // drops it and discards its bundle/spool); queued answers for the gone
+        // session are dropped by the mapper. Forgetting the mirrors here is safe
+        // because no later command can name this session's jobs again.
+        for job in rec.jobs {
+            if self.state.get(&job).is_some_and(|state| state.in_runner) {
+                let events = self.runner.handle(Input::Command(ente_upload::Command::Cancel(job)));
+                self.map_events(events, out);
+            }
+            self.job_session.remove(&job);
+            self.inputs.remove(&job);
+            if let Some(source_id) = self.job_source.remove(&job) {
+                self.source.unregister(source_id);
+            }
+            self.state.remove(&job);
+        }
+    }
+
+    /// Maps runner events to replies, tagging each with its session. Events for
+    /// dismissed sessions (forgotten in `on_dismiss`) are dropped: their UI is gone.
+    fn map_events(&mut self, events: Vec<RunnerEvent>, out: &mut Vec<UploadReply>) {
+        for event in events {
+            let job = match &event {
+                RunnerEvent::Queued { job }
+                | RunnerEvent::Progress { job, .. }
+                | RunnerEvent::Finished { job, .. }
+                | RunnerEvent::Failed { job, .. }
+                | RunnerEvent::Cancelled { job }
+                | RunnerEvent::Unresolved { job, .. }
+                | RunnerEvent::Exhausted { job }
+                | RunnerEvent::Refused { job, .. } => *job,
+            };
+            let Some(session) = self.job_session.get(&job).copied() else {
+                continue;
+            };
+            match event {
+                RunnerEvent::Queued { .. } => {}
+                RunnerEvent::Progress { stage, done, total, .. } => out.push(UploadReply::Progress {
+                    session,
+                    job,
+                    stage,
+                    done,
+                    total,
+                }),
+                RunnerEvent::Finished { outcome, .. } => {
+                    self.set_state(job, false, false);
+                    out.push(UploadReply::Finished { session, job, outcome });
+                }
+                RunnerEvent::Failed { reason, .. } => match reason {
+                    Failure::Unsupported => {
+                        self.set_state(job, true, false);
+                        out.push(UploadReply::Skipped {
+                            session,
+                            job,
+                            reason: SkipReason::Unsupported,
+                        });
+                    }
+                    Failure::ZeroSize => {
+                        self.set_state(job, true, false);
+                        out.push(UploadReply::Skipped {
+                            session,
+                            job,
+                            reason: SkipReason::ZeroSize,
+                        });
+                    }
+                    other => {
+                        self.set_state(job, true, true);
+                        out.push(UploadReply::Failed {
+                            session,
+                            job,
+                            reason: other,
+                        });
+                    }
+                },
+                RunnerEvent::Cancelled { .. } => {
+                    self.set_state(job, false, false);
+                    out.push(UploadReply::Cancelled { session, job });
+                }
+                RunnerEvent::Unresolved { reason, .. } => {
+                    self.set_state(job, true, true);
+                    out.push(UploadReply::Unresolved { session, job, reason });
+                }
+                RunnerEvent::Exhausted { .. } => {
+                    self.set_state(job, false, false);
+                    out.push(UploadReply::Exhausted { session, job });
+                }
+                // Every runner refusal is retryable at the UI: re-Starting the
+                // single file is the pump's retry path for jobs not in the runner.
+                RunnerEvent::Refused { .. } => {
+                    self.set_state(job, false, true);
+                    out.push(UploadReply::Refused {
+                        session,
+                        job: Some(job),
+                        reason: UploadRefusal::Closed,
+                    });
+                }
+            }
+        }
+    }
+
+    fn set_state(&mut self, job: JobId, in_runner: bool, retryable: bool) {
+        self.state.insert(job, JobState { in_runner, retryable });
+    }
+}
+
+/// Extension-based media identity. Content sniffing belongs to the media slice;
+/// an unknown extension is ineligible here rather than guessed.
+fn media_kind(ext: &str) -> Option<MediaKind> {
+    const IMAGE: &[&str] = &[
+        "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "avif", "tif", "tiff", "ico",
+    ];
+    const VIDEO: &[&str] = &["mp4", "mov", "mkv", "avi", "webm", "m4v", "3gp", "mpg", "mpeg", "wmv"];
+    let lower = ext.to_ascii_lowercase();
+    if IMAGE.contains(&lower.as_str()) {
+        Some(MediaKind::Image)
+    } else if VIDEO.contains(&lower.as_str()) {
+        Some(MediaKind::Video)
+    } else {
+        None
+    }
+}

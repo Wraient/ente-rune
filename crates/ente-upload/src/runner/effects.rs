@@ -127,7 +127,7 @@ impl Runner {
                     }
                     // A stale `Committing` row after a failed settlement write is
                     // resolved by `Store::find_commit` on restart; it cannot resend.
-                    let _ = self.seams.store.journal(JournalEntry::Settled { job: job.id });
+                    let _ = self.seams.store.journal(JournalEntry::Settled { job: job.id, attempt });
                 }
                 UploadEffect::Progress { stage, done, total } => {
                     events.push(Event::Progress {

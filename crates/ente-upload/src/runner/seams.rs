@@ -75,6 +75,8 @@ pub enum TransportError {
     /// The request may have reached the server before the connection failed. A committing
     /// stage that sees this must be reconciled, never assumed absent.
     Uncertain,
+    /// A signed PUT URL expired (403): fetch a fresh URL and replay the same ciphertext.
+    Expired,
 }
 
 pub struct UploadUrlRequest {
@@ -194,6 +196,7 @@ pub enum JournalEntry<'a> {
     },
     Settled {
         job: JobId,
+        attempt: Attempt,
     },
 }
 

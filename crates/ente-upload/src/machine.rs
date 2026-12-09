@@ -2,6 +2,9 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Attempt(u64);
 impl Attempt {
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
     pub fn number(self) -> u64 {
         self.0
     }
@@ -37,6 +40,11 @@ pub enum Failure {
     /// committing stage still reconciles before any retry because the panic may
     /// have happened after the request reached the server.
     Panic,
+    /// A signed PUT URL expired (403). Retry re-enters `UploadUrls` for a fresh
+    /// URL and replays the spooled ciphertext; no re-encryption happens.
+    Expired,
+    /// The source is zero-sized; selection never admits it as a retryable failure.
+    ZeroSize,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -257,7 +265,12 @@ fn succeeded(state: &mut UploadState, attempt: Attempt, stage: Stage) -> Vec<Upl
 }
 fn retry_plan(stage: Stage, reason: Failure) -> (Stage, ReconcileIntent) {
     match reason {
-        Failure::SourceChanged | Failure::SourceMissing => (Stage::Read, ReconcileIntent::RestartSource),
+        Failure::SourceChanged | Failure::SourceMissing | Failure::ZeroSize => {
+            (Stage::Read, ReconcileIntent::RestartSource)
+        }
+        // Expired signed URLs refresh without re-encryption: restart at UploadUrls
+        // replays the same spool ciphertext under a fresh URL (bounded by attempts).
+        Failure::Expired => (Stage::UploadUrls, ReconcileIntent::Retry),
         Failure::Io
         | Failure::Authentication
         | Failure::Quota
@@ -347,6 +360,8 @@ fn reconciled(
                 Failure::Unsupported => intent,
                 Failure::Transient => intent,
                 Failure::Panic => intent,
+                Failure::Expired => intent,
+                Failure::ZeroSize => intent,
             };
             unresolved(state, evidence, attempt, intent, reason)
         }

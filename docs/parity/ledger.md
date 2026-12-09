@@ -437,7 +437,23 @@ support is claimed.
 
 The wiring interface (PR #149) lands types only: the `ente-feature-upload` session
 machine and the `ente-sync` upload contract, with slices U1–U4 specified in
-[upload.md](../design/upload.md). Known parity gap: dropping a folder is a
+[upload.md](../design/upload.md).
+
+U1 wires the engine pump: `Command::Upload` drives the `ente-upload` runner on a
+dedicated two-worker pool (never the auth/viewer lanes), collection keys resolve
+from the replica, and reconciliation uses the authoritative server diff lookup.
+Expired signed URLs (403 on PUT) fail as a typed expiry: the job re-enters
+`UploadUrls` on retry and replays the spooled ciphertext under a fresh URL.
+`Settled` journal records are attempt-bound and compacted on reopen. Verified
+against a local **mock** server through the pump (`upload_pump_journey.rs`):
+progress, done, same-collection duplicate, expiry refresh, failure + retry, and
+`Dismiss` eviction. Intentional differences from the official app, tracked as
+gaps: new-album creation from the upload picker still fails terminally (the
+blocking transport has no create-collection call yet); zero-sized files report
+`Skipped { ZeroSize }` from the runner's Read stage; media identity is by file
+extension until the media slice sniffs content; duplicate seeding from the
+replica index is not wired (host-registered entries only), so an unseeded
+duplicate re-uploads instead of linking. Known parity gap: dropping a folder is a
 first-class official import that creates an album per folder
 (`Upload.tsx:519-546`, `uploadFilesToNewCollections`); the native drop path accepts
 file paths only, so a folder drop currently yields per-file failures instead of

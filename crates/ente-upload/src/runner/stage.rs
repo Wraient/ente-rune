@@ -66,7 +66,7 @@ fn read(bundle: &mut Bundle, seams: &Seams) -> StageResult {
     // Selection skips zero-sized media (`upload-service.ts:1044-1046`); the
     // encryption primitive still accepts an empty stream for future callers.
     if opened.stamp.size == 0 {
-        return StageResult::Failed(Failure::Unsupported);
+        return StageResult::Failed(Failure::ZeroSize);
     }
     bundle.stamp = Some(opened.stamp);
     StageResult::Succeeded
@@ -623,6 +623,7 @@ fn transport_failure(error: TransportError) -> Failure {
         TransportError::Quota => Failure::Quota,
         TransportError::Unsupported | TransportError::Rejected => Failure::Unsupported,
         TransportError::Transient | TransportError::Uncertain => Failure::Transient,
+        TransportError::Expired => Failure::Expired,
     }
 }
 

@@ -3,7 +3,7 @@ use anyhow::{Result, bail};
 use ente_accounts::AuthenticatedAccount;
 use ente_core::{
     Session, b64,
-    crypto::{Key, SecretKey},
+    crypto::{Key, SecretKey, SecretString},
     http::{Api, ApiConfig, Auth, Http},
 };
 use serde::{Deserialize, Serialize};
@@ -61,6 +61,8 @@ pub struct Client {
     pub session: Session,
     pub thumbnails: Api,
     pub production: bool,
+    /// Wire auth token, retained for the blocking upload transport.
+    pub(crate) token: SecretString,
 }
 
 impl std::ops::Deref for Client {
@@ -658,6 +660,7 @@ impl SavedSession {
             )?,
             thumbnails: Api::new(Http::new()?, thumb_config),
             production,
+            token: SecretString::new(self.token.clone()),
         })
     }
 }

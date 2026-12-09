@@ -32,6 +32,8 @@ pub use upload::{
     CreateAttempt, MAX_UPLOAD_FILES, SkipReason, UploadCommand, UploadFileInput, UploadRefusal, UploadReply,
     UploadSession, UploadStart,
 };
+mod upload_pump;
+pub use upload_pump::{CollectionKeyResolver, UploadPump};
 mod session;
 pub mod viewer;
 mod viewer_execution;
@@ -135,8 +137,8 @@ pub enum Command {
     /// CPU-bound feature work (the viewer's Fit decode) on this runtime's blocking pool (PLAN D3),
     /// one at a time on auth's worker (one more waits). A refused or never-started job is dropped.
     Blocking(BlockingJob),
-    /// Upload pump commands; see `upload.rs`. Types only until wiring slice U1 owns
-    /// the pump: the runner currently answers with a terminal refusal.
+    /// Upload pump commands; see `upload.rs`. The runner's pump answers each
+    /// command (signed-out commands get the terminal refusal).
     Upload(UploadCommand),
 }
 
