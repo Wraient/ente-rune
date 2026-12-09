@@ -122,7 +122,14 @@ fn stage_label(stage: Stage) -> &'static str {
 
 fn failure_label(reason: Failure) -> &'static str {
     match reason {
-        Failure::Io | Failure::Transient | Failure::Panic | Failure::Unsupported => "Upload failed",
+        // Expired (403 refresh) and ZeroSize arrive as Skipped from the pump;
+        // the generic bucket keeps exhaustiveness if one ever surfaces here.
+        Failure::Io
+        | Failure::Transient
+        | Failure::Panic
+        | Failure::Unsupported
+        | Failure::Expired
+        | Failure::ZeroSize => "Upload failed",
         Failure::SourceChanged => "File changed during upload",
         Failure::SourceMissing => "File not found",
         Failure::Authentication => "Sign in again to retry",

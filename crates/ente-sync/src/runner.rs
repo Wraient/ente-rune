@@ -31,6 +31,8 @@ type Effect = EngineEffect<Arc<Client>>;
 mod query_plumbing;
 #[path = "runner_types.rs"]
 mod types;
+#[path = "runner_upload.rs"]
+mod upload_plumbing;
 #[path = "runner_viewer.rs"]
 mod viewer_plumbing;
 use types::{AuthJob, Completed, Payload, Task};
@@ -43,6 +45,7 @@ enum Wake {
     Query(std::result::Result<(task::Id, crate::query::QueryDone), JoinError>),
     Command(Option<Command>),
     Auth(std::result::Result<AuthDone, JoinError>),
+    Upload,
 }
 pub(crate) struct Runner {
     config: Config,
@@ -88,6 +91,11 @@ pub(crate) struct Runner {
     #[cfg(test)]
     owner_probe: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
     viewer: crate::viewer::ViewerRunner,
+    /// Upload pump, built lazily for the signed-in user (see `runner_upload.rs`).
+    upload: Option<crate::upload_pump::UploadPump>,
+    /// Wakes the loop when an upload worker answers; one permit is retained so
+    /// an answer arriving between drain and select is never lost.
+    upload_notify: Arc<tokio::sync::Notify>,
 }
 pub(crate) async fn run(
     config: Config,
@@ -112,6 +120,7 @@ pub(crate) async fn run(
     loop {
         let backlog = lock(&runner.events.queue).len();
         runner.apply(EngineEvent::Pump { backlog }).await;
+        runner.drain_upload();
         let wake = tokio::select! {
             _ = &mut stopped => Wake::Stop,
             () = runner.events.drained.notified() => Wake::Drained,
@@ -119,11 +128,12 @@ pub(crate) async fn run(
             Some(done) = runner.auth_tasks.join_next() => Wake::Auth(done),
             Some(done) = runner.sync.join_next_with_id() => Wake::Sync(done),
             Some(done) = runner.queries.join_next_with_id() => Wake::Query(done),
+            () = runner.upload_notify.notified() => Wake::Upload,
             command = commands.recv() => Wake::Command(command),
         };
         match wake {
             Wake::Stop | Wake::Command(None) => break,
-            Wake::Drained => {}
+            Wake::Drained | Wake::Upload => {}
             Wake::Auth(done) => runner.auth_finished(done).await,
             Wake::Media(done) => runner.media_finished(done).await,
             Wake::Query(done) => runner.query_finished(done).await,
@@ -284,12 +294,11 @@ impl Runner {
             // Fire and forget: the job answers through its own channel; the pool bounds threads.
             // A saturated lane refuses (drops) the job, so queued captures stay bounded.
             Command::Blocking(job) => self.feature_job(job),
-            // Interface stub: wiring slice U1 owns the upload pump and replaces this arm.
-            Command::Upload(command) => {
-                self.events
-                    .push(Event::Upload(crate::upload::not_wired_reply(&command)));
+            Command::Upload(command) => self.upload_command(command),
+            Command::Logout => {
+                self.shutdown_upload();
+                self.apply(EngineEvent::SignOut).await;
             }
-            Command::Logout => self.apply(EngineEvent::SignOut).await,
         }
         Ok(())
     }
@@ -741,6 +750,7 @@ impl Runner {
     }
 
     async fn teardown(&mut self) {
+        self.shutdown_upload();
         self.viewer.close();
         self.query_epoch.fetch_add(1, Ordering::AcqRel);
         // Stop ends the consumer's generation, unlike logout. Drop its replies;

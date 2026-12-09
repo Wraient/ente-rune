@@ -437,7 +437,32 @@ support is claimed.
 
 The wiring interface (PR #149) lands types only: the `ente-feature-upload` session
 machine and the `ente-sync` upload contract, with slices U1–U4 specified in
-[upload.md](../design/upload.md). Known parity gap: dropping a folder is a
+[upload.md](../design/upload.md).
+
+U1 wires the engine pump: `Command::Upload` drives the `ente-upload` runner on a
+dedicated two-worker pool (never the auth/viewer lanes), collection keys resolve
+from the replica, and reconciliation uses the authoritative server diff lookup.
+Expired signed URLs (403 on PUT) fail as a typed expiry: the job re-enters
+`UploadUrls` on retry and replays the spooled ciphertext under a fresh URL.
+`Settled` journal records are attempt-bound and compacted on reopen. The
+duplicate index is seeded from the local replica on a miss (title + kind +
+dedupe hash decrypted under each candidate's collection key, matching the
+official `areFilesSame`), and identical jobs in one run serialize through a
+dedupe claim so the second links instead of uploading a copy. PUTs carry a
+30 s connect timeout and a size-scaled stall bound (60 s + 1 s per 16 KiB, ~18 minutes for a 16 MiB object)
+rather than a fixed total cap, so a peer that stops responding fails
+retryable instead of pinning a worker forever. Verified against a local
+**mock** server through the pump (`upload_pump_journey.rs`,
+`upload_dedupe_journey.rs`): progress, done, same-collection duplicate,
+replica-seeded duplicate, within-run identical files, expiry refresh,
+failure + retry, `Dismiss` eviction, and the stalled-PUT bound. Intentional
+differences from the official app, tracked as gaps: new-album creation from
+the upload picker still fails terminally (the blocking transport has no
+create-collection call yet); zero-sized files report `Skipped { ZeroSize }`
+from the runner's Read stage; media identity is by file extension until the
+media slice sniffs content; uploads target albums the user owns (shared-album
+upload is a parity gap; the U2b chooser lists owned albums only). Known
+parity gap: dropping a folder is a
 first-class official import that creates an album per folder
 (`Upload.tsx:519-546`, `uploadFilesToNewCollections`); the native drop path accepts
 file paths only, so a folder drop currently yields per-file failures instead of

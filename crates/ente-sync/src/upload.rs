@@ -1,10 +1,11 @@
 //! Engine-facing upload contract: [`UploadCommand`] in, [`UploadReply`] out.
 //!
-//! Types only: the pump owning an `ente_upload::Runner` lands in wiring slice U1
-//! (`docs/design/upload.md`); until then [`not_wired_reply`] answers every command
-//! terminally (Start: `Closed`/`TooManyFiles`; CreateCollection: `CollectionCreateFailed`;
-//! Cancel/Retry/Dismiss: `UnknownSession`). Ids caller-minted, echoed verbatim. The pump
-//! registers paths with `FileSource` under fresh `SourceId`s. No secrets, no `Debug`.
+//! The pump (`upload_pump.rs`, slice U1) owns an `ente_upload::Runner` and maps
+//! its events onto these replies; [`not_wired_reply`] remains the signed-out
+//! fallback (Start: `Closed`/`TooManyFiles`; CreateCollection:
+//! `CollectionCreateFailed`; Cancel/Retry/Dismiss: `UnknownSession`). Ids
+//! caller-minted, echoed verbatim. The pump registers paths with `FileSource`
+//! under fresh `SourceId`s. No secrets, no `Debug`.
 use std::path::PathBuf;
 
 use ente_upload::{Failure, JobId, Outcome, Stage};

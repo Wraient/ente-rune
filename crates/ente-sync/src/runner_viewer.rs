@@ -56,6 +56,8 @@ impl Runner {
             query_permits: Arc::new(tokio::sync::Semaphore::new(super::query_plumbing::MAX_QUERY_TASKS)),
             removal_ledger: Arc::new(Mutex::new(replica::RemovalLedger::default())),
             gate: media::CacheGate::default(),
+            upload: None,
+            upload_notify: Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]
             owner_probe: None,
         })

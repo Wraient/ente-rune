@@ -75,6 +75,8 @@ pub enum TransportError {
     /// The request may have reached the server before the connection failed. A committing
     /// stage that sees this must be reconciled, never assumed absent.
     Uncertain,
+    /// A signed PUT URL expired (403): fetch a fresh URL and replay the same ciphertext.
+    Expired,
 }
 
 pub struct UploadUrlRequest {
@@ -194,6 +196,7 @@ pub enum JournalEntry<'a> {
     },
     Settled {
         job: JobId,
+        attempt: Attempt,
     },
 }
 
@@ -203,10 +206,50 @@ pub enum StoreError {
     Corrupt,
 }
 
+/// Outcome of [`Store::claim_duplicate`].
+#[derive(Debug)]
+pub enum DedupeClaim {
+    /// This job claimed the identity and may upload.
+    Fresh,
+    /// A concurrent identical job owns the identity; wait for it to commit
+    /// (then `Duplicate`) or discard (then `Fresh`).
+    Waiting,
+    /// The identity is already committed under this file.
+    Duplicate(DuplicateMatch),
+}
+
 /// Local duplicate index, commit reconciliation and the durable-job journal.
 /// Slice 4 owns the durable implementation; the runner only depends on this seam.
 pub trait Store: Send + Sync {
     fn find_duplicate(&self, key: &DuplicateKey<'_>) -> Result<Option<DuplicateMatch>, StoreError>;
+    /// Atomic claim-or-find for within-run dedupe, after a `find_duplicate`
+    /// miss: `Fresh` (this job now owns the identity and uploads), `Waiting`
+    /// (a concurrent identical job owns it; wait for its commit/discard), or
+    /// `Duplicate` (the owner committed; finish as a duplicate). One atomic
+    /// step — a separate check-then-claim pair races the owner's commit.
+    /// Implementations must not consult a replica seeder here (the wait loop
+    /// re-polls this; the seeder already ran in `find_duplicate`).
+    /// Default: delegate to `find_duplicate` (no within-run claiming).
+    fn claim_duplicate(&self, _job: JobId, key: &DuplicateKey<'_>) -> DedupeClaim {
+        match self.find_duplicate(key) {
+            Ok(Some(matched)) => DedupeClaim::Duplicate(matched),
+            _ => DedupeClaim::Fresh,
+        }
+    }
+    /// Records a committed identity so a later identical job in this run
+    /// dedupes against it. Default no-op.
+    fn note_committed(
+        &self,
+        _title: &str,
+        _kind: MediaKind,
+        _hash: &DedupeHash,
+        _file_id: i64,
+        _collection_id: i64,
+        _key: Option<Key>,
+    ) {
+    }
+    /// Drops `job`'s pending claim (its bundle was discarded). Default no-op.
+    fn forget_job(&self, _job: JobId) {}
     /// `Ok(None)` is a certification that no commit exists; a lagging or
     /// inconclusive index must return `Err(StoreError::Transient)` so the runner
     /// keeps the evidence instead of restarting a possibly committed request.
