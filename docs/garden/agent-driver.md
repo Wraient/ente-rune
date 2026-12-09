@@ -72,11 +72,14 @@ failed `expect` fails the run (exit 1, including for direct stdin clients).
 | `resize` | `{"w","h"}`: headless viewport resize on the virtual clock. |
 | `wait` | `{"for": target\|"idle", "timeout_ms"?}`: pumps frames (60 Hz virtual time, engine wakes, `poll` drains, with scheduler yields) until the condition holds on a presented frame. `idle` requires frame quiet, an unchanged presented tree across the quiet run (a blinking caret still settles; a late font load, engine answer or relayout restarts the verdict), *and* the showing section settled (no gallery tiles loading, no decodes in flight; `wiring::ready`'s section rule), because quiet plus a stable tree cannot see in-flight thumbnail fetches (#148). The loop ends only when the frame budget *and* the wall-clock deadline both expire, so a slow engine under load cannot false-timeout. A timeout fails with a state/tree diagnostic dump. There is no `sleep` command. |
 | `snap` | `{"path"?}`: current frame PNG at session size × scale. The offscreen path bypasses the app compositor, so the viewer's Fit photo renders as its placeholder in agent snaps (a Rune API gap: compositors run only on the windowed path). |
-| `state` | Redacted auth/gallery/viewer summary (variant names and counts only). |
+| `drop_files` | `{"paths": [...]}` (1–64 non-empty strings): injects a window file drop through Rune's real drop route (`on_drop_files` → `upload_shell::dropped` → `FilesDropped`), the same path a user drag takes. Paths resolve against the driver process's working directory. |
+| `state` | Redacted auth/gallery/viewer/upload summary (variant names and counts only). The `upload` section carries the session state name, session/collection ids, the pre-session source count, and per-file `{job, state, ...}` outcomes (stage/done/total while uploading, outcome/reason names when settled) — never paths. |
 | `quit` | Final dump, engine shutdown, exit 0 — or 1 when any reply in the run failed. EOF behaves the same. |
 
-`expect` (any command but `quit`): `{"state": {"auth": "SignedIn", "gallery": {...}},
-"tree_contains": "...", "a11y_contains": "...", "focus": "key"|null}`. On mismatch the
+`expect` (any command but `quit`): `{"state": {"auth": "SignedIn", "gallery": {...},
+"upload": {...}}, "tree_contains": "...", "a11y_contains": "...", "focus": "key"|null}`.
+`gallery` and `upload` compare field-wise (each named field must equal the
+summary's); other top-level state keys compare exactly. On mismatch the
 reply is `ok: false` with `expected`/`actual` JSON and an auto-`snap` of the failure.
 
 ## Secrets

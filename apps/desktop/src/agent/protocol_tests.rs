@@ -28,11 +28,39 @@ fn empty_expect_is_rejected() {
     // Nested empties are vacuous: zero fields would match every state.
     assert!(validate_expect(&serde_json::json!({"state": {}})).is_err());
     assert!(validate_expect(&serde_json::json!({"state": {"gallery": {}}})).is_err());
+    assert!(validate_expect(&serde_json::json!({"state": {"upload": {}}})).is_err());
+    assert!(validate_expect(&serde_json::json!({"state": {"upload": {"state": "Done"}}})).is_ok());
     assert!(validate_expect(&serde_json::json!({"state": {"gallery": {"screen": "Grid"}}})).is_ok());
     // Empty needles match every dump.
     assert!(validate_expect(&serde_json::json!({"tree_contains": ""})).is_err());
     assert!(validate_expect(&serde_json::json!({"a11y_contains": ""})).is_err());
     assert!(validate_expect(&serde_json::json!({"tree_contains": "Grid"})).is_ok());
+}
+
+#[test]
+fn upload_expect_matches_field_wise() {
+    let actual = serde_json::json!({
+        "auth": "SignedIn",
+        "upload": {"state": "Done", "session": 1, "collection": 7, "sources": 0,
+            "files": [{"job": 65, "state": "Finished", "outcome": "Uploaded"}]},
+    });
+    // Named fields must equal; unnamed fields (session, files) stay free.
+    assert!(expect_state_matches(
+        &serde_json::json!({"upload": {"state": "Done"}}),
+        &actual,
+    ));
+    assert!(expect_state_matches(
+        &serde_json::json!({"upload": {"state": "Done", "files": [{"job": 65, "state": "Finished", "outcome": "Uploaded"}]}}),
+        &actual,
+    ));
+    assert!(!expect_state_matches(
+        &serde_json::json!({"upload": {"state": "Uploading"}}),
+        &actual,
+    ));
+    assert!(!expect_state_matches(
+        &serde_json::json!({"upload": {"files": []}}),
+        &actual,
+    ));
 }
 
 #[test]
@@ -64,6 +92,7 @@ fn unknown_command_fields_are_rejected() {
         serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 1000}),
         serde_json::json!({"cmd": "wait", "for": {"key": "k"}}),
         serde_json::json!({"cmd": "snap", "path": "/tmp/s.png"}),
+        serde_json::json!({"cmd": "drop_files", "paths": ["/fixture/a.jpg", "/fixture/b.jpg"]}),
         serde_json::json!({"cmd": "snap"}),
     ] {
         assert!(

@@ -18,6 +18,7 @@ mod protocol;
 #[cfg(test)]
 mod protocol_tests;
 mod seed;
+mod upload;
 
 use crate::options::Options;
 

@@ -10,6 +10,7 @@ use ente_core::b64;
 use sha2::{Digest, Sha256};
 use srp::ServerG4096;
 use std::io::{BufRead, Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// A keyring that always fails like a headless machine, so the engine takes its durable
@@ -83,6 +84,9 @@ pub(crate) fn once_mock_keyring() {
 const SRP_ATTRIBUTES: &str = r#"{"attributes":{"srpUserID":"00000000-0000-0000-0000-000000000000","srpSalt":"Zml4dHVyZQ==","memLimit":67108864,"opsLimit":2,"kekSalt":"Zml4dHVyZQ==","isEmailMFAEnabled":false}}"#;
 const MAX_REQUESTS: usize = 256;
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
+/// Cap for upload object PUT bodies (`PUT /objects/<key>`): whole encrypted
+/// files up to one 20 MiB chunk plus overhead.
+const MAX_OBJECT_PUT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Fixture second-factor mode for the loopback accounts mock. `Totp` answers a fixed
 /// code, `Expired` ends the 2FA session, `PasskeyOnly` advertises a passkey
@@ -222,6 +226,9 @@ fn srp_proofs(srp_user_id: &str, srp_salt: &str, srp_verifier: &str, srp_a: &str
 pub enum MockSync {
     Fail,
     EmptyLibrary,
+    /// Empty library plus one owned album and the upload object routes, so a
+    /// `drop_files` journey can upload end to end (`--mock-album`).
+    UploadAlbum,
 }
 
 impl MockAccounts {
@@ -232,6 +239,11 @@ impl MockAccounts {
     /// Serve the accounts API plus an empty successful sync (for `--mock-items` runs).
     pub fn start_with_empty_library(password: &str) -> std::io::Result<Self> {
         Self::start_with(password, MockSync::EmptyLibrary, None)
+    }
+
+    /// Serve the accounts API, one owned album, and the upload routes.
+    pub fn start_with_upload_album(password: &str) -> std::io::Result<Self> {
+        Self::start_with(password, MockSync::UploadAlbum, None)
     }
 
     // reason: 2FA entry is test-only; the `--agent` mock uses only the email-OTT path.
@@ -331,11 +343,28 @@ impl MockAccounts {
             "token": b64::encode_url_safe(&[9u8; 32]),
         })
         .to_string();
+        // The upload-journey album: a fixed collection key wrapped under the
+        // account master key, so sync stores it and the pump can lease it.
+        let master = ente_core::crypto::Key::try_from_slice(&master_key).map_err(std::io::Error::other)?;
+        let wrapped = ente_core::crypto::secretbox::encrypt(&[3u8; 32], &master);
+        let collection = serde_json::json!({
+            "id": 42,
+            "owner": {"id": 77},
+            "type": "album",
+            "name": "Journey album",
+            "encryptedKey": b64::encode(&wrapped.encrypted_data),
+            "keyDecryptionNonce": b64::encode(wrapped.nonce.as_bytes()),
+            "updationTime": 1_700_000_000_000_000_i64,
+        });
         let bodies = MockBodies {
             verify: verify_body,
             totp: totp_body,
             recovery: recovery_body,
             remove: remove_body,
+            collection,
+            endpoint: format!("http://{address}"),
+            next_object: AtomicU64::new(1),
+            next_file: AtomicU64::new(9001),
         };
         let srp = Arc::new(Mutex::new(MockSrp::default()));
         let seen_srp = srp.clone();
@@ -377,7 +406,14 @@ impl MockAccounts {
                         length = value.trim().parse().unwrap_or(0);
                     }
                 }
-                if header_bytes + request.len() > MAX_REQUEST_BYTES || length > MAX_REQUEST_BYTES {
+                // Upload object PUTs carry whole encrypted files; every other
+                // route keeps the small request cap.
+                let limit = if request.starts_with("PUT /objects/") {
+                    MAX_OBJECT_PUT_BYTES
+                } else {
+                    MAX_REQUEST_BYTES
+                };
+                if header_bytes + request.len() > MAX_REQUEST_BYTES || length > limit {
                     record_overflow(&seen, "request-byte");
                     continue;
                 }
@@ -487,6 +523,11 @@ struct MockBodies {
     totp: String,
     recovery: String,
     remove: String,
+    /// The one owned album for `MockSync::UploadAlbum` (id 42, owner 77).
+    collection: serde_json::Value,
+    endpoint: String,
+    next_object: AtomicU64,
+    next_file: AtomicU64,
 }
 
 #[expect(clippy::too_many_arguments)] // reason: one stateless router over the fixture's request fields
@@ -500,15 +541,67 @@ fn route(
     srp: &Arc<Mutex<MockSrp>>,
     srp_updates: &Arc<Mutex<Vec<serde_json::Value>>>,
 ) -> (&'static str, String) {
-    if sync == MockSync::EmptyLibrary {
+    if matches!(sync, MockSync::EmptyLibrary | MockSync::UploadAlbum) {
         let mut parts = request.split_whitespace();
-        let path = parts.nth(1).unwrap_or_default().split('?').next().unwrap_or_default();
-        match path {
-            "/collections/v2" => return ("200 OK", r#"{"collections":[]}"#.into()),
-            "/collections/v2/diff" | "/trash/v2/diff" => {
+        let method = parts.next().unwrap_or_default();
+        let path = parts.next().unwrap_or_default().split('?').next().unwrap_or_default();
+        // Collections sync pages by `sinceTime`; the album appears once.
+        let since: i64 = request
+            .split_whitespace()
+            .nth(1)
+            .and_then(|target| {
+                target
+                    .split('?')
+                    .nth(1)?
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("sinceTime="))
+            })
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let album: Vec<serde_json::Value> =
+            if sync == MockSync::UploadAlbum && bodies.collection["updationTime"].as_i64().unwrap_or(0) > since {
+                vec![bodies.collection.clone()]
+            } else {
+                Vec::new()
+            };
+        match (method, path) {
+            ("GET", "/collections/v2") => {
+                return ("200 OK", serde_json::json!({"collections": album}).to_string());
+            }
+            // Files diff per collection and trash diff: this mock library
+            // holds no synced files.
+            ("GET", "/collections/v2/diff" | "/trash/v2/diff") => {
                 return ("200 OK", r#"{"diff":[],"hasMore":false}"#.into());
             }
             _ => {}
+        }
+        if sync == MockSync::UploadAlbum {
+            // Upload object routes for the journey pump: pooled URL minting,
+            // object PUTs, file creation and collection linking. Bodies are
+            // consumed by the loop's capped read; nothing is persisted.
+            let object_url = |bodies: &MockBodies| {
+                let n = bodies.next_object.fetch_add(1, Ordering::Relaxed);
+                (format!("obj-{n}"), format!("{}/objects/obj-{n}", bodies.endpoint))
+            };
+            match (method, path) {
+                ("GET", "/files/upload-urls") => {
+                    let (key, url) = object_url(bodies);
+                    let body = serde_json::json!({"urls": [{"objectKey": key, "url": url}]});
+                    return ("200 OK", body.to_string());
+                }
+                ("POST", "/files/upload-url") => {
+                    let (key, url) = object_url(bodies);
+                    let body = serde_json::json!({"objectKey": key, "url": url});
+                    return ("200 OK", body.to_string());
+                }
+                ("POST", "/files") => {
+                    let id = bodies.next_file.fetch_add(1, Ordering::Relaxed);
+                    return ("200 OK", serde_json::json!({"id": id}).to_string());
+                }
+                ("POST", "/collections/add-files") => return ("200 OK", "{}".into()),
+                ("PUT", p) if p.starts_with("/objects/") => return ("200 OK", "{}".into()),
+                _ => {}
+            }
         }
     }
     const EMAIL: &str = "fixture@example.com";
@@ -645,6 +738,37 @@ fn route(
         ("POST", "/users/logout") => ("200 OK", "{}".into()),
         _ => ("404 Not Found", "{\"code\":\"NOT_FOUND\"}".into()),
     }
+}
+
+/// The upload-journey album round-trips: served once past `sinceTime=0`,
+/// empty at its own `updationTime`, and its key unwraps under the account
+/// master key (the same key a logged-in session holds).
+#[test]
+fn upload_album_serves_a_decryptable_owned_collection() {
+    fn get(mock: &MockAccounts, target: &str) -> serde_json::Value {
+        let mut stream = std::net::TcpStream::connect(mock.address).unwrap();
+        stream
+            .write_all(format!("GET {target} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        let body = raw.split("\r\n\r\n").nth(1).unwrap();
+        serde_json::from_str(body).unwrap()
+    }
+
+    let mock = MockAccounts::start_with_upload_album("hunter2-agent-sentinel").unwrap();
+    let page = get(&mock, "/collections/v2?sinceTime=0");
+    let collection = &page["collections"][0];
+    assert_eq!(collection["id"], 42);
+    let key = ente_core::crypto::Key::try_from_slice(&mock.master_key).unwrap();
+    let nonce_bytes = b64::decode(collection["keyDecryptionNonce"].as_str().unwrap()).unwrap();
+    let nonce = ente_core::crypto::Nonce::try_from_slice(&nonce_bytes).unwrap();
+    let encrypted = b64::decode(collection["encryptedKey"].as_str().unwrap()).unwrap();
+    let opened = ente_core::crypto::secretbox::decrypt(&encrypted, &nonce, &key).unwrap();
+    assert_eq!(opened.as_slice(), [3u8; 32].as_slice());
+
+    let page = get(&mock, "/collections/v2?sinceTime=1700000000000000");
+    assert_eq!(page["collections"].as_array().unwrap().len(), 0);
 }
 
 impl Drop for MockAccounts {

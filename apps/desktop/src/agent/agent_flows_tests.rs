@@ -515,6 +515,23 @@ fn failed_expect_skips_its_snap_while_a_password_is_revealed() {
     );
 }
 
+/// A `drop_files` verb injection lands in the collection selector through
+/// the real window-drop route, and the upload summary reports it.
+#[test]
+fn drop_files_enters_the_collection_selector() {
+    let (mut driver, _dir) = session(Some(600));
+    sign_in(&mut driver);
+    let reply = run(
+        &mut driver,
+        &serde_json::json!({"cmd": "drop_files", "paths": ["/fixture/a.jpg", "/fixture/b.jpg"]}),
+    );
+    assert_eq!(reply["dropped"], 2);
+    let reply = run(&mut driver, &serde_json::json!({"cmd": "state"}));
+    assert_eq!(reply["state"]["upload"]["state"], "ChoosingCollection");
+    assert_eq!(reply["state"]["upload"]["sources"], 2);
+    assert_eq!(reply["state"]["upload"]["session"], serde_json::Value::Null);
+}
+
 /// The hit rule: the target itself and either direction along its tree path
 /// land (a tap bubbles through containers); anything else is covered.
 #[test]

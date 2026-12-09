@@ -86,7 +86,7 @@ use ente_feature_gallery::calendar_clock::{self, MidnightEffect, MidnightEvent, 
 use ente_feature_gallery::dates::Calendar;
 use ente_feature_gallery::machine::GalleryEvent;
 use ente_feature_gallery::scrubber::Overlays;
-use ente_feature_upload::{UploadPanel, UploadUiEffect};
+use ente_feature_upload::{UploadPanel, UploadUiEffect, UploadUiState};
 #[cfg(test)]
 use ente_sync::Config;
 use ente_sync::EngineHandle;
@@ -647,10 +647,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 /// The upload panel over the shell: `None` while idle (`UploadProgress.tsx:33-37` renders
-/// nothing when closed). The album list feeds U2b's choice surface; the albums machine has
-/// no shell mapping for it yet.
+/// nothing when closed). The album list feeds the choice surface only, so it is
+/// mapped just while choosing (no per-frame name clones on other frames).
 fn upload_panel(s: &State, p: &Palette, dark: bool, window: (f32, f32)) -> Option<El> {
-    ente_feature_upload::view(&s.upload, &[], p, dark, |s: &mut State| &mut s.upload, window)
+    let albums = if matches!(s.upload.state(), UploadUiState::ChoosingCollection { .. }) {
+        upload_shell::album_options(s)
+    } else {
+        Vec::new()
+    };
+    ente_feature_upload::view(&s.upload, &albums, p, dark, |s: &mut State| &mut s.upload, window)
 }
 
 /// One parent for the shell with or without the viewer over it, so opening and closing the

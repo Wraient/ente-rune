@@ -17,6 +17,9 @@ pub struct Options {
     pub mock: bool,
     /// `--mock-items N`: seed the mock gallery with N deterministic fixture items.
     pub mock_items: Option<usize>,
+    /// `--mock-album`: the mock serves one owned album and the upload object
+    /// routes, so a `drop_files` journey can upload end to end.
+    pub mock_album: bool,
     /// `--profile-dir DIR`: engine data/cache/scratch under DIR instead of the profile.
     pub profile_dir: Option<PathBuf>,
     /// `--run-dir DIR`: evidence directory for the transcript, snaps and dumps.
@@ -34,7 +37,7 @@ pub struct Options {
     pub rune: Vec<String>,
 }
 
-pub const USAGE: &str = "ente-desktop [--fixture N] [--bench [OUT.json]] [--report] [--agent [--mock [--mock-items N] | --profile-dir DIR] [--run-dir DIR] [--clock virtual|real] [--size WxH] [--scale S] [--theme light|dark]] [rune flags; --scene/--snap use --fixture or an empty synthetic gallery, never the account engine; --help lists them]";
+pub const USAGE: &str = "ente-desktop [--fixture N] [--bench [OUT.json]] [--report] [--agent [--mock [--mock-items N] [--mock-album] | --profile-dir DIR] [--run-dir DIR] [--clock virtual|real] [--size WxH] [--scale S] [--theme light|dark]] [rune flags; --scene/--snap use --fixture or an empty synthetic gallery, never the account engine; --help lists them]";
 
 impl Options {
     /// Whether Rune's forwarded flags select a named scene or a headless run (`--snap`,
@@ -134,6 +137,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
             "--mock-items" => {
                 out.mock_items = Some(parse_count(&mut args, "--mock-items")?);
             }
+            "--mock-album" => out.mock_album = true,
             "--clock" => {
                 let which = args.next().ok_or("--clock needs virtual or real")?;
                 match which.as_str() {
@@ -194,6 +198,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
         if out.mock_items.is_some() {
             return Err("--mock-items needs --agent".into());
         }
+        if out.mock_album {
+            return Err("--mock-album needs --agent".into());
+        }
         if out.profile_dir.is_some() {
             return Err("--profile-dir needs --agent".into());
         }
@@ -203,6 +210,11 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
         if saw_clock {
             return Err("--clock needs --agent".into());
         }
+    }
+    if out.mock_album && !out.mock {
+        // Without --mock the flag would silently do nothing while the
+        // session runs against the production endpoint/profile.
+        return Err("--mock-album needs --mock".into());
     }
     Ok(out)
 }
@@ -242,6 +254,15 @@ mod tests {
         assert_eq!(parse(args("--bench out.json")).unwrap().bench, Some("out.json".into()));
         let o = parse(args("--bench --fixture 5")).unwrap();
         assert_eq!((o.bench, o.fixture), (Some("bench/out/results.json".into()), Some(5)));
+    }
+
+    #[test]
+    fn mock_album_needs_mock() {
+        assert_eq!(
+            parse(args("--agent --mock-album")).unwrap_err(),
+            "--mock-album needs --mock"
+        );
+        assert!(parse(args("--agent --mock --mock-album")).unwrap().mock_album);
     }
 
     #[test]

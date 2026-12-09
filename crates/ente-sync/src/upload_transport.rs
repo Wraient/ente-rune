@@ -59,9 +59,19 @@ impl HttpTransport {
         put_base: Duration,
         put_min_rate: u64,
     ) -> Result<Self, TransportError> {
-        let client = reqwest::blocking::Client::builder()
-            .connect_timeout(connect)
-            .build()
+        // Build the blocking client on a plain thread, never on the engine's
+        // async loop: reqwest's blocking build spawns its own runtime thread
+        // and its wait drops a blocking-pool handle, which panics when that
+        // drop happens inside a runtime context (the runner constructs the
+        // pump lazily from its async loop on the first upload command). The
+        // client keeps serving pool workers unchanged afterwards, and its
+        // drop (channel close + thread join) is safe from any context.
+        let client = std::thread::Builder::new()
+            .name("ente-upload-transport".to_string())
+            .spawn(move || reqwest::blocking::Client::builder().connect_timeout(connect).build())
+            .map_err(|_| TransportError::Transient)?
+            .join()
+            .map_err(|_| TransportError::Transient)?
             .map_err(|_| TransportError::Transient)?;
         Ok(Self {
             client,

@@ -461,14 +461,16 @@ pub(crate) fn parse_mods(mods: Option<&serde_json::Value>) -> Result<Mods, Strin
     })
 }
 
-/// Whether an `expect.state` object matches (gallery compared field-wise).
+/// Whether an `expect.state` object matches (gallery and upload compared
+/// field-wise, so a script can pin the session state without pinning every
+/// counter beside it).
 pub(crate) fn expect_state_matches(expected: &serde_json::Value, actual: &serde_json::Value) -> bool {
     let Some(expected) = expected.as_object() else {
         return false;
     };
     expected.iter().all(|(key, value)| {
-        if key == "gallery" {
-            let (Some(want), Some(got)) = (value.as_object(), actual.get("gallery").and_then(|g| g.as_object())) else {
+        if key == "gallery" || key == "upload" {
+            let (Some(want), Some(got)) = (value.as_object(), actual.get(key).and_then(|g| g.as_object())) else {
                 return false;
             };
             want.iter().all(|(field, shape)| got.get(field) == Some(shape))
@@ -496,6 +498,7 @@ pub(crate) fn check_command_fields(command: &serde_json::Value) -> Result<(), St
         "type_env" => &["cmd", "expect", "var"],
         "resize" => &["cmd", "expect", "w", "h"],
         "wait" => &["cmd", "expect", "for", "timeout_ms"],
+        "drop_files" => &["cmd", "expect", "paths"],
         "snap" => &["cmd", "expect", "path"],
         _ => &["cmd", "expect"],
     };
@@ -546,6 +549,14 @@ pub(crate) fn validate_expect(expect: &serde_json::Value) -> Result<(), String> 
                         .ok_or("expect.state.gallery must be an object".to_string())?;
                     if gallery.is_empty() {
                         return Err("expect.state.gallery must not be empty".to_string());
+                    }
+                }
+                if let Some(upload) = state.get("upload") {
+                    let upload = upload
+                        .as_object()
+                        .ok_or("expect.state.upload must be an object".to_string())?;
+                    if upload.is_empty() {
+                        return Err("expect.state.upload must not be empty".to_string());
                     }
                 }
             }
@@ -754,7 +765,7 @@ pub(crate) fn state_summary(rt: &rune::Runtime<State>) -> serde_json::Value {
     }
     serde_json::json!({
         "auth": auth, "root": root_name(&rt.state.root()), "gallery": gallery_json,
-        "viewer": viewer_name(rt.state.viewer.state()),
+        "viewer": viewer_name(rt.state.viewer.state()), "upload": super::upload::summary(rt.state.upload.state()),
     })
 }
 
