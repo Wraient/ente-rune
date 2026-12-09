@@ -1,0 +1,57 @@
+# Upload journey over the loopback mock (slice U4): pick files, choose an
+# album, watch progress, reach Done with one uploaded and one duplicate
+# skipped, then dismiss the panel back to the gallery.
+#
+# Run (mocks only, labelled as such; never a real account):
+#   ENTE_TEST_PASSWORD=... ENTE_TEST_EMAIL=... ENTE_TEST_CODE=... \
+#   scripts/agent-drive --mock --mock-items 600 --clock virtual \
+#   tests/agent/upload-mock.jsonl
+#
+# PENDING (this script cannot pass until every item lands; keys marked TODO
+# are U2 panel keys that do not exist yet, so rename them in place there):
+# - U2 (features/ente-feature-upload view): the collection-choice rows, the
+#   progress panel, the per-file rows and the close control need element
+#   keys. The Upload button key `upload` is real (U3, chrome.rs).
+# - Agent driver: no verb feeds a picker answer or a window file drop into
+#   the app yet, and the native picker cannot be driven headless. Until a
+#   `drop_files`/`pick_files` injection verb exists, step 2 below is the
+#   seam: inject two local files as one PickerChosen answer.
+# - U1 pump in mock mode: the duplicate must surface as a terminal
+#   same-collection outcome (`Finished{AlreadyPresent}` or `Skipped`; the
+#   panel copy is U2's call). Picking the same file twice exercises it.
+# - Agent state projection: `expect.state` has no upload summary yet, so
+#   the waits below key off elements, not machine states.
+
+# --- Sign in over the mock (same shape as login-gallery-logout.jsonl). ---
+{"cmd": "wait", "for": {"key": "auth-email-screen"}, "timeout_ms": 60000}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "tap", "key": "auth-email"}
+{"cmd": "type_env", "var": "ENTE_TEST_EMAIL"}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "tap", "key": "auth-primary"}
+{"cmd": "wait", "for": {"key": "auth-code-screen"}, "timeout_ms": 60000, "expect": {"state": {"auth": "EmailCode"}}}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "type_env", "var": "ENTE_TEST_CODE"}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "wait", "for": {"key": "auth-password-screen"}, "timeout_ms": 60000}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "tap", "key": "auth-password"}
+{"cmd": "type_env", "var": "ENTE_TEST_PASSWORD"}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "tap", "key": "auth-primary"}
+{"cmd": "wait", "for": {"key": "root"}, "timeout_ms": 60000, "expect": {"state": {"auth": "SignedIn", "gallery": {"screen": "Grid"}}}}
+
+# --- Upload: button, pick, choose album, progress, done, dismiss. ---
+{"cmd": "tap", "key": "upload"}
+# TODO(agent): inject the picker answer here (two files, the second a repeat
+# of the first so the pump dedupes it). No driver verb exists for this yet.
+{"cmd": "wait", "for": {"key": "upload-panel"}, "timeout_ms": 60000}
+{"cmd": "tap", "key": "upload-collection-first"}
+{"cmd": "wait", "for": {"key": "upload-progress"}, "timeout_ms": 60000}
+{"cmd": "wait", "for": {"key": "upload-done"}, "timeout_ms": 60000}
+{"cmd": "wait", "for": {"key": "upload-skipped-row"}, "timeout_ms": 60000}
+{"cmd": "snap", "expect": {"state": {"auth": "SignedIn", "gallery": {"screen": "Grid"}}}}
+{"cmd": "tap", "key": "upload-close"}
+{"cmd": "wait", "for": {"key": "upload"}, "timeout_ms": 60000}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "state", "expect": {"state": {"auth": "SignedIn", "gallery": {"screen": "Grid"}}}}
