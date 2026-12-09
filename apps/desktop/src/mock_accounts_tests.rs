@@ -570,7 +570,7 @@ fn route(
             }
             // Files diff per collection and trash diff: this mock library
             // holds no synced files.
-            ("GET", "/collections/v2/diff") | ("GET", "/trash/v2/diff") => {
+            ("GET", "/collections/v2/diff" | "/trash/v2/diff") => {
                 return ("200 OK", r#"{"diff":[],"hasMore":false}"#.into());
             }
             _ => {}
