@@ -454,7 +454,6 @@ fn run_effect(s: &mut State, now: f64, effect: ViewerEffect, queue: &mut VecDequ
             // the runner's fetch and decode jobs outright: without an explicit
             // close the download keeps running with plaintext until its fence.
             s.pending_decodes.clear();
-            s.prefetch_in_flight = None;
             send_viewer_command(s, ente_sync::viewer::ViewerCommand::Close, TestViewerSent::Close);
         }
         ViewerEffect::WakeAt { deadline, timer } => {
@@ -506,9 +505,6 @@ fn run_effect(s: &mut State, now: f64, effect: ViewerEffect, queue: &mut VecDequ
         // or a slot pruned by navigation) still stops promptly instead of
         // orphaning to its fence. Neither consumes a retry.
         ViewerEffect::CancelFullFile { file_id, attempt } => {
-            if s.prefetch_in_flight == Some((file_id, attempt)) {
-                s.prefetch_in_flight = None;
-            }
             let source_attempt = s.viewer_source.fetch_attempt(file_id);
             if let Some(source_attempt) = source_attempt {
                 send_viewer_command(
@@ -679,59 +675,44 @@ fn feed(s: &mut State, now: f64, event: SourceEvent, tx: &mut Tx) -> bool {
         };
         for effect in fx {
             match effect {
-                SourceEffect::Fetch { file, attempt } => {
-                    // Arriving on a prefetched neighbour adopts the running
-                    // fetch (or its held delivery) instead of sending this
-                    // fresh fetch, which would retire the download in the
-                    // runner and restart it from zero, progress lost.
-                    if s.gallery.model.source() == ente_feature_gallery::machine::Source::Engine
-                        && prefetch::adopt(s, now, file, tx)
-                    {
-                        continue;
-                    }
-                    match (s.gallery.model.source(), s.engine()) {
-                        // Fixture libraries have no files: every still image shows the Fit fixture.
-                        (ente_feature_gallery::machine::Source::Fixture, _) => queue.push_back(SourceEvent::Ready {
-                            file,
+                SourceEffect::Fetch { file, attempt } => match (s.gallery.model.source(), s.engine()) {
+                    // Fixture libraries have no files: every still image shows the Fit fixture.
+                    (ente_feature_gallery::machine::Source::Fixture, _) => queue.push_back(SourceEvent::Ready {
+                        file,
+                        attempt,
+                        path: ente_feature_viewer::fixture::FIT_FIXTURE.into(),
+                    }),
+                    (ente_feature_gallery::machine::Source::Engine, Some(engine)) => {
+                        // The leased engine fetch: attempt-tagged, with the engine's
+                        // plaintext-slot reservation. No absolute bound (see
+                        // `FETCH_DEADLINE`); a refusal fails the attempt through the
+                        // normal path, so the bounded retry backs off.
+                        let ticket = ViewerTicket {
+                            generation: engine.worker_generation(),
                             attempt,
-                            path: ente_feature_viewer::fixture::FIT_FIXTURE.into(),
-                        }),
-                        (ente_feature_gallery::machine::Source::Engine, Some(engine)) => {
-                            // The leased engine fetch: attempt-tagged, with the engine's
-                            // plaintext-slot reservation. No absolute bound (see
-                            // `FETCH_DEADLINE`); a refusal fails the attempt through the
-                            // normal path, so the bounded retry backs off.
-                            let ticket = ViewerTicket {
-                                generation: engine.worker_generation(),
-                                attempt,
-                                file_id: file,
-                            };
-                            let command = ente_sync::Command::Viewer(ente_sync::viewer::ViewerCommand::Fetch {
-                                ticket,
-                                deadline: fetch_deadline(),
-                                reservation: None,
-                            });
-                            if let Err(refused) = engine.send(command) {
-                                log::warn!("viewer: engine refused a leased fetch ({:?})", refused.reason);
-                                queue.push_back(SourceEvent::Refused { file, attempt });
-                            } else {
-                                // The runner's fetch slot now holds this ticket;
-                                // any recorded neighbour prefetch is superseded.
-                                s.prefetch_in_flight = None;
-                            }
-                        }
-                        (ente_feature_gallery::machine::Source::Engine, None) => {
-                            #[cfg(test)]
-                            if s.test_fetch_admitted {
-                                // The journey staged an admitted fetch; its engine answer arrives
-                                // through `answer` and its progress through `progress`.
-                                continue;
-                            }
-                            log::warn!("viewer: no engine for a leased fetch");
+                            file_id: file,
+                        };
+                        let command = ente_sync::Command::Viewer(ente_sync::viewer::ViewerCommand::Fetch {
+                            ticket,
+                            deadline: fetch_deadline(),
+                            reservation: None,
+                        });
+                        if let Err(refused) = engine.send(command) {
+                            log::warn!("viewer: engine refused a leased fetch ({:?})", refused.reason);
                             queue.push_back(SourceEvent::Refused { file, attempt });
                         }
                     }
-                }
+                    (ente_feature_gallery::machine::Source::Engine, None) => {
+                        #[cfg(test)]
+                        if s.test_fetch_admitted {
+                            // The journey staged an admitted fetch; its engine answer arrives
+                            // through `answer` and its progress through `progress`.
+                            continue;
+                        }
+                        log::warn!("viewer: no engine for a leased fetch");
+                        queue.push_back(SourceEvent::Refused { file, attempt });
+                    }
+                },
                 SourceEffect::Show(path) => {
                     // The delivered lease keeps this path alive until the Fit decode job
                     // opens it: the job holds its own clone, so a superseding fetch that

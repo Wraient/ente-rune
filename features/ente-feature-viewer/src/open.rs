@@ -120,24 +120,6 @@ impl OpenViewer {
         })
     }
 
-    /// The live decode attempt the slots hold for `file_id`, if its slot is
-    /// `Decoding`. Arriving on a decoding neighbour adopts its held delivery
-    /// under this attempt instead of downloading the same bytes again.
-    pub fn decoding_attempt(&self, file_id: i64) -> Option<u64> {
-        self.slots.iter().find_map(|slot| match &slot.state {
-            SlotState::Decoding { attempt, .. } if slot.file_id == file_id => Some(*attempt),
-            _ => None,
-        })
-    }
-
-    /// Whether the slots hold decoded pixels for `file_id`. Arriving on a
-    /// ready neighbour adopts its held delivery instead of refetching.
-    pub fn is_ready(&self, file_id: i64) -> bool {
-        self.slots
-            .iter()
-            .any(|slot| slot.file_id == file_id && matches!(slot.state, SlotState::Ready { .. }))
-    }
-
     /// Currently reserved decoded bytes, summed from the live slot states on
     /// demand — never a running total, so the books cannot drift from the
     /// states they account.

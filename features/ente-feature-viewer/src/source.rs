@@ -14,8 +14,6 @@
 //! the same bytes to the slots for another decode without refetching. Attempts
 //! come from the viewer's single ticket counter (lent into [`step`] by the
 //! host), so current and neighbour tickets share one strictly increasing
-//! space; arriving on a fetching or fetched neighbour adopts that work
-//! (`AdoptFetch`/`AdoptDelivered`) instead of restarting the download.
 use std::path::PathBuf;
 
 /// Failed requests per file before [`SourcePhase::Failed`]: the first request plus three
@@ -71,15 +69,6 @@ pub enum SourceEvent {
     Retry { file: i64 },
     /// A backoff timer became due; `attempt` is the token it was armed with.
     Wake { attempt: u64 },
-    /// The viewer arrived on a neighbour whose prefetch fetch is already
-    /// running under `attempt`: adopt it instead of allocating a fresh fetch
-    /// that would retire the download and lose its progress.
-    AdoptFetch { file: i64, attempt: u64 },
-    /// The viewer arrived on a neighbour whose fetch already delivered:
-    /// adopt the held plaintext path instead of fetching the same bytes
-    /// again. `attempt` is the slot's decode attempt, or a fresh ticket for
-    /// an already-ready slot.
-    AdoptDelivered { file: i64, attempt: u64, path: PathBuf },
 }
 #[derive(Debug, PartialEq)]
 pub enum SourceEffect {
@@ -155,16 +144,6 @@ pub fn step(state: &mut SourceState, counter: &mut u64, now: f64, event: SourceE
             fx.push(SourceEffect::Close);
             state.phase = fetch(counter, file, 0, &mut fx);
         }
-        (SourcePhase::Idle, SourceEvent::AdoptFetch { file, attempt }) => {
-            // The Fit host is already closed in Idle; the adopted fetch is
-            // running in the engine, so nothing is sent.
-            state.phase = fetching(file, attempt);
-        }
-        (SourcePhase::Idle, SourceEvent::AdoptDelivered { file, attempt, path }) => {
-            state.phase = SourcePhase::Showing { file, attempt };
-            state.delivered = Some(path.clone());
-            fx.push(SourceEffect::Show(path));
-        }
         (
             SourcePhase::Idle,
             SourceEvent::Ready { .. }
@@ -218,21 +197,6 @@ pub fn step(state: &mut SourceState, counter: &mut u64, now: f64, event: SourceE
         }
         (SourcePhase::Fetching { .. }, SourceEvent::Failed { .. }) => {}
         (SourcePhase::Fetching { .. }, SourceEvent::Retry { .. } | SourceEvent::Wake { .. }) => {}
-        (
-            SourcePhase::Fetching { file, attempt, .. },
-            SourceEvent::AdoptFetch {
-                file: adopted,
-                attempt: adopted_attempt,
-            },
-        ) if file == adopted && attempt == adopted_attempt => {}
-        (SourcePhase::Fetching { .. }, SourceEvent::AdoptFetch { file, attempt }) => {
-            state.phase = fetching(file, attempt);
-        }
-        (SourcePhase::Fetching { .. }, SourceEvent::AdoptDelivered { file, attempt, path }) => {
-            state.phase = SourcePhase::Showing { file, attempt };
-            state.delivered = Some(path.clone());
-            fx.push(SourceEffect::Show(path));
-        }
         (SourcePhase::Retrying { attempt, .. }, SourceEvent::Current(None)) => {
             state.phase = SourcePhase::Idle;
             fx.push(SourceEffect::CancelWake { attempt });
@@ -258,23 +222,6 @@ pub fn step(state: &mut SourceState, counter: &mut u64, now: f64, event: SourceE
             // refused request can never match it.
             state.phase = fetch(counter, file, retries, &mut fx);
         }
-        (SourcePhase::Retrying { attempt, .. }, SourceEvent::AdoptFetch { file, attempt: adopted }) => {
-            fx.push(SourceEffect::CancelWake { attempt });
-            state.phase = fetching(file, adopted);
-        }
-        (
-            SourcePhase::Retrying { attempt, .. },
-            SourceEvent::AdoptDelivered {
-                file,
-                attempt: adopted,
-                path,
-            },
-        ) => {
-            fx.push(SourceEffect::CancelWake { attempt });
-            state.phase = SourcePhase::Showing { file, attempt: adopted };
-            state.delivered = Some(path.clone());
-            fx.push(SourceEffect::Show(path));
-        }
         (
             SourcePhase::Retrying { .. },
             SourceEvent::Ready { .. }
@@ -293,19 +240,6 @@ pub fn step(state: &mut SourceState, counter: &mut u64, now: f64, event: SourceE
             fx.push(SourceEffect::Close);
             state.delivered = None;
             state.phase = fetch(counter, next, 0, &mut fx);
-        }
-        (SourcePhase::Showing { file, .. }, SourceEvent::AdoptFetch { file: adopted, .. }) if file == adopted => {}
-        (SourcePhase::Showing { .. }, SourceEvent::AdoptFetch { file, attempt }) => {
-            fx.push(SourceEffect::Close);
-            state.delivered = None;
-            state.phase = fetching(file, attempt);
-        }
-        (SourcePhase::Showing { file, .. }, SourceEvent::AdoptDelivered { file: adopted, .. }) if file == adopted => {}
-        (SourcePhase::Showing { .. }, SourceEvent::AdoptDelivered { file, attempt, path }) => {
-            fx.push(SourceEffect::Close);
-            state.phase = SourcePhase::Showing { file, attempt };
-            state.delivered = Some(path.clone());
-            fx.push(SourceEffect::Show(path));
         }
         (
             SourcePhase::Showing { .. },
@@ -327,15 +261,6 @@ pub fn step(state: &mut SourceState, counter: &mut u64, now: f64, event: SourceE
         (SourcePhase::Failed { file, .. }, SourceEvent::Retry { file: retried }) if file == retried => {
             state.phase = fetch(counter, file, 0, &mut fx);
         }
-        (SourcePhase::Failed { .. }, SourceEvent::AdoptFetch { file, attempt }) => {
-            // Entering Failed already closed the Fit host.
-            state.phase = fetching(file, attempt);
-        }
-        (SourcePhase::Failed { .. }, SourceEvent::AdoptDelivered { file, attempt, path }) => {
-            state.phase = SourcePhase::Showing { file, attempt };
-            state.delivered = Some(path.clone());
-            fx.push(SourceEffect::Show(path));
-        }
         (
             SourcePhase::Failed { .. },
             SourceEvent::Ready { .. }
@@ -346,14 +271,6 @@ pub fn step(state: &mut SourceState, counter: &mut u64, now: f64, event: SourceE
         ) => {}
     }
     fx
-}
-
-fn fetching(file: i64, attempt: u64) -> SourcePhase {
-    SourcePhase::Fetching {
-        file,
-        attempt,
-        retries: 0,
-    }
 }
 
 /// One failed attempt either arms the next backoff or reports the terminal failure. A

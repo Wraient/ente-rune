@@ -344,7 +344,7 @@ fn settled_prefetch_window_requests_no_further_work() {
 }
 
 #[test]
-fn arriving_on_a_fetching_neighbour_adopts_the_prefetch() {
+fn arriving_on_a_fetching_neighbour_fetches_afresh() {
     let mut rt = runtime();
     open_engine_gallery(&mut rt);
     rt.state.test_fetch_admitted = true;
@@ -361,9 +361,8 @@ fn arriving_on_a_fetching_neighbour_adopts_the_prefetch() {
     answer_slot_failed(&mut rt, c, ViewerFailure::Transient);
     answer_slot_failed(&mut rt, behind, ViewerFailure::Transient);
     rt.frame(1.0);
-    let sent = sent_fetch(&rt, b);
-    assert_eq!(sent.len(), 1, "the re-admitted neighbour fetches once: {sent:?}");
-    assert_eq!(slot_token(&rt, b), sent[0], "the staged send carries the slot attempt");
+    let sent = slot_token(&rt, b);
+    assert_eq!(sent_fetch(&rt, b), [sent], "the re-admitted neighbour fetches once");
     answer_slot_progress(
         &mut rt,
         b,
@@ -372,21 +371,16 @@ fn arriving_on_a_fetching_neighbour_adopts_the_prefetch() {
             total: Some(1_000_000),
         },
     );
-    // Arriving on the neighbour adopts the running fetch: the source fetches
-    // under the slot's own attempt, no second fetch is sent for the file,
-    // and the prefetched progress is the current slide's progress.
+    // Arriving on the neighbour fetches afresh under a new attempt (the
+    // runner retires the prefetch job); the slot's prefetched progress is
+    // untouched and stays the current slide's progress.
     rt.key(KeyEvent::from(Key::Right));
     rt.frame(0.1);
     assert_eq!(current(&rt), b);
-    assert_eq!(
+    assert_ne!(
         live_token(&rt, b),
         slot_token(&rt, b),
-        "arrival adopts the prefetch attempt instead of minting a fresh fetch"
-    );
-    assert_eq!(
-        sent_fetch(&rt, b),
-        sent,
-        "no second fetch retires and restarts the running download"
+        "arrival mints a fresh fetch attempt instead of adopting the prefetch"
     );
     let ViewerState::Open(open) = rt.state.viewer.state() else {
         panic!("viewer closed");
@@ -401,5 +395,47 @@ fn arriving_on_a_fetching_neighbour_adopts_the_prefetch() {
         ),
         "the prefetched progress survives arrival: {:?}",
         open.current_progress()
+    );
+}
+
+#[test]
+fn a_prefetch_failure_drained_on_arrival_still_finishes_via_a_fresh_fetch() {
+    let mut rt = runtime();
+    open_engine_gallery(&mut rt);
+    rt.state.test_fetch_admitted = true;
+    let items: Vec<i64> = rt.state.gallery.model.items.iter().map(|item| item.id).collect();
+    let (a, b) = (items[0], items[1]);
+    open_file(&mut rt, a);
+    settle_slot(&mut rt, a, 0.0);
+    let c = items[2];
+    let behind = *items.last().expect("fixture items");
+    answer_slot_failed(&mut rt, b, ViewerFailure::Transient);
+    answer_slot_failed(&mut rt, c, ViewerFailure::Transient);
+    answer_slot_failed(&mut rt, behind, ViewerFailure::Transient);
+    rt.frame(1.0);
+    let prefetch_attempt = slot_token(&rt, b);
+    assert_eq!(sent_fetch(&rt, b), [prefetch_attempt]);
+    // Navigate by direct dispatch: the viewer is on B but the source machine
+    // has not been fed yet (the poll feeds it last). Drain B's prefetch
+    // failure in exactly that gap, as an engine answer arriving in the same
+    // frame would.
+    rt.state.viewer.dispatch(0.0, ente_feature_viewer::ViewerEvent::Next);
+    assert_eq!(current(&rt), b);
+    answer_slot_failed(&mut rt, b, ViewerFailure::Transient);
+    // The poll now feeds Current(B): it must fetch afresh and finish (or fail
+    // with Retry), never adopt the already-finished prefetch and wait forever.
+    rt.frame(0.1);
+    assert!(
+        matches!(
+            rt.state.viewer_source.phase(),
+            SourcePhase::Fetching { file, .. } if file == b
+        ),
+        "a fresh fetch runs for the arrived neighbour: {:?}",
+        rt.state.viewer_source.phase()
+    );
+    assert_ne!(
+        live_token(&rt, b),
+        prefetch_attempt,
+        "the fresh fetch mints a new attempt; the finished prefetch is not adopted"
     );
 }
