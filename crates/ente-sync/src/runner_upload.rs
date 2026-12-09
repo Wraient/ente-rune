@@ -68,12 +68,17 @@ impl Runner {
         let notify = self.upload_notify.clone();
         let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || notify.notify_one());
         let pump = UploadPump::new(
-            client.user_id,
-            &self.config.endpoint,
-            token,
-            self.config.data_dir.join("upload-journal.jsonl"),
-            self.config.data_dir.join("upload-spool"),
-            Arc::new(move |collection_id| resolve_collection_key(&store, &resolver_client, collection_id)),
+            crate::PumpConfig {
+                user_id: client.user_id,
+                endpoint: self.config.endpoint.clone(),
+                token,
+                journal_path: self.config.data_dir.join("upload-journal.jsonl"),
+                spool_dir: self.config.data_dir.join("upload-spool"),
+                replica: Some(store.clone()),
+                resolver: Arc::new(move |collection_id| {
+                    resolve_collection_key(&store, &resolver_client, collection_id)
+                }),
+            },
             waker,
         );
         match pump {

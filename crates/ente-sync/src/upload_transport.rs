@@ -16,10 +16,17 @@ use ente_upload::{
 };
 use std::{io::Read, ops::Deref, time::Duration};
 
-/// Total timeout for authenticated API calls. Signed PUTs deliberately carry no
-/// total timeout: a slow network must not abort a large upload at a fixed bound
-/// (the runner's cancel token stops the body read; see the stage reader).
+/// Total timeout for authenticated API calls (small bodies, fixed bound fine).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+/// PUT stall bound: `PUT_STALL_BASE` plus one second per `PUT_MIN_RATE` bytes.
+/// Reqwest's blocking builder exposes no read-idle timeout, and its async
+/// `read_timeout` is anchored at request start while the body uploads, so a
+/// fixed idle value would abort slow-but-progressing transfers. The scaled
+/// bound instead only fires when a transfer makes no completion progress at
+/// the minimum rate: a peer that stops responding fails within the bound as
+/// retryable `Transient` instead of pinning an upload worker forever.
+const PUT_STALL_BASE: Duration = Duration::from_secs(60);
+const PUT_MIN_RATE: u64 = 128 * 1024;
 /// Hard bound on collection-diff pages one reconciliation lookup will walk.
 const MAX_DIFF_PAGES: usize = 32;
 
@@ -33,18 +40,38 @@ pub struct HttpTransport {
     client: reqwest::blocking::Client,
     base: String,
     token: SecretString,
+    put_base: Duration,
+    put_min_rate: u64,
 }
 
 impl HttpTransport {
     pub fn new(endpoint: &str, token: SecretString) -> Result<Self, TransportError> {
+        Self::with_put_stall(endpoint, token, Duration::from_secs(30), PUT_STALL_BASE, PUT_MIN_RATE)
+    }
+
+    /// Transport with explicit connect/stall bounds (stall tests use tiny values).
+    pub fn with_put_stall(
+        endpoint: &str,
+        token: SecretString,
+        connect: Duration,
+        put_base: Duration,
+        put_min_rate: u64,
+    ) -> Result<Self, TransportError> {
         let client = reqwest::blocking::Client::builder()
+            .connect_timeout(connect)
             .build()
             .map_err(|_| TransportError::Transient)?;
         Ok(Self {
             client,
             base: endpoint.trim_end_matches('/').to_owned(),
             token,
+            put_base,
+            put_min_rate: put_min_rate.max(1),
         })
+    }
+
+    fn put_stall_bound(&self, length: u64) -> Duration {
+        self.put_base + Duration::from_secs(length / self.put_min_rate)
     }
 
     fn authed(&self, request: reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder {
@@ -229,6 +256,7 @@ impl Transport for HttpTransport {
         }
         let response = self
             .public(self.client.put(url))
+            .timeout(self.put_stall_bound(length))
             .body(bytes)
             .send()
             .map_err(|_| TransportError::Transient)?;

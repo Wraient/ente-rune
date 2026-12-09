@@ -8,7 +8,8 @@
 //! is a fixture string the mock never validates beyond presence.
 use ente_core::crypto::{Key, SecretString};
 use ente_sync::{
-    DuplicateEntry, HttpTransport, UploadCommand, UploadFileInput, UploadPump, UploadReply, UploadSession, UploadStart,
+    DuplicateEntry, HttpTransport, PumpConfig, UploadCommand, UploadFileInput, UploadPump, UploadReply, UploadSession,
+    UploadStart,
 };
 use ente_upload::{Failure, JobId, MediaKind, Outcome, Stage, dedupe_hash};
 use std::{
@@ -39,6 +40,7 @@ struct MockState {
     expire_next_put: AtomicBool,
     fail_next_put: AtomicBool,
     always_fail_puts: AtomicBool,
+    stall_puts: AtomicBool,
     gate: Mutex<bool>,
     gate_released: Condvar,
     diff_entries: Mutex<Vec<String>>,
@@ -184,6 +186,11 @@ fn serve(state: &MockState, base: &str, request: &Recorded) -> (u16, String) {
         }
         ("PUT", path) if path.starts_with("/put/") => {
             state.wait_gate();
+            if state.stall_puts.load(Ordering::SeqCst) {
+                // Peer accepted the PUT then went silent: the client must give
+                // up within its stall bound, not hang.
+                std::thread::sleep(Duration::from_secs(30));
+            }
             if state.expire_next_put.swap(false, Ordering::SeqCst) {
                 (403, "{}".into())
             } else if state.always_fail_puts.load(Ordering::SeqCst) || state.fail_next_put.swap(false, Ordering::SeqCst)
@@ -218,12 +225,15 @@ impl Rig {
     fn new(mock: &MockServer, dir: &Path) -> Self {
         let key = Key::from_bytes([3; 32]);
         let pump = UploadPump::new(
-            7,
-            &mock.base,
-            SecretString::new("mock-token".into()),
-            dir.join("journal.jsonl"),
-            dir.join("spool"),
-            Arc::new(move |id| (id == COLLECTION).then_some(Key::from_bytes(*key.as_bytes()))),
+            PumpConfig {
+                user_id: 7,
+                endpoint: mock.base.clone(),
+                token: SecretString::new("mock-token".into()),
+                journal_path: dir.join("journal.jsonl"),
+                spool_dir: dir.join("spool"),
+                replica: None,
+                resolver: Arc::new(move |id| (id == COLLECTION).then_some(Key::from_bytes(*key.as_bytes()))),
+            },
             Arc::new(|| {}),
         )
         .unwrap_or_else(|_| panic!("pump"));

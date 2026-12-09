@@ -16,7 +16,13 @@ use std::{
     io::{Cursor, Read},
     ops::Deref,
     sync::Arc,
+    time::Duration,
 };
+
+/// Within-run dedupe claim polling: an identical concurrent job waits for the
+/// claim owner to commit or discard, bounded well past a normal upload.
+const PENDING_POLL: Duration = Duration::from_millis(10);
+const MAX_PENDING_POLLS: u32 = 6000;
 
 /// Four complete crypto messages still travel as one object. Five or more use the
 /// multipart capi (official threshold: `upload-service.ts:95,1338-1343`).
@@ -123,9 +129,29 @@ fn dedupe(bundle: &mut Bundle, seams: &Seams, cancel: &CancelToken) -> StageResu
         kind: bundle.spec.kind,
         hash,
     };
-    let found = match seams.store.find_duplicate(&key) {
-        Ok(found) => found,
-        Err(error) => return StageResult::Failed(store_failure(error)),
+    // Claim-or-wait: the first identical job claims the identity at its dedupe
+    // miss; a concurrent identical job waits for the claim owner to commit
+    // (re-query then finishes as a duplicate) or discard (claims and uploads
+    // itself). Bounded polling; cancellation exits at once.
+    let mut polls = 0u32;
+    let found = loop {
+        match seams.store.find_duplicate(&key) {
+            Ok(Some(matched)) => break Some(matched),
+            Ok(None) => {
+                if seams.store.note_uploading(bundle.job, &key) {
+                    break None;
+                }
+                if cancel.is_cancelled() {
+                    return StageResult::Cancelled;
+                }
+                polls += 1;
+                if polls > MAX_PENDING_POLLS {
+                    return StageResult::Failed(Failure::Transient);
+                }
+                std::thread::sleep(PENDING_POLL);
+            }
+            Err(error) => return StageResult::Failed(store_failure(error)),
+        }
     };
     let Some(matched) = found else {
         return StageResult::Succeeded;
@@ -528,7 +554,21 @@ fn finalize(bundle: &mut Bundle, seams: &Seams) -> StageResult {
         public_metadata: bundle.public_descriptor(),
     };
     match seams.transport.create_file(request) {
-        Ok(file_id) => StageResult::Created(file_id),
+        Ok(file_id) => {
+            // Seed the within-run duplicate index before reporting success, so
+            // a concurrent identical job re-querying dedupe sees this commit.
+            if let (Some(hash), Some(file_key)) = (bundle.hash.as_ref(), bundle.file_key.as_ref()) {
+                seams.store.note_committed(
+                    bundle.spec.title.deref(),
+                    bundle.spec.kind,
+                    hash,
+                    file_id,
+                    bundle.spec.collection_id,
+                    Some(Key::from_bytes(*file_key.as_bytes())),
+                );
+            }
+            StageResult::Created(file_id)
+        }
         Err(error) => StageResult::Failed(transport_failure(error)),
     }
 }
@@ -560,7 +600,19 @@ fn link(bundle: &mut Bundle, seams: &Seams, file_id: i64) -> StageResult {
         key_nonce: SecretString::new(b64::encode(wrapped.nonce.as_bytes())),
     };
     match seams.transport.link_file(request) {
-        Ok(()) => StageResult::Succeeded,
+        Ok(()) => {
+            if let Some(hash) = bundle.hash.as_ref() {
+                seams.store.note_committed(
+                    bundle.spec.title.deref(),
+                    bundle.spec.kind,
+                    hash,
+                    file_id,
+                    bundle.spec.collection_id,
+                    Some(Key::from_bytes(*existing_key.as_bytes())),
+                );
+            }
+            StageResult::Succeeded
+        }
         Err(error) => StageResult::Failed(transport_failure(error)),
     }
 }

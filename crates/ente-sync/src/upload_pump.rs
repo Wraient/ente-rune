@@ -8,15 +8,19 @@ use crate::upload_source::{BasicMetadataReader, DiskSpool, FallbackThumbnailer, 
 use crate::upload_store::UploadStore;
 use crate::upload_transport::HttpTransport;
 use crate::{
-    CommitLookup, MAX_UPLOAD_FILES, SkipReason, UploadCommand, UploadFileInput, UploadRefusal, UploadReply,
-    UploadSession, UploadStart,
+    CommitLookup, DuplicateSeeder, MAX_UPLOAD_FILES, SkipReason, UploadCommand, UploadFileInput, UploadRefusal,
+    UploadReply, UploadSession, UploadStart,
 };
 use ente_core::crypto::{Key, SecretString};
 use ente_upload::{
-    Event as RunnerEvent, Failure, Input, JobId, JobSpec, MediaKind, Runner, Seams, SourceId, StoreError,
-    TransportError,
+    DuplicateKey, DuplicateMatch, Event as RunnerEvent, Failure, Input, JobId, JobSpec, MediaKind, Runner, Seams,
+    SourceId, StoreError, TransportError,
 };
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 /// Resolves the decrypted collection key for a `Start`, from the replica.
 pub type CollectionKeyResolver = Arc<dyn Fn(i64) -> Option<Key> + Send + Sync>;
@@ -51,20 +55,34 @@ pub struct UploadPump {
     closing: bool,
 }
 
+/// Construction inputs for [`UploadPump::new`]: endpoint/token for the HTTP
+/// transport, journal + spool locations, the replica store for duplicate
+/// seeding (absent in tests without a replica), and the collection-key resolver.
+pub struct PumpConfig {
+    pub user_id: i64,
+    pub endpoint: String,
+    pub token: SecretString,
+    pub journal_path: PathBuf,
+    pub spool_dir: PathBuf,
+    pub replica: Option<Arc<Mutex<ente_store::Store>>>,
+    pub resolver: CollectionKeyResolver,
+}
+
 impl UploadPump {
-    /// Builds the pump with production seams: HTTP transport to `endpoint`, the
-    /// journal store at `journal_path` (lookup walks the server collection diff
-    /// through the same transport), disk spool, minimal metadata/thumbnail adapters.
-    pub fn new(
-        user_id: i64,
-        endpoint: &str,
-        token: SecretString,
-        journal_path: impl AsRef<Path>,
-        spool_dir: impl AsRef<Path>,
-        resolver: CollectionKeyResolver,
-        waker: Arc<dyn Fn() + Send + Sync>,
-    ) -> Result<Self, TransportError> {
-        let transport = Arc::new(HttpTransport::new(endpoint, token)?);
+    /// Builds the pump with production seams: HTTP transport to the endpoint,
+    /// the journal store (lookup walks the server collection diff through the
+    /// same transport), disk spool, minimal metadata/thumbnail adapters.
+    pub fn new(config: PumpConfig, waker: Arc<dyn Fn() + Send + Sync>) -> Result<Self, TransportError> {
+        let PumpConfig {
+            user_id,
+            endpoint,
+            token,
+            journal_path,
+            spool_dir,
+            replica,
+            resolver,
+        } = config;
+        let transport = Arc::new(HttpTransport::new(&endpoint, token)?);
         let lookup_transport = transport.clone();
         let lookup: CommitLookup = Arc::new(move |evidence| {
             lookup_transport
@@ -73,6 +91,9 @@ impl UploadPump {
         });
         let store =
             Arc::new(UploadStore::with_lookup(journal_path, Some(lookup)).map_err(|_| TransportError::Transient)?);
+        if let Some(replica) = replica {
+            store.set_duplicate_seeder(Some(replica_seeder(replica, resolver.clone(), user_id)));
+        }
         let source = Arc::new(FileSource::new());
         let seams = Arc::new(Seams {
             source: source.clone(),
@@ -431,6 +452,83 @@ impl UploadPump {
     fn set_state(&mut self, job: JobId, in_runner: bool, retryable: bool) {
         self.state.insert(job, JobState { in_runner, retryable });
     }
+}
+
+/// Bound on replica files scanned by one duplicate seeding lookup.
+const MAX_SEED_SCAN: usize = 100_000;
+
+/// Replica duplicate seeder: finds already-synced files with the same title,
+/// media kind and dedupe hash by decrypting candidate envelopes under their
+/// collection keys — the identity the official `areFilesSame` compares
+/// (`upload-service.ts:1017-1027` at `82415edd`: title + fileType + hash).
+/// Runs on the upload worker (inside the dedupe stage), never the engine loop.
+fn replica_seeder(
+    replica: Arc<Mutex<ente_store::Store>>,
+    resolver: CollectionKeyResolver,
+    user_id: i64,
+) -> DuplicateSeeder {
+    Arc::new(move |key: &DuplicateKey<'_>| {
+        let kind_name = match key.kind {
+            MediaKind::Image => "image",
+            MediaKind::Video => "video",
+        };
+        let mut offset = 0usize;
+        let mut scanned = 0usize;
+        loop {
+            let page = {
+                let store = replica.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                store.timeline(256, offset).ok()?
+            };
+            if page.is_empty() || scanned > MAX_SEED_SCAN {
+                return None;
+            }
+            scanned += page.len();
+            for file in &page {
+                // Replica title is the edited-or-original name; the exact
+                // metadata title is compared after decryption below.
+                if file.title != key.title || file.kind != kind_name {
+                    continue;
+                }
+                let memberships = {
+                    let store = replica.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    store.file_memberships(file.id).ok()?
+                };
+                for (collection_id, remote_json) in memberships {
+                    let Some(collection_key) = resolver(collection_id) else {
+                        continue;
+                    };
+                    let Ok(remote) = serde_json::from_str::<ente_photos::files::RemoteFile>(&remote_json) else {
+                        continue;
+                    };
+                    let Ok((file_key, documents)) = ente_photos::files::decrypt(&remote, &collection_key) else {
+                        continue;
+                    };
+                    let title = serde_json::from_slice::<serde_json::Value>(&documents.original)
+                        .ok()
+                        .and_then(|value| {
+                            value
+                                .get("title")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                        });
+                    if title.as_deref() != Some(key.title) {
+                        continue;
+                    }
+                    let Ok(info) = ente_photos::files::interpret(&remote, &file_key, &documents, user_id) else {
+                        continue;
+                    };
+                    if info.hash.as_deref() == Some(key.hash.as_str()) {
+                        return Some(DuplicateMatch {
+                            file_id: file.id,
+                            collection_id,
+                            key: Some(Key::from_bytes(*file_key.as_bytes())),
+                        });
+                    }
+                }
+            }
+            offset += page.len();
+        }
+    })
 }
 
 /// Extension-based media identity. Content sniffing belongs to the media slice;

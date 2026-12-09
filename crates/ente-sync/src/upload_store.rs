@@ -13,19 +13,30 @@
 //! compacted out of the journal before any job id can be reused in the new launch
 //! (ids restart at 1; a crash-left pair would otherwise match a later run).
 //!
-//! The duplicate index is seeded by the host (`register_duplicate`); entries are kept in
-//! memory only. Persisting and encrypting the index, including wrapped keys at rest, is the
-//! durable-journal slice (4a), which replaces this storage without changing the seam.
+//! The duplicate index is seeded by the host (`register_duplicate`), by an
+//! injected seeder over the local replica (`set_duplicate_seeder`, consulted on
+//! a miss and cached), and by commits made in this run (`note_committed`).
+//! Entries are kept in memory only. Persisting and encrypting the index,
+//! including wrapped keys at rest, is the durable-journal slice (4a), which
+//! replaces this storage without changing the seam. A dedupe claim
+//! (`note_uploading`) makes concurrent identical jobs in one run serialize:
+//! the loser waits for the winner's commit instead of uploading a copy.
 use ente_core::crypto::Key;
-use ente_upload::{CommitEvidenceRecord, DuplicateKey, DuplicateMatch, JournalEntry, MediaKind, Store, StoreError};
+use ente_upload::{
+    CommitEvidenceRecord, DedupeHash, DuplicateKey, DuplicateMatch, JobId, JournalEntry, MediaKind, Store, StoreError,
+};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Write},
     ops::Deref,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
+
+/// Looks up a duplicate in the local replica by decrypted identity, returning
+/// the existing file (and its decrypted key) when present.
+pub type DuplicateSeeder = Arc<dyn Fn(&DuplicateKey<'_>) -> Option<DuplicateMatch> + Send + Sync>;
 
 /// Certifies whether a journaled commit landed remotely. `Ok(None)` must mean the host
 /// checked and found nothing; inconclusive checks return `Err(Transient)`.
@@ -64,6 +75,9 @@ pub struct UploadStore {
     journal_path: PathBuf,
     records: Mutex<VecDeque<JournalRecord>>,
     duplicates: Mutex<Vec<DuplicateEntry>>,
+    /// Identity claims of in-flight jobs in this run: `(title, kind, hash) -> job`.
+    pending: Mutex<HashMap<(String, String, String), u64>>,
+    seeder: Mutex<Option<DuplicateSeeder>>,
     lookup: Option<CommitLookup>,
 }
 
@@ -119,14 +133,25 @@ impl UploadStore {
             journal_path,
             records: Mutex::new(records),
             duplicates: Mutex::new(Vec::new()),
+            pending: Mutex::new(HashMap::new()),
+            seeder: Mutex::new(None),
             lookup,
         })
     }
 
-    /// Seeds one duplicate-index entry (host/test input; production seeding from the
-    /// decrypted replica index lands with the wiring slice).
+    /// Seeds one duplicate-index entry (host/test input; production finding
+    /// goes through the replica seeder below).
     pub fn register_duplicate(&self, entry: DuplicateEntry) {
         lock(&self.duplicates).push(entry);
+    }
+
+    /// Installs the replica duplicate seeder consulted on an index miss.
+    pub fn set_duplicate_seeder(&self, seeder: Option<DuplicateSeeder>) {
+        *lock(&self.seeder) = seeder;
+    }
+
+    fn identity(title: &str, kind: MediaKind, hash: &str) -> (String, String, String) {
+        (title.to_owned(), kind_name(kind).to_owned(), hash.to_owned())
     }
 
     fn append(&self, record: &JournalRecord) -> Result<(), StoreError> {
@@ -201,22 +226,86 @@ impl UploadStore {
 
 impl Store for UploadStore {
     fn find_duplicate(&self, key: &DuplicateKey<'_>) -> Result<Option<DuplicateMatch>, StoreError> {
-        let duplicates = lock(&self.duplicates);
-        let Some(entry) = duplicates
-            .iter()
-            .find(|entry| entry.title == key.title && entry.kind == key.kind && entry.hash == key.hash.as_str())
-        else {
+        {
+            let duplicates = lock(&self.duplicates);
+            if let Some(entry) = duplicates
+                .iter()
+                .find(|entry| entry.title == key.title && entry.kind == key.kind && entry.hash == key.hash.as_str())
+            {
+                let entry_key = entry
+                    .key
+                    .as_ref()
+                    .and_then(|key| Key::try_from_slice(key.as_bytes()).ok());
+                return Ok(Some(DuplicateMatch {
+                    file_id: entry.file_id,
+                    collection_id: entry.collection_id,
+                    key: entry_key,
+                }));
+            }
+        }
+        // Miss: the replica seeder decides (it runs on the upload worker during
+        // the dedupe stage); a hit is cached for the rest of the run.
+        let Some(seeded) = lock(&self.seeder).clone().and_then(|seeder| seeder(key)) else {
             return Ok(None);
         };
-        let key = entry
-            .key
-            .as_ref()
-            .and_then(|key| Key::try_from_slice(key.as_bytes()).ok());
-        Ok(Some(DuplicateMatch {
-            file_id: entry.file_id,
-            collection_id: entry.collection_id,
-            key,
-        }))
+        lock(&self.duplicates).push(DuplicateEntry {
+            title: key.title.to_owned(),
+            kind: key.kind,
+            hash: key.hash.as_str().to_owned(),
+            file_id: seeded.file_id,
+            collection_id: seeded.collection_id,
+            key: seeded
+                .key
+                .as_ref()
+                .map(|seeded_key| Key::from_bytes(*seeded_key.as_bytes())),
+        });
+        Ok(Some(seeded))
+    }
+
+    fn note_uploading(&self, job: JobId, key: &DuplicateKey<'_>) -> bool {
+        let mut pending = lock(&self.pending);
+        let identity = Self::identity(key.title, key.kind, key.hash.as_str());
+        match pending.get(&identity) {
+            Some(owner) => *owner == job.get(),
+            None => {
+                pending.insert(identity, job.get());
+                true
+            }
+        }
+    }
+
+    fn note_committed(
+        &self,
+        title: &str,
+        kind: MediaKind,
+        hash: &DedupeHash,
+        file_id: i64,
+        collection_id: i64,
+        key: Option<Key>,
+    ) {
+        lock(&self.pending).remove(&Self::identity(title, kind, hash.as_str()));
+        let mut duplicates = lock(&self.duplicates);
+        if let Some(entry) = duplicates
+            .iter_mut()
+            .find(|entry| entry.title == title && entry.kind == kind && entry.hash == hash.as_str())
+        {
+            entry.file_id = file_id;
+            entry.collection_id = collection_id;
+            entry.key = key;
+        } else {
+            duplicates.push(DuplicateEntry {
+                title: title.to_owned(),
+                kind,
+                hash: hash.as_str().to_owned(),
+                file_id,
+                collection_id,
+                key,
+            });
+        }
+    }
+
+    fn forget_job(&self, job: JobId) {
+        lock(&self.pending).retain(|_, owner| *owner != job.get());
     }
 
     fn find_commit(&self, evidence: &CommitEvidenceRecord) -> Result<Option<i64>, StoreError> {

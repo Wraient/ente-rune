@@ -210,6 +210,27 @@ pub enum StoreError {
 /// Slice 4 owns the durable implementation; the runner only depends on this seam.
 pub trait Store: Send + Sync {
     fn find_duplicate(&self, key: &DuplicateKey<'_>) -> Result<Option<DuplicateMatch>, StoreError>;
+    /// Claims an identity for `job` after a dedupe miss. Returns `false` when a
+    /// concurrent identical job already claimed it: the caller must wait for
+    /// that job to commit (then re-query) or fail, never upload a second copy.
+    /// Default `true` (no within-run claiming) for stores without the index.
+    fn note_uploading(&self, _job: JobId, _key: &DuplicateKey<'_>) -> bool {
+        true
+    }
+    /// Records a committed identity so a later identical job in this run
+    /// dedupes against it. Default no-op.
+    fn note_committed(
+        &self,
+        _title: &str,
+        _kind: MediaKind,
+        _hash: &DedupeHash,
+        _file_id: i64,
+        _collection_id: i64,
+        _key: Option<Key>,
+    ) {
+    }
+    /// Drops `job`'s pending claim (its bundle was discarded). Default no-op.
+    fn forget_job(&self, _job: JobId) {}
     /// `Ok(None)` is a certification that no commit exists; a lagging or
     /// inconclusive index must return `Err(StoreError::Transient)` so the runner
     /// keeps the evidence instead of restarting a possibly committed request.

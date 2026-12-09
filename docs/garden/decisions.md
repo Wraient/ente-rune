@@ -1313,3 +1313,9 @@ leased `ViewerCommand::Fetch` lane lands in, so no split leaves main working. Th
 PR #144: size exception (orchestrator-approved). Passkey sign-in is one capability that cannot
 sensibly be split: registering the `ente://` scheme with the OS is part of the same browser
 hand-off the rest of the PR implements. Counted over the 1,000-line budget; label `size-exception`.
+
+## 2026-12-09 — PR #156 size exception granted by the orchestrator
+
+U1 exceeds the 1,000 counted-line budget (~1,335) because replica duplicate
+seeding and within-run dedupe claiming belong with the pump wiring that
+consumes them; splitting would strand the cross-model review fixes.

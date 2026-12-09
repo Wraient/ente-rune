@@ -392,6 +392,20 @@ impl Store {
             .collect()
     }
 
+    /// Every `(collection_id, encrypted file envelope)` membership of a file, for
+    /// upload dedupe seeding: the caller opens each envelope under that
+    /// collection's key and compares the decrypted identity. Trashed files have
+    /// no memberships and return empty.
+    pub fn file_memberships(&self, file_id: i64) -> Result<Vec<(i64, String)>> {
+        self.0
+            .prepare(
+                "SELECT m.collection_id, m.remote_json FROM memberships m
+                 WHERE m.file_id=?1 ORDER BY m.collection_id LIMIT 1024",
+            )?
+            .query_map([file_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect()
+    }
+
     /// Media lanes may decrypt a file for a library view (timeline, album, Archive, Hidden or
     /// Trash): it must not be skipped, and must have a trash row or a non-skipped membership.
     pub fn is_available(&self, id: i64) -> Result<bool> {

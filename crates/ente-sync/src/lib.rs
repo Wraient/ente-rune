@@ -25,7 +25,7 @@ mod upload_source;
 mod upload_store;
 mod upload_transport;
 pub use upload_source::{BasicMetadataReader, DiskSpool, FallbackThumbnailer, FileSource};
-pub use upload_store::{CommitLookup, DuplicateEntry, UploadStore};
+pub use upload_store::{CommitLookup, DuplicateEntry, DuplicateSeeder, UploadStore};
 pub use upload_transport::{HttpTransport, MAX_SINGLE_PUT_BYTES};
 mod upload;
 pub use upload::{
@@ -33,7 +33,7 @@ pub use upload::{
     UploadSession, UploadStart,
 };
 mod upload_pump;
-pub use upload_pump::{CollectionKeyResolver, UploadPump};
+pub use upload_pump::{CollectionKeyResolver, PumpConfig, UploadPump};
 mod session;
 pub mod viewer;
 mod viewer_execution;
