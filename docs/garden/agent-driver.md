@@ -114,9 +114,10 @@ Deviations from the original brief, with reasons:
   drain, which the driver cannot observe without touching the wiring; the
   frame-level quiet streak plus `mock_requests` (visible in the timeout diagnostic)
   are the idleness/activity signals. PR2 adds the `metrics` command (RSS, CPU, frames).
-- `--clock real` paces wall time for real-account runs. CI runs `tests/agent/*.jsonl`
-  in `--mock --clock virtual` mode; the real journey (`real-mvp.jsonl`) runs locally
-  against the test account only, never in CI.
+- `--clock real` paces wall time for real-account runs. No CI loop runs
+  `tests/agent/*.jsonl` yet (only the `agent-drive` wrapper tests); mock journeys
+  run locally with `--mock --clock virtual`, and the real journey
+  (`real-mvp.jsonl`) runs locally against the test account only.
 - `--mock` without `--mock-items` shows the post-login gallery failure screen (the sync
   routes 404, as in `wiring_tests`); gallery-content scenarios use `--mock-items N`.
   A static encrypted sync mock (collections/files/thumbnails) is tracked future work.
@@ -125,7 +126,9 @@ Deviations from the original brief, with reasons:
 
 ## CI
 
-The linux job runs every mock `tests/agent/*.jsonl` in `--mock --clock virtual` mode
-(`real-mvp.jsonl` is excluded: it needs the live test account).
+No workflow runs `tests/agent/*.jsonl` yet (the linux job runs only the
+`agent-drive` wrapper tests). When a journey loop lands, it must list the mock
+scenarios explicitly and exclude `real-mvp.jsonl`: that script needs the live
+test account and the real password flow, so it can never pass under `--mock`.
 Scenarios are regression tests: add a script for every new user journey, with `expect`
 on the states that matter.
