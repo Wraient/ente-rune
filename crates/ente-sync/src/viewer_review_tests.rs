@@ -450,6 +450,7 @@ fn process_decode_lane_child() {
             clock: clock.clone(),
             wake: wake.clone(),
             dir: tempfile::tempdir().unwrap(),
+            next_plaintext: AtomicU64::new(0),
         };
         let old_lane = Arc::downgrade(h.runner.lane());
         h.command(ViewerCommand::Decode {
@@ -492,6 +493,7 @@ fn process_decode_lane_child() {
             clock,
             wake,
             dir: tempfile::tempdir().unwrap(),
+            next_plaintext: AtomicU64::new(0),
         };
         h.decode(2);
         assert!(matches!(

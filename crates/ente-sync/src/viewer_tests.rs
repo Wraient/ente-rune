@@ -8,7 +8,7 @@ use ente_media::{
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::Duration,
@@ -86,6 +86,11 @@ pub(super) struct Harness {
     clock: Arc<FakeClock>,
     wake: Arc<Notify>,
     dir: tempfile::TempDir,
+    /// Each fake fetch owns its own plaintext path, like the real backend's
+    /// per-ticket `{generation}-{attempt}-{file_id}.viewer` (`viewer_fetch.rs`).
+    /// A shared path lets the process-global cleanup worker unlink a later
+    /// fetch's file between its write and its lease install.
+    next_plaintext: AtomicU64,
 }
 
 /// A backend that returns a prebuilt lease immediately, so the supervisor
@@ -147,6 +152,7 @@ impl Harness {
             clock,
             wake,
             dir: tempfile::tempdir().unwrap(),
+            next_plaintext: AtomicU64::new(0),
         }
     }
     fn install_lane(&mut self, lane: Arc<FullDecodeLane>) {
@@ -179,7 +185,10 @@ impl Harness {
             progress: Notify::new(),
             release: Notify::new(),
             result,
-            path: self.dir.path().join("file.viewer"),
+            path: self.dir.path().join(format!(
+                "file-{}.viewer",
+                self.next_plaintext.fetch_add(1, Ordering::Relaxed)
+            )),
             calls: AtomicUsize::new(0),
         })
     }
