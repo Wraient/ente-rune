@@ -27,6 +27,7 @@ impl LoginView {
             | AuthState::PasskeyWaiting { .. }
             | AuthState::Recovery { .. }
             | AuthState::RecoveryHelp { .. }
+            | AuthState::ChangePassword { .. }
             | AuthState::SignedIn(_)
             | AuthState::SigningOutConfirm(_)
             | AuthState::SigningOutInProgress(_)
@@ -62,7 +63,8 @@ impl LoginView {
                 FormSnapshot::Email(_)
                 | FormSnapshot::Password { .. }
                 | FormSnapshot::PasskeyWaiting { .. }
-                | FormSnapshot::Recovery { .. } => false,
+                | FormSnapshot::Recovery { .. }
+                | FormSnapshot::ChangePassword { .. } => false,
             },
             AuthState::Booting
             | AuthState::Email(_)
@@ -70,6 +72,7 @@ impl LoginView {
             | AuthState::PasskeyWaiting { .. }
             | AuthState::Recovery { .. }
             | AuthState::RecoveryHelp { .. }
+            | AuthState::ChangePassword { .. }
             | AuthState::Busy { .. }
             | AuthState::Failed { .. }
             | AuthState::SignedIn(_)

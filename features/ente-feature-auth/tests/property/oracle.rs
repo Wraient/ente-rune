@@ -51,6 +51,7 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
         if matches!(
             effect,
             AuthEffect::SendPassword { .. }
+                | AuthEffect::SendNewPassword { .. }
                 | AuthEffect::SendCode { .. }
                 | AuthEffect::SendRecovery { .. }
                 | AuthEffect::SendPasskeyDeepLink { .. }
@@ -66,7 +67,11 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
                     AuthState::SecondFactor(opts)
                         if !matches!(opts.factors, ente_feature_auth::SecondFactorMethods::PasskeyOnly { .. })
                 ))
-                || (matches!(effect, AuthEffect::SendRecovery { .. }) && matches!(pre, AuthState::Recovery { .. }));
+                || (matches!(effect, AuthEffect::SendRecovery { .. }) && matches!(pre, AuthState::Recovery { .. }))
+                // reason: the reset form keeps both typed values for correction until the
+                // command answers; `ClearSecrets` runs on the success/exit transition.
+                || (matches!(effect, AuthEffect::SendNewPassword { .. })
+                    && matches!(pre, AuthState::ChangePassword { .. }));
             if let Some(clear) = fx.iter().position(|e| matches!(e, AuthEffect::ClearSecrets)) {
                 assert!(at < clear, "secret command must precede ClearSecrets: {fx:?}");
             } else {
@@ -480,6 +485,12 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
                     state: EngineAuthState::SignedIn { .. },
                     ..
                 }
+            ) || matches!(
+                (pre, event),
+                (
+                    AuthState::Busy { return_to, .. },
+                    AuthEvent::EnginePasswordChanged { .. }
+                ) if matches!(return_to.as_ref(), FormSnapshot::ChangePassword { .. })
             ),
             "SignedIn from form input: {pre:?} + {event:?}"
         );

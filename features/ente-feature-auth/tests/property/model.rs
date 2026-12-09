@@ -22,6 +22,8 @@ pub fn retryable(kind: AuthErrorKind) -> bool {
         | AuthErrorKind::NotRegistered
         | AuthErrorKind::SignupIncomplete
         | AuthErrorKind::KeyDerivationFailed
+        | AuthErrorKind::PasswordGenerationFailed
+        | AuthErrorKind::PasswordChangeFailed
         | AuthErrorKind::NetworkUnavailable
         | AuthErrorKind::Transient => true,
         AuthErrorKind::SessionExpired
@@ -73,6 +75,10 @@ pub fn restored_form(snapshot: &FormSnapshot) -> AuthState {
             kind: *kind,
             origin: origin.clone(),
         },
+        FormSnapshot::ChangePassword { email, session } => AuthState::ChangePassword {
+            email: email.clone(),
+            session: *session,
+        },
     }
 }
 
@@ -81,6 +87,7 @@ pub fn issued_in(fx: &[AuthEffect], out: &mut Vec<Attempt>) {
         let attempt = match e {
             AuthEffect::SendLoginStart { attempt, .. }
             | AuthEffect::SendPassword { attempt }
+            | AuthEffect::SendNewPassword { attempt }
             | AuthEffect::SendCode { attempt }
             | AuthEffect::SendResend { attempt }
             | AuthEffect::SendPollPasskey { attempt, .. }
@@ -325,6 +332,7 @@ pub fn expected_command(pre: &AuthState, event: &AuthEvent) -> Option<&'static s
             AuthEvent::SubmitCode { is_six_digits: true },
         ) => Some("SendCode"),
         (AuthState::Password { .. }, AuthEvent::SubmitPassword { non_empty: true }) => Some("SendPassword"),
+        (AuthState::ChangePassword { .. }, AuthEvent::SubmitNewPassword { non_empty: true }) => Some("SendNewPassword"),
         (AuthState::Password { .. }, AuthEvent::RecoverAccount) => Some("SendStartAccountRecovery"),
         // reason: a passkey-only choice has no TOTP field, so a code submit there is
         // a stale event, not user input. Written out instead of calling the
@@ -443,6 +451,10 @@ pub fn commands_of(fx: &[AuthEffect]) -> Vec<Cmd> {
             }),
             AuthEffect::SendPassword { attempt } => Some(Cmd::Send {
                 name: "SendPassword",
+                attempt: *attempt,
+            }),
+            AuthEffect::SendNewPassword { attempt } => Some(Cmd::Send {
+                name: "SendNewPassword",
                 attempt: *attempt,
             }),
             AuthEffect::SendCode { attempt } => Some(Cmd::Send {

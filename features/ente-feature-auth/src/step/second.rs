@@ -99,10 +99,12 @@ pub(super) fn second_factor(opts: &SecondFactorOptions, event: &AuthEvent) -> (A
         | AuthEvent::EnginePasskeyPending { .. }
         | AuthEvent::EngineTwoFactorRecoveryReady { .. }
         | AuthEvent::EngineError { .. }
+        | AuthEvent::EnginePasswordChanged { .. }
         | AuthEvent::SessionStorage(_)
         | AuthEvent::EditEmail(_)
         | AuthEvent::SubmitEmail
         | AuthEvent::SubmitPassword { .. }
+        | AuthEvent::SubmitNewPassword { .. }
         | AuthEvent::ResendCode
         | AuthEvent::ResendTick { .. }
         | AuthEvent::CheckPasskeyStatus
@@ -359,12 +361,14 @@ pub(super) fn passkey_waiting(
         | AuthEvent::PasskeyPollExpired { .. }
         | AuthEvent::EngineTwoFactorRecoveryReady { .. }
         | AuthEvent::EngineError { .. }
+        | AuthEvent::EnginePasswordChanged { .. }
         | AuthEvent::ResendTick { .. } => (here(), vec![]),
         AuthEvent::SessionStorage(_)
         | AuthEvent::EditEmail(_)
         | AuthEvent::SubmitEmail
         | AuthEvent::SubmitCode { .. }
         | AuthEvent::SubmitPassword { .. }
+        | AuthEvent::SubmitNewPassword { .. }
         | AuthEvent::ResendCode
         | AuthEvent::RecoverAccount
         | AuthEvent::SubmitRecovery { .. }
@@ -467,11 +471,13 @@ pub(super) fn recovery(
         | AuthEvent::EnginePasskeyPending { .. }
         | AuthEvent::EngineTwoFactorRecoveryReady { .. }
         | AuthEvent::EngineError { .. }
+        | AuthEvent::EnginePasswordChanged { .. }
         | AuthEvent::SessionStorage(_)
         | AuthEvent::EditEmail(_)
         | AuthEvent::SubmitEmail
         | AuthEvent::SubmitCode { .. }
         | AuthEvent::SubmitPassword { .. }
+        | AuthEvent::SubmitNewPassword { .. }
         | AuthEvent::ResendCode
         | AuthEvent::ResendTick { .. }
         | AuthEvent::OpenPasskey
@@ -522,11 +528,13 @@ pub(super) fn recovery_help(
         | AuthEvent::EnginePasskeyPending { .. }
         | AuthEvent::EngineTwoFactorRecoveryReady { .. }
         | AuthEvent::EngineError { .. }
+        | AuthEvent::EnginePasswordChanged { .. }
         | AuthEvent::SessionStorage(_)
         | AuthEvent::EditEmail(_)
         | AuthEvent::SubmitEmail
         | AuthEvent::SubmitCode { .. }
         | AuthEvent::SubmitPassword { .. }
+        | AuthEvent::SubmitNewPassword { .. }
         | AuthEvent::ResendCode
         | AuthEvent::ResendTick { .. }
         | AuthEvent::OpenPasskey

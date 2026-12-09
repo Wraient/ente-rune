@@ -159,8 +159,17 @@ pub fn error_message(ap: &AuthPalette, key: &'static str, message: &str) -> El {
         .role("alert")
         .gap(4.0)
         .items_center()
+        .w_full()
+        .min_w(0.0)
         .child(icon(&icons::ALERT_CIRCLE, 14.0).color(ap.warning))
-        .child(text(message).font(atype::MINI).color(ap.warning).wrap())
+        .child(
+            text(message)
+                .font(atype::MINI)
+                .color(ap.warning)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        )
 }
 
 /// Busy ring for a loading button: a centred 20 pt ring (`Button.tsx:44,50`) in

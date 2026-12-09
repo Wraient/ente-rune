@@ -4,7 +4,8 @@ use crate::{
     auth::{AuthState, TwoFactorType},
     session::Client,
 };
-use ente_accounts::login::LoginFlow;
+use ente_accounts::{KeyAttributes, login::LoginFlow};
+use ente_core::{b64, crypto::SecretVec};
 use std::{future::Future, pin::Pin, sync::Arc};
 use tokio::{sync::Mutex, time::Instant};
 use zeroize::Zeroizing;
@@ -28,6 +29,10 @@ pub enum AuthCommand {
     StartAccountRecovery,
     StartTwoFactorRecovery(TwoFactorType),
     Recovery(Zeroizing<String>),
+    /// Post-recovery reset (`web/packages/accounts/pages/change-password.tsx:31,77-88` at
+    /// ente `82415ed`): derives the new password KEK and updates the SRP verifier and key
+    /// attributes for the session `Recovery` just signed in. The password is a secret.
+    ChangePassword(Zeroizing<String>),
     /// Tagged logout and its tombstone report land in the next independent slice.
     Logout,
 }
@@ -38,9 +43,11 @@ impl AuthCommand {
     pub(crate) fn payload_bytes(&self) -> usize {
         match self {
             Self::LoginStart { email } => email.capacity(),
-            Self::Password(value) | Self::Code(value) | Self::PasskeyDeepLink(value) | Self::Recovery(value) => {
-                value.capacity()
-            }
+            Self::Password(value)
+            | Self::Code(value)
+            | Self::PasskeyDeepLink(value)
+            | Self::Recovery(value)
+            | Self::ChangePassword(value) => value.capacity(),
             Self::Resend
             | Self::PollPasskey
             | Self::StartAccountRecovery
@@ -75,6 +82,13 @@ pub enum AuthFailureKind {
     /// surfaces as the field error (`recover.tsx:60-78`); the form stays for a
     /// retry (`docs/design/auth.md` §3.4).
     IncorrectRecoveryKey,
+    /// `InsufficientMemory` (`error.rs:38`): the new password's Argon2 KEK could not be
+    /// derived; the reset form shows `password_generation_failed`
+    /// (`web/packages/accounts/pages/change-password.tsx:50-63`).
+    InsufficientMemory,
+    /// Any other post-recovery reset failure: the official `generic_error` over the same
+    /// form (`change-password.tsx:52-59`), not a session-ending failure.
+    PasswordChangeFailed,
     /// `TwoFactorRecoveryNotConfigured` (`client.rs:471`): the factor has no
     /// recovery secret, so the contact-support dialog opens instead of a form.
     TwoFactorRecoveryNotConfigured,
@@ -95,11 +109,19 @@ impl std::error::Error for AuthFailureKind {}
 pub enum AuthOutcome {
     Refused(AuthRefusal),
     Challenge(AuthState),
-    SignedIn { user_id: i64, storage: CredentialStorage },
+    SignedIn {
+        user_id: i64,
+        storage: CredentialStorage,
+    },
     ResendSent,
     PasskeyPending,
     PasskeyPollExpired,
-    Failed { kind: AuthFailureKind },
+    /// The post-recovery password reset updated the account's SRP verifier and key
+    /// attributes; the session is already signed in.
+    PasswordChanged,
+    Failed {
+        kind: AuthFailureKind,
+    },
     Unsupported,
 }
 
@@ -121,13 +143,44 @@ impl Clock for TokioClock {
 pub(crate) enum FlowState {
     Empty,
     Ready(Box<LoginFlow>),
+    /// The account-recovery key signed the session in; the new password's server update
+    /// still has to run (`web/packages/accounts/pages/recover.tsx:60-78` →
+    /// `change-password.tsx` at ente `82415ed`). Holds only what the update needs.
+    PasswordReset(Box<PendingPasswordReset>),
 }
+
+/// What a post-recovery password reset needs from the recovery sign-in. No `Debug`.
+pub(crate) struct PendingPasswordReset {
+    pub(crate) token: Zeroizing<String>,
+    pub(crate) master_key: SecretVec,
+    pub(crate) key_attributes: KeyAttributes,
+}
+
+impl PendingPasswordReset {
+    pub(crate) fn from_account(account: &ente_accounts::AuthenticatedAccount) -> Self {
+        Self {
+            token: Zeroizing::new(b64::encode_url_safe(&account.secrets.token)),
+            master_key: SecretVec::new(account.secrets.master_key.clone()),
+            key_attributes: account.key_attributes.clone(),
+        }
+    }
+
+    fn duplicate(&self) -> Self {
+        Self {
+            token: Zeroizing::new(self.token.to_string()),
+            master_key: SecretVec::new(self.master_key.to_vec()),
+            key_attributes: self.key_attributes.clone(),
+        }
+    }
+}
+
 impl FlowState {
     /// The worker gets a copy; the runner keeps the challenge for Retry after a failure.
     pub fn snapshot(&self) -> Self {
         match self {
             Self::Empty => Self::Empty,
             Self::Ready(flow) => Self::Ready(Box::new(flow.snapshot())),
+            Self::PasswordReset(reset) => Self::PasswordReset(Box::new(reset.duplicate())),
         }
     }
 }
@@ -135,7 +188,9 @@ pub(crate) enum Answer {
     Challenge(AuthState, Box<LoginFlow>),
     Pending(Box<LoginFlow>),
     Resent,
-    SignedIn(Arc<Client>, CredentialStorage),
+    /// A login's session, or the post-recovery session still owing its password reset.
+    SignedIn(Arc<Client>, CredentialStorage, Option<Box<PendingPasswordReset>>),
+    PasswordChanged,
     Outcome(AuthOutcome),
 }
 pub(crate) enum ExecutionState {

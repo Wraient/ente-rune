@@ -39,6 +39,8 @@ pub enum Field {
     Email,
     Code,
     Password,
+    NewPassword,
+    ConfirmPassword,
     RecoveryKey,
 }
 
@@ -284,6 +286,12 @@ pub enum FormSnapshot {
         kind: RecoveryKind,
         origin: RecoveryOrigin,
     },
+    /// Post-recovery reset (`web/packages/accounts/pages/change-password.tsx:31,77-88`
+    /// at ente `82415ed`): both passwords stay in the view's secure buffers.
+    ChangePassword {
+        email: String,
+        session: SignedInSession,
+    },
 }
 
 impl FormSnapshot {
@@ -291,7 +299,10 @@ impl FormSnapshot {
     pub fn email(&self) -> &str {
         match self {
             Self::Email(field) => &field.text,
-            Self::EmailCode { email, .. } | Self::Password { email } | Self::Recovery { email, .. } => email,
+            Self::EmailCode { email, .. }
+            | Self::Password { email }
+            | Self::Recovery { email, .. }
+            | Self::ChangePassword { email, .. } => email,
             Self::SecondFactor(opts) | Self::PasskeyWaiting { prior: opts, .. } => &opts.email,
         }
     }
@@ -304,6 +315,9 @@ impl FormSnapshot {
             Self::Email(_) | Self::Password { .. } => FlowPurpose::Login,
             Self::EmailCode { purpose, .. } => *purpose,
             Self::SecondFactor(opts) | Self::PasskeyWaiting { prior: opts, .. } => opts.purpose,
+            // reason: a reset snapshot only ever answers its own change-password command;
+            // no engine challenge is rebuilt from it.
+            Self::ChangePassword { .. } => FlowPurpose::AccountRecovery,
             Self::Recovery { kind, origin, .. } => match kind {
                 RecoveryKind::Account => FlowPurpose::AccountRecovery,
                 // reason: two-factor recovery restores a login session; a password challenge
@@ -361,6 +375,13 @@ pub enum AuthState {
         email: String,
         kind: RecoveryKind,
         origin: RecoveryOrigin,
+    },
+    /// Post-recovery password reset: the session from the recovery key is already saved,
+    /// and the user must choose the new password before the app continues
+    /// (`web/packages/accounts/pages/recover.tsx:71` → `change-password.tsx:77-88`).
+    ChangePassword {
+        email: String,
+        session: SignedInSession,
     },
     RecoveryHelp {
         kind: RecoveryKind,
@@ -426,6 +447,11 @@ pub enum AuthEvent {
         attempt: Attempt,
         kind: TwoFactorKind,
     },
+    /// The post-recovery reset updated the SRP verifier and key attributes; the session
+    /// is signed in and the app continues into the gallery.
+    EnginePasswordChanged {
+        attempt: Attempt,
+    },
     EngineError {
         attempt: Option<Attempt>,
         error: AuthError,
@@ -439,6 +465,11 @@ pub enum AuthEvent {
     SubmitPassword {
         non_empty: bool,
     }, // password stays in shell Secret buffer
+    /// Post-recovery reset submit; both passwords stay in the view's secure buffers.
+    /// Validation (`Required` / `Passwords don't match`) is view-owned.
+    SubmitNewPassword {
+        non_empty: bool,
+    },
     ResendCode,
     ResendTick {
         timer: Attempt,
@@ -479,6 +510,9 @@ pub enum AuthEffect {
     SendPassword {
         attempt: Attempt,
     }, // shell reads Secret password buffer
+    SendNewPassword {
+        attempt: Attempt,
+    }, // shell reads the view's secure new-password buffer
     SendCode {
         attempt: Attempt,
     }, // shell reads Secret code buffer

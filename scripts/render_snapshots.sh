@@ -74,6 +74,12 @@ for theme in dark light; do
   snap "auth-recover-help-$theme" --scene auth-recover-help --theme "$theme"
   snap "auth-recover-2fa-$theme" --scene auth-recover-2fa --theme "$theme"
   snap "auth-recover-2fa-help-$theme" --scene auth-recover-2fa-help --theme "$theme"
+  snap "auth-change-password-$theme" --scene auth-change-password --theme "$theme"
+  snap "auth-change-password-strong-$theme" --scene auth-change-password-strong --theme "$theme"
+  snap "auth-change-password-weak-$theme" --scene auth-change-password-weak --theme "$theme"
+  snap "auth-change-password-mismatch-$theme" --scene auth-change-password-mismatch --theme "$theme"
+  snap "auth-change-password-busy-$theme" --scene auth-change-password-busy --theme "$theme"
+  snap "auth-change-password-error-$theme" --scene auth-change-password-error --theme "$theme"
   for scene in loading progress progress-unknown decoding ready-fit ready-zoomed controls-hidden fullscreen auto-hidden failed-retry failed-permanent unsupported; do
     snap "viewer-$scene-$theme" --scene "viewer-$scene" --theme "$theme"
   done

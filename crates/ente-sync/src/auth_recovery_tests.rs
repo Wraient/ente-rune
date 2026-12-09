@@ -340,11 +340,11 @@ async fn correct_hex_key_commits_the_recovered_session() -> anyhow::Result<()> {
     )
     .await?;
     match output {
-        super::Output::Commit(account) => {
+        super::Output::CommitForPasswordReset(account) => {
             assert_eq!(account.user_id, 77);
             assert_eq!(account.secrets.token, b"fixture-token");
         }
-        _ => panic!("a correct key must commit the session"),
+        _ => panic!("a correct key must commit the recovered session for the password reset"),
     }
     api.finish()?;
     Ok(())
@@ -371,8 +371,8 @@ async fn correct_mnemonic_key_commits_the_recovered_session() -> anyhow::Result<
     )
     .await?;
     assert!(
-        matches!(output, super::Output::Commit(account) if account.user_id == 77),
-        "a correct mnemonic must commit the session"
+        matches!(output, super::Output::CommitForPasswordReset(account) if account.user_id == 77),
+        "a correct mnemonic must commit the recovered session for the password reset"
     );
     api.finish()?;
     Ok(())

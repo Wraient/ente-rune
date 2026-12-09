@@ -73,8 +73,14 @@ pub enum AuthEvent {
     PollPasskey,
     Resend,
     Auxiliary,
+    /// The post-recovery reset is allowed only from a signed-in session that still holds
+    /// the recovery key attributes (`FlowState::PasswordReset`).
+    ChangePassword,
     Challenge(AuthState),
-    Authenticated { user_id: i64, resumed: bool },
+    Authenticated {
+        user_id: i64,
+        resumed: bool,
+    },
     Logout,
     SignOutFailed,
 }
@@ -88,6 +94,7 @@ pub enum AuthEffect {
     Password,
     EmailCode,
     Totp,
+    ChangePassword,
     Logout,
 }
 
@@ -186,6 +193,17 @@ pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffec
             | AuthState::SignedIn { .. }
             | AuthState::AccountRecoveryReady => (AuthState::Busy, Some(AuthEffect::Auxiliary)),
             AuthState::Busy | AuthState::SignOutFailed => (state.clone(), None),
+        },
+        AuthEvent::ChangePassword => match state {
+            AuthState::SignedIn { .. } => (AuthState::Busy, Some(AuthEffect::ChangePassword)),
+            AuthState::SignedOut
+            | AuthState::Busy
+            | AuthState::EmailCode
+            | AuthState::Password
+            | AuthState::SecondFactor { .. }
+            | AuthState::TwoFactorRecoveryReady { .. }
+            | AuthState::SignOutFailed
+            | AuthState::AccountRecoveryReady => (state.clone(), None),
         },
         AuthEvent::Challenge(next) => match state {
             AuthState::Busy => (next, None),

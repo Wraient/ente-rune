@@ -38,7 +38,7 @@ fn passkey_options() -> SecondFactorOptions {
 }
 
 /// The auth scenes, appended to the gallery ones in [`super::spec`].
-pub fn scenes() -> [Scene; 39] {
+pub fn scenes() -> [Scene; 45] {
     [
         ("auth-2fa", |s| {
             s.auth = LoginView::new(AuthState::SecondFactor(totp_options()));
@@ -383,7 +383,75 @@ pub fn scenes() -> [Scene; 39] {
                 }),
             });
         }),
+        ("auth-change-password", |s| {
+            s.auth = reset_view();
+        }),
+        ("auth-change-password-strong", |s| {
+            s.auth = reset_with_password(STRONG_PASSWORD, STRONG_PASSWORD);
+        }),
+        ("auth-change-password-weak", |s| {
+            // `Password strength: Weak` with the primary disabled
+            // (`NewPasswordForm.tsx:117-124`).
+            s.auth = reset_with_password("password", "password");
+        }),
+        ("auth-change-password-mismatch", |s| {
+            let mut view = reset_with_password(STRONG_PASSWORD, "correct horse battery stapl");
+            let events = view.primary_events();
+            let _ = view.dispatch_all(events);
+            s.auth = view;
+        }),
+        ("auth-change-password-busy", |s| {
+            s.auth = LoginView::new(AuthState::Busy {
+                attempt: 1,
+                return_to: Box::new(reset_snapshot()),
+            });
+            fill_reset(&mut s.auth);
+        }),
+        ("auth-change-password-error", |s| {
+            s.auth = LoginView::new(AuthState::Failed {
+                error: AuthError::new(AuthErrorKind::PasswordGenerationFailed),
+                return_to: Box::new(reset_snapshot()),
+            });
+            fill_reset(&mut s.auth);
+        }),
     ]
+}
+
+/// The reset form's fixture session and shared strong password.
+fn reset_session() -> SignedInSession {
+    SignedInSession {
+        user_id: 7,
+        resumed: false,
+        storage: None,
+    }
+}
+
+const STRONG_PASSWORD: &str = "correct horse battery staple";
+
+fn reset_snapshot() -> FormSnapshot {
+    FormSnapshot::ChangePassword {
+        email: "user@example.com".into(),
+        session: reset_session(),
+    }
+}
+
+fn reset_view() -> LoginView {
+    LoginView::new(AuthState::ChangePassword {
+        email: "user@example.com".into(),
+        session: reset_session(),
+    })
+}
+
+fn fill_reset(view: &mut LoginView) {
+    view.set_new_password(STRONG_PASSWORD);
+    view.set_confirm_password(STRONG_PASSWORD);
+}
+
+fn reset_with_password(password: &str, confirm: &str) -> LoginView {
+    let mut view = reset_view();
+    view.set_new_password(password);
+    view.set_confirm_password(confirm);
+    view
 }
 
 /// Fixture 24-word recovery key: the public BIP39 test vector (abandon × 23 +

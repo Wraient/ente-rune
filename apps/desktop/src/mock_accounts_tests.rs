@@ -7,6 +7,8 @@
 
 use ente_accounts::auth::{KeyDerivationStrength, generate_keys_with_strength};
 use ente_core::b64;
+use sha2::{Digest, Sha256};
+use srp::ServerG4096;
 use std::io::{BufRead, Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -146,7 +148,70 @@ pub struct MockAccounts {
     /// The fixture account's recovery key in hex, for second-factor recovery tests.
     #[cfg_attr(not(test), allow(dead_code))]
     pub recovery_key_hex: String,
+    /// The fixture account's original key attributes, for reset assertions.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub key_attributes: serde_json::Value,
+    /// The fixture account's master key, for the reset's re-encryption assertion.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub master_key: Vec<u8>,
+    /// Captured `POST /users/srp/update` bodies, for the post-recovery reset test.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub srp_updates: Arc<Mutex<Vec<serde_json::Value>>>,
     thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Server side of Ente's SRP handshake (same wire format as
+/// `vendor/ente/accounts/src/test_support.rs:46-77`): the mock keeps the client and
+/// server proofs from `/users/srp/setup` and answers them at `complete`/`update`.
+#[derive(Default)]
+struct MockSrp {
+    pending: Option<PendingSrp>,
+}
+
+struct PendingSrp {
+    client_proof: Vec<u8>,
+    server_proof: Vec<u8>,
+}
+
+/// Fixture setup id; the client parses it as a UUID.
+const FIXTURE_SETUP_ID: &str = "00000000-0000-0000-0000-000000000001";
+
+/// Pad to the 4096-bit group size, as Ente's wire format does.
+fn srp_pad(data: &[u8]) -> Vec<u8> {
+    if data.len() >= 512 {
+        return data.to_vec();
+    }
+    let mut padded = vec![0u8; 512 - data.len()];
+    padded.extend_from_slice(data);
+    padded
+}
+
+/// `(srpB, client M1, server M2)` for one setup request.
+fn srp_proofs(srp_user_id: &str, srp_salt: &str, srp_verifier: &str, srp_a: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let salt = b64::decode(srp_salt).unwrap_or_else(|e| panic!("fixture SRP salt: {e}"));
+    let verifier = b64::decode(srp_verifier).unwrap_or_else(|e| panic!("fixture SRP verifier: {e}"));
+    let a = b64::decode(srp_a).unwrap_or_else(|e| panic!("fixture SRP A: {e}"));
+    let server = ServerG4096::<Sha256>::new();
+    let b_private = [0x33u8; 64];
+    let b = srp_pad(&server.compute_public_ephemeral(&b_private, &verifier));
+    let shared = server
+        .process_reply(srp_user_id.as_bytes(), &salt, &b_private, &verifier, &a)
+        .unwrap_or_else(|e| panic!("fixture SRP exchange: {e:?}"));
+    let a = srp_pad(&a);
+    let shared = srp_pad(shared.key());
+
+    let mut m1 = Sha256::new();
+    m1.update(&a);
+    m1.update(&b);
+    m1.update(&shared);
+    let client_proof = m1.finalize().to_vec();
+
+    let server_key = Sha256::digest(&shared);
+    let mut m2 = Sha256::new();
+    m2.update(&a);
+    m2.update(&client_proof);
+    m2.update(server_key);
+    (b, client_proof, m2.finalize().to_vec())
 }
 
 /// What the loopback sync routes serve. The default 404s every sync route, which is what
@@ -200,6 +265,8 @@ impl MockAccounts {
             generate_keys_with_strength(password, KeyDerivationStrength::Interactive).map_err(std::io::Error::other)?;
         let recovery_key_hex = keys.private_key_attributes.recovery_key.into_string();
         let key_attributes = serde_json::to_value(&keys.key_attributes).map_err(std::io::Error::other)?;
+        let fixture_key_attributes = key_attributes.clone();
+        let master_key = b64::decode(&keys.private_key_attributes.key).map_err(std::io::Error::other)?;
         // Second-factor recovery (`two-factor/recover.tsx:64-140`): a fixture envelope over a
         // fixed fixture secret, and the sealed fixture token the removal returns.
         let recovery_key =
@@ -270,6 +337,10 @@ impl MockAccounts {
             recovery: recovery_body,
             remove: remove_body,
         };
+        let srp = Arc::new(Mutex::new(MockSrp::default()));
+        let seen_srp = srp.clone();
+        let srp_updates = Arc::new(Mutex::new(Vec::new()));
+        let seen_updates = srp_updates.clone();
         let thread = std::thread::Builder::new().name("mock-accounts".into()).spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { return };
@@ -314,7 +385,16 @@ impl MockAccounts {
                 let _ = reader.read_exact(&mut payload);
                 let payload = String::from_utf8_lossy(&payload);
                 record_request(&seen, &request);
-                let (status, response) = route(&request, &payload, &bodies, sync, mode.as_ref(), srp_password);
+                let (status, response) = route(
+                    &request,
+                    &payload,
+                    &bodies,
+                    sync,
+                    mode.as_ref(),
+                    srp_password,
+                    &seen_srp,
+                    &seen_updates,
+                );
                 let _ = write!(
                     stream,
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
@@ -326,6 +406,9 @@ impl MockAccounts {
             address,
             requests,
             recovery_key_hex,
+            key_attributes: fixture_key_attributes,
+            master_key,
+            srp_updates,
             thread: Some(thread),
         })
     }
@@ -406,6 +489,7 @@ struct MockBodies {
     remove: String,
 }
 
+#[expect(clippy::too_many_arguments)] // reason: one stateless router over the fixture's request fields
 fn route(
     request: &str,
     payload: &str,
@@ -413,6 +497,8 @@ fn route(
     sync: MockSync,
     mode: Option<&SecondFactorMode>,
     srp_password: bool,
+    srp: &Arc<Mutex<MockSrp>>,
+    srp_updates: &Arc<Mutex<Vec<serde_json::Value>>>,
 ) -> (&'static str, String) {
     if sync == MockSync::EmptyLibrary {
         let mut parts = request.split_whitespace();
@@ -486,8 +572,76 @@ fn route(
         // fixture secret; removal returns the sealed fixture token.
         ("GET", "/users/two-factor/recover") if mode.is_some() => ("200 OK", bodies.recovery.clone()),
         ("POST", "/users/two-factor/remove") if mode.is_some() => ("200 OK", bodies.remove.clone()),
-        // The vendored flow logs a failed SRP enrolment and continues; 400 is non-retryable.
-        ("POST", "/users/srp/setup") => ("400 Bad Request", "{\"code\":\"SRP_UNSUPPORTED\"}".into()),
+        // The vendored flow logs a failed SRP enrolment and continues; a valid setup
+        // lets `security::setup_srp_with_kek` complete as it would against the service.
+        ("POST", "/users/srp/setup") => {
+            let (b, client_proof, server_proof) = srp_proofs(
+                value["srpUserID"].as_str().unwrap_or_default(),
+                value["srpSalt"].as_str().unwrap_or_default(),
+                value["srpVerifier"].as_str().unwrap_or_default(),
+                value["srpA"].as_str().unwrap_or_default(),
+            );
+            srp.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pending = Some(PendingSrp {
+                client_proof,
+                server_proof,
+            });
+            (
+                "200 OK",
+                serde_json::json!({
+                    "setupID": FIXTURE_SETUP_ID,
+                    "srpB": b64::encode(&b),
+                })
+                .to_string(),
+            )
+        }
+        ("POST", "/users/srp/complete") => {
+            let mut srp = srp.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(pending) = srp.pending.take() else {
+                return ("404 Not Found", "{\"code\":\"NOT_FOUND\"}".into());
+            };
+            let m1_ok = value["srpM1"]
+                .as_str()
+                .and_then(|m1| b64::decode(m1).ok())
+                .is_some_and(|m1| m1 == pending.client_proof);
+            if !m1_ok || value["setupID"].as_str() != Some(FIXTURE_SETUP_ID) {
+                return ("401 Unauthorized", "{\"code\":\"INCORRECT_SRP_PROOF\"}".into());
+            }
+            (
+                "200 OK",
+                serde_json::json!({
+                    "setupID": FIXTURE_SETUP_ID,
+                    "srpM2": b64::encode(&pending.server_proof),
+                })
+                .to_string(),
+            )
+        }
+        // The post-recovery reset (`lifecycle::change_password`): same server proof as
+        // the login enrolment, and the updated key attributes are captured for the test.
+        ("POST", "/users/srp/update") => {
+            let mut srp = srp.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(pending) = srp.pending.take() else {
+                return ("404 Not Found", "{\"code\":\"NOT_FOUND\"}".into());
+            };
+            let m1_ok = value["srpM1"]
+                .as_str()
+                .and_then(|m1| b64::decode(m1).ok())
+                .is_some_and(|m1| m1 == pending.client_proof);
+            if !m1_ok || value["setupId"].as_str() != Some(FIXTURE_SETUP_ID) {
+                return ("401 Unauthorized", "{\"code\":\"INCORRECT_SRP_PROOF\"}".into());
+            }
+            srp_updates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(value.clone());
+            (
+                "200 OK",
+                serde_json::json!({
+                    "setupID": FIXTURE_SETUP_ID,
+                    "srpM2": b64::encode(&pending.server_proof),
+                })
+                .to_string(),
+            )
+        }
         ("POST", "/users/logout") => ("200 OK", "{}".into()),
         _ => ("404 Not Found", "{\"code\":\"NOT_FOUND\"}".into()),
     }

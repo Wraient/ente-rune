@@ -8,6 +8,7 @@
 
 mod busy;
 mod login;
+mod password_reset;
 mod second;
 mod session;
 
@@ -42,6 +43,7 @@ pub fn step(state: &mut AuthState, event: AuthEvent) -> Vec<AuthEffect> {
         | AuthState::SecondFactor(_)
         | AuthState::PasskeyWaiting { .. }
         | AuthState::Recovery { .. }
+        | AuthState::ChangePassword { .. }
         | AuthState::RecoveryHelp { .. }
         | AuthState::Busy { .. }
         | AuthState::Failed { .. }
@@ -68,6 +70,9 @@ pub fn step(state: &mut AuthState, event: AuthEvent) -> Vec<AuthEffect> {
         (AuthState::SecondFactor(opts), event) => second::second_factor(opts, &event),
         (AuthState::PasskeyWaiting { prior, phase }, event) => second::passkey_waiting(prior, *phase, event),
         (AuthState::Recovery { email, kind, origin }, event) => second::recovery(email, *kind, origin, &event),
+        (AuthState::ChangePassword { email, session }, event) => {
+            password_reset::change_password(email, *session, &event)
+        }
         (AuthState::RecoveryHelp { kind, return_to }, event) => second::recovery_help(*kind, return_to, &event),
         (AuthState::Busy { attempt, return_to }, event) => busy::busy(*attempt, return_to, event),
         (AuthState::Failed { return_to, .. }, event @ AuthEvent::PasskeyDeepLinkArrived)
@@ -200,6 +205,13 @@ pub(super) fn restore(snapshot: &FormSnapshot) -> (AuthState, Option<Field>) {
             },
             Some(Field::RecoveryKey),
         ),
+        FormSnapshot::ChangePassword { email, session } => (
+            AuthState::ChangePassword {
+                email: email.clone(),
+                session: *session,
+            },
+            Some(Field::NewPassword),
+        ),
     }
 }
 
@@ -323,6 +335,33 @@ pub(super) fn arrival(from: &FormSnapshot, engine: &crate::machine::EngineAuthSt
                 origin: recovery_origin(from),
             }
         }
+        // Account recovery signs in, then the official app routes to
+        // `/change-password?op=reset` (`web/packages/accounts/pages/recover.tsx:71` at ente
+        // `82415ed`): hold the app on the reset form until the new password is stored. A
+        // resumed session still wins over every login screen.
+        Engine::SignedIn {
+            user_id,
+            resumed: false,
+        } if matches!(
+            from,
+            FormSnapshot::Recovery {
+                kind: RecoveryKind::Account,
+                ..
+            }
+        ) =>
+        {
+            fx.push(AuthEffect::ClearSecrets);
+            fx.push(AuthEffect::Redraw);
+            fx.push(AuthEffect::Focus(Field::NewPassword));
+            AuthState::ChangePassword {
+                email: from.email().into(),
+                session: SignedInSession {
+                    user_id: *user_id,
+                    resumed: false,
+                    storage: None,
+                },
+            }
+        }
         Engine::SignedIn { user_id, resumed } => {
             fx.push(AuthEffect::ClearSecrets);
             AuthState::SignedIn(SignedInSession {
@@ -370,6 +409,9 @@ pub(super) fn arrival(from: &FormSnapshot, engine: &crate::machine::EngineAuthSt
 fn snapshot_is_login(from: &FormSnapshot) -> bool {
     match from {
         FormSnapshot::Email(_) | FormSnapshot::Password { .. } => true,
+        // reason: a reset form only answers the change-password command, never a login
+        // challenge.
+        FormSnapshot::ChangePassword { .. } => false,
         FormSnapshot::Recovery { kind, origin, .. } => match kind {
             crate::machine::RecoveryKind::Account => false,
             crate::machine::RecoveryKind::TwoFactor(_) => match origin {
@@ -422,6 +464,8 @@ fn continues_account_recovery(from: &FormSnapshot) -> bool {
             ..
         }) => false,
         FormSnapshot::Email(_) | FormSnapshot::Password { .. } | FormSnapshot::Recovery { .. } => false,
+        // reason: a reset form never continues account recovery; its key leg is done.
+        FormSnapshot::ChangePassword { .. } => false,
     }
 }
 
@@ -453,6 +497,7 @@ fn recovery_origin(from: &FormSnapshot) -> crate::machine::RecoveryOrigin {
             RecoveryKind::Account => Origin::Password { email: email.clone() },
             RecoveryKind::TwoFactor(_) => origin.clone(),
         },
+        FormSnapshot::ChangePassword { email, .. } => Origin::Password { email: email.clone() },
     }
 }
 
@@ -474,6 +519,7 @@ pub(super) fn two_factor_origin(from: &FormSnapshot) -> crate::machine::Recovery
             },
         },
         FormSnapshot::Recovery { origin, .. } => origin.clone(),
+        FormSnapshot::ChangePassword { email, .. } => Origin::Password { email: email.clone() },
     }
 }
 

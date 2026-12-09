@@ -129,7 +129,8 @@ impl LoginView {
                     | FormSnapshot::EmailCode { .. }
                     | FormSnapshot::Password { .. }
                     | FormSnapshot::SecondFactor(_)
-                    | FormSnapshot::PasskeyWaiting { .. } => Vec::new(),
+                    | FormSnapshot::PasskeyWaiting { .. }
+                    | FormSnapshot::ChangePassword { .. } => Vec::new(),
                 }
             }
             AuthState::Email(_)
@@ -138,6 +139,7 @@ impl LoginView {
             | AuthState::SecondFactor(_)
             | AuthState::PasskeyWaiting { .. }
             | AuthState::RecoveryHelp { .. }
+            | AuthState::ChangePassword { .. }
             | AuthState::Booting
             | AuthState::Busy { .. }
             | AuthState::Failed { .. }

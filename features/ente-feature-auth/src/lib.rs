@@ -35,7 +35,8 @@ pub use machine::{
     email_validity, next_attempt,
 };
 pub use password::{
-    PasswordShown, PasswordShownEffect, PasswordShownEvent, PasswordValidity, PasswordValidityEvent,
+    NewPasswordValidity, NewPasswordValidityEvent, PasswordShown, PasswordShownEffect, PasswordShownEvent,
+    PasswordSlot, PasswordStrength, PasswordValidity, PasswordValidityEvent, step_new_password_validity,
     step_password_validity, step_shown,
 };
 pub use request::{AUTH_REQUEST_DEADLINE_SECS, AuthRequest};

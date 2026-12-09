@@ -14,6 +14,7 @@ ente-ui.workspace = true
 log.workspace = true
 rune.workspace = true
 zeroize.workspace = true
+zxcvbn.workspace = true
 
 [lints]
 workspace = true

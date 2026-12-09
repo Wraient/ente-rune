@@ -346,6 +346,7 @@ impl Runner {
             }
             AuthCommand::Resend => AuthEvent::Resend,
             AuthCommand::PollPasskey | AuthCommand::PasskeyDeepLink(_) => AuthEvent::PollPasskey,
+            AuthCommand::ChangePassword(_) => AuthEvent::ChangePassword,
             AuthCommand::StartAccountRecovery
             | AuthCommand::StartTwoFactorRecovery(_)
             | AuthCommand::Recovery(_)
@@ -353,6 +354,12 @@ impl Runner {
         };
         let (next, effect) = auth::step(&self.auth, event);
         if effect.is_none() {
+            self.refuse(ticket, crate::AuthRefusal::UnexpectedInput);
+            return;
+        }
+        // A password reset is only meaningful while the recovery sign-in still holds the
+        // key attributes it needs; a reset command after an unrelated login cannot run.
+        if matches!(command, AuthCommand::ChangePassword(_)) && !matches!(self.flow, FlowState::PasswordReset(_)) {
             self.refuse(ticket, crate::AuthRefusal::UnexpectedInput);
             return;
         }
@@ -435,13 +442,21 @@ impl Runner {
                 self.auth = auth::step(&self.auth, AuthEvent::Challenge(previous.clone())).0;
                 AuthOutcome::ResendSent
             }
+            Answer::PasswordChanged => {
+                self.flow = FlowState::Empty;
+                self.auth = auth::step(&self.auth, AuthEvent::Challenge(previous.clone())).0;
+                AuthOutcome::PasswordChanged
+            }
             Answer::Outcome(outcome) => {
                 self.auth = auth::step(&self.auth, AuthEvent::Challenge(previous)).0;
                 outcome
             }
-            Answer::SignedIn(client, storage) => {
+            Answer::SignedIn(client, storage, password_reset) => {
                 let user_id = client.user_id;
-                self.flow = FlowState::Empty;
+                self.flow = match password_reset {
+                    Some(reset) => FlowState::PasswordReset(reset),
+                    None => FlowState::Empty,
+                };
                 // The only writer of the replica owner and owner cache after a save: `save`
                 // wiped the replica, nothing else runs before this pass, and sync starts only
                 // after `apply` below. Runs on the blocking pool, not `claim_replica` (the
@@ -657,7 +672,7 @@ impl Runner {
         {
             self.barrier.logout_waiting();
             job.fence.wait_commit().await;
-            if let Some(Answer::SignedIn(client, _)) = job.fence.take().await {
+            if let Some(Answer::SignedIn(client, _, _)) = job.fence.take().await {
                 session = Some(client);
             }
         }
