@@ -151,7 +151,10 @@ live fetch closed, since it names no attempt. Relinking a replacement engine han
 in-flight fetches — their old queue can never answer — and re-admits the visible ones at the
 new fence with fresh tokens (decodes in the local pool survive the relink). Failures fail
 the cover closed (terminal for this mount; a reload re-admits it) rather than spinning
-without a timer; our own cancels and superseded generations are silent. A sign-out fences
+without a timer; our own cancels and superseded generations are silent. The official tile
+likewise only logs a failed fetch and keeps its placeholder (`Tiles.tsx:34-53,61-70` at
+ente rev `82415edd`), retrying when `coverFile`/`isScrolling` changes where this client
+waits for a reload (ledger gap). A sign-out fences
 the engine one generation past the current fence whether or not any fetch is live (a
 retired fetch can still have a queued answer), so late answers are dropped at drain and
 can never match the next session's re-minted tokens. Each consumer fetches under its own
