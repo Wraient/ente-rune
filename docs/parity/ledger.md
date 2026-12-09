@@ -159,6 +159,11 @@ conversion adapter. `packaging/vips/manifest.json`
 pins release `8.18.7-1` for `linux-x86_64`, `linux-aarch64` and `windows-x86_64` with asset name,
 install name, SHA-256, size, LGPL licence, source and notices; `scripts/fetch-vips.py` verifies
 size/digest and publishes mode 0744, and the `packaging` CI job re-hashes the cached assets.
+`bundle` installs one target's helper plus checked licence notices beside the
+executable within the manifest size budget (33,554,432 bytes); CI uploads
+per-architecture bundle artifacts (Linux x86_64 with the binary, Windows
+x86_64, Linux aarch64 helper-only), and the bundled-layout test converts
+generated TIFF/HEIC through `<exe dir>/helpers/vips`.
 `crates/ente-media/src/converter.rs` resolves `<exe dir>/helpers/vips` (`helpers/vips.exe` on
 Windows), the debug-only absolute `ENTE_VIPS_PATH` override, or macOS `/usr/bin/sips`, returning a
 typed availability result and the exact official argv for the slice-10 hook. On Unix,

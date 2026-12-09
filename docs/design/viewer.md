@@ -356,7 +356,7 @@ SHA-256 and publishes atomically with mode 0744, and `:96-109` selects the platf
 `desktop/scripts/postinstall.mjs:15` and `desktop/scripts/beforePack.js:6-10` fetch it before dev
 and packaged runs. macOS has no bundled vips baseline.
 
-**Slice 9 status: packaging, locator and scratch validation are implemented; conversion is not.**
+**Slice 9 status: pinning, bundling, locator and scratch validation are implemented; slice 10 adds conversion.**
 The helper is pinned in [`packaging/vips/manifest.json`](../../packaging/vips/manifest.json) and
 `scripts/fetch-vips.py` is the fetch/verify step. The manifest also records licence, source and
 notices; the packaged libvips is LGPL-3.0-or-later (upstream libvips is LGPL-2.1-or-later, and the
@@ -380,7 +380,15 @@ locator reports `UnsupportedPlatform` there instead of guessing. The `packaging`
 manifest fixture and `python3 -I scripts/fetch-vips.py verify` with `target/vips-cache` cached on the
 manifest hash, so an unchanged pin is re-hashed rather than downloaded again. To update, change
 every field from the official `vips.js` pin and rerun both commands; a mismatched size or digest
-fails before anything is published.
+fails before anything is published. `bundle --target <t> --bundle-dir <dir>`
+installs `<dir>/helpers/<install_name>` plus `THIRD-PARTY-NOTICES.md`, checks
+the notices name the manifest version and LGPL, and refuses helper+notices
+over `size_budget_bytes` (33,554,432). CI `linux-release` uploads
+`app-bundle-linux-x86_64` (binary, `helpers/`, notices; `vips --version`
+smoked), the Windows `build` job uploads `app-bundle-windows-x86_64`, and
+`bundle-linux-aarch64` proves the arm64 pin bundles and runs; macOS bundles
+nothing (sips). An OS installer laying down the same directory is still #62
+work.
 
 [`crates/ente-media/src/converter.rs`](../../crates/ente-media/src/converter.rs) resolves
 `<exe dir>/helpers/vips`, then the debug-build-only, absolute `ENTE_VIPS_PATH` override, and uses
@@ -399,9 +407,11 @@ checks owner and 0700 mode; this is the same contract with handle-relative creat
 cleanup. The base parent must not be writable by another user; descriptor-relative recursive
 removal remains #62 hardening. Windows rejects symlinks and reparse points but
 cannot verify the profile ACL through `std`, so owner/ACL and by-handle verification remain
-slice-10 per-OS acceptance work. Installer acceptance (#62) also ships `THIRD-PARTY-NOTICES` and the
-LGPL texts next to the helper with a written source offer, and records the Windows reparse-placeholder
-sweep.
+slice-10 per-OS acceptance work. The CI bundle artifacts ship the notices file next to the helper (full LGPL
+texts via its upstream link, with a written source offer in
+`packaging/vips/THIRD-PARTY-NOTICES.md`); an OS installer laying down the same
+layout, and recording the Windows reparse-placeholder sweep, remain #62
+acceptance work.
 
 ### Headless converter adapter (slice 10)
 

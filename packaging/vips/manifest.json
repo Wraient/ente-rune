@@ -3,6 +3,7 @@
   "package": "libvips",
   "version": "8.18.7",
   "release": "8.18.7-1",
+  "size_budget_bytes": 33554432,
   "license": "LGPL-3.0-or-later",
   "license_note": "libvips upstream is LGPL-2.1-or-later. The packaged helper's THIRD-PARTY-NOTICES lists libvips and its GLib-family dependencies as LGPLv3 (via the 'any later version' clause) and bundles libraw under LGPLv2.1 plus MPL-1.1, MIT and BSD dependencies.",
   "source": "https://github.com/ente/libvips-packaging/releases/download/v8.18.7-1",
