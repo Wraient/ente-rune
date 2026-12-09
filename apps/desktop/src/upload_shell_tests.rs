@@ -126,10 +126,11 @@ fn dragging_files_over_the_window_shows_the_hint_until_they_leave() {
 fn upload_scenes_mount_the_feature_panel_over_the_shell() {
     for name in ente_feature_upload::fixture::SCENES {
         let mut rt = runtime();
-        let apply = upload_scenes::scenes()
-            .into_iter()
-            .find(|(scene, _)| scene == name)
-            .unwrap_or_else(|| panic!("scene {name} is registered"))
+        let apply = spec()
+            .scenes
+            .iter()
+            .find(|(scene, _)| *scene == *name)
+            .unwrap_or_else(|| panic!("scene {name} is registered in the app"))
             .1;
         rt.update(|s, _| apply(s));
         settle(&mut rt);
@@ -146,10 +147,11 @@ fn upload_scenes_mount_the_feature_panel_over_the_shell() {
 #[test]
 fn closing_the_done_panel_returns_to_idle_and_queues_the_dismissal() {
     let mut rt = runtime();
-    let apply = upload_scenes::scenes()
-        .into_iter()
+    let apply = spec()
+        .scenes
+        .iter()
         .find(|(scene, _)| *scene == "upload-done")
-        .expect("upload-done scene")
+        .expect("upload-done scene is registered in the app")
         .1;
     rt.update(|s, _| apply(s));
     settle(&mut rt);
