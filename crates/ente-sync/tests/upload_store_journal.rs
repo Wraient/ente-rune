@@ -12,7 +12,7 @@ fn evidence(file_id: i64, title: &str, hash_bytes: &[u8]) -> CommitEvidenceRecor
         collection_id: 7,
         title: SecretString::new(title.into()),
         kind: MediaKind::Image,
-        hash: dedupe_hash(&mut std::io::Cursor::new(hash_bytes)).expect("hash fixture"),
+        hash: dedupe_hash(&mut std::io::Cursor::new(hash_bytes)).unwrap_or_else(|_| panic!("hash fixture")),
         object_key: None,
         file_id: Some(file_id),
     }
@@ -25,7 +25,7 @@ fn journal_link(store: &UploadStore, job: u64, attempt: u64, evidence: &CommitEv
             attempt: Attempt::new(attempt),
             evidence,
         })
-        .expect("journal committing");
+        .unwrap_or_else(|_| panic!("journal committing"));
 }
 
 fn journal_settled(store: &UploadStore, job: u64, attempt: u64) {
@@ -34,7 +34,7 @@ fn journal_settled(store: &UploadStore, job: u64, attempt: u64) {
             job: JobId::new(job),
             attempt: Attempt::new(attempt),
         })
-        .expect("journal settled");
+        .unwrap_or_else(|_| panic!("journal settled"));
 }
 
 #[test]

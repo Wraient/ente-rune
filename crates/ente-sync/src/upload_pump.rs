@@ -122,7 +122,7 @@ impl UploadPump {
             // transport does not offer; until that slice lands the create fails
             // terminally (the UI machine shows its failure fallback).
             UploadCommand::CreateCollection { attempt, .. } => {
-                out.push(UploadReply::CollectionCreateFailed { attempt })
+                out.push(UploadReply::CollectionCreateFailed { attempt });
             }
             UploadCommand::Cancel { session } => self.on_cancel(session, out),
             UploadCommand::Retry { session, job } => self.on_retry(session, job, out),
@@ -171,7 +171,7 @@ impl UploadPump {
                 session,
                 job: None,
                 reason,
-            })
+            });
         };
         if self.closing || self.sessions.contains_key(&session) || files.is_empty() {
             return refused(out, UploadRefusal::Closed);
@@ -210,7 +210,7 @@ impl UploadPump {
                 session,
                 job: file.job,
                 reason,
-            })
+            });
         };
         // Title/kind come from the path alone (no I/O on the engine thread); the
         // runner's Read stage reports size/missing/stamp failures from its worker.

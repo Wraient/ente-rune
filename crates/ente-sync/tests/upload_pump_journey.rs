@@ -46,13 +46,16 @@ struct MockState {
 
 impl MockState {
     fn wait_gate(&self) {
-        let mut open = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut open = self.gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         while !*open {
-            open = self.gate_released.wait(open).unwrap_or_else(|e| e.into_inner());
+            open = self
+                .gate_released
+                .wait(open)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
     fn release_gate(&self) {
-        *self.gate.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *self.gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         self.gate_released.notify_all();
     }
 }
@@ -79,7 +82,7 @@ impl MockServer {
                     let thread_base = thread_base.clone();
                     // One thread per connection: a gated PUT must not stop the
                     // server accepting the next request.
-                    std::thread::spawn(move || {
+                    let _ = std::thread::Builder::new().name("upload-pump-mock-conn".into()).spawn(move || {
                         let Some(request) = read_request(&mut stream) else {
                             return;
                         };
@@ -98,7 +101,11 @@ impl MockServer {
     }
 
     fn requests(&self) -> Vec<Recorded> {
-        self.state.requests.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.state
+            .requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
     fn puts(&self) -> Vec<Recorded> {
         self.requests().into_iter().filter(|r| r.method == "PUT").collect()
@@ -157,7 +164,7 @@ fn serve(state: &MockState, base: &str, request: &Recorded) -> (u16, String) {
     state
         .requests
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(request.clone());
     let path = request.path.split('?').next().unwrap_or(&request.path);
     match (request.method.as_str(), path) {
@@ -192,7 +199,10 @@ fn serve(state: &MockState, base: &str, request: &Recorded) -> (u16, String) {
         }
         ("POST", "/collections/add-files") => (200, "{}".into()),
         ("GET", "/collections/v2/diff") => {
-            let entries = state.diff_entries.lock().unwrap_or_else(|e| e.into_inner());
+            let entries = state
+                .diff_entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             (200, format!("{{\"diff\":[{}],\"hasMore\":false}}", entries.join(",")))
         }
         _ => (404, "{}".into()),
@@ -280,7 +290,11 @@ fn progress_count(replies: &[UploadReply]) -> usize {
 #[test]
 fn pump_journey_progress_duplicate_expired_retry_and_dismiss() {
     let mock = MockServer::start();
-    *mock.state.gate.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    *mock
+        .state
+        .gate
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
     let dir = tempfile::tempdir().unwrap_or_else(|_| panic!("tempdir"));
     let a_bytes = b"alpha-photo-bytes-0123456789".to_vec();
     let b_bytes = b"duplicate-photo-bytes".to_vec();
@@ -491,7 +505,11 @@ fn pump_journey_progress_duplicate_expired_retry_and_dismiss() {
 #[test]
 fn committed_file_reads_the_server_diff() {
     let mock = MockServer::start();
-    *mock.state.gate.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    *mock
+        .state
+        .gate
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
     let transport = HttpTransport::new(&mock.base, SecretString::new("mock-token".into())).expect("transport");
     let evidence = |object_key: Option<&str>, file_id: Option<i64>| ente_upload::CommitEvidenceRecord {
         collection_id: COLLECTION,
@@ -506,7 +524,7 @@ fn committed_file_reads_the_server_diff() {
         Ok(None),
         "empty diff certifies absence"
     );
-    mock.state.diff_entries.lock().unwrap_or_else(|e| e.into_inner()).push(
+    mock.state.diff_entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(
         "{\"id\":777,\"collectionID\":7,\"file\":{\"objectKey\":\"obj-9\",\"decryptionHeader\":\"h\",\"size\":3},\"metadata\":{\"encryptedData\":\"e\",\"decryptionHeader\":\"h\"},\"isDeleted\":false,\"updationTime\":5}"
             .into(),
     );
@@ -555,9 +573,12 @@ fn upload_workers_do_not_block_caller_threads_under_put_saturation() {
     // Caller-side blocking work (the engine pool's proxy) completes promptly
     // while both upload workers are saturated.
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(());
-    });
+    std::thread::Builder::new()
+        .name("caller-probe".into())
+        .spawn(move || {
+            let _ = tx.send(());
+        })
+        .unwrap_or_else(|_| panic!("spawn caller probe"));
     rx.recv_timeout(Duration::from_secs(2))
         .expect("caller thread not blocked by saturated upload workers");
     mock.state.release_gate();
@@ -596,7 +617,11 @@ fn upload_workers_do_not_block_caller_threads_under_put_saturation() {
 #[test]
 fn unknown_sessions_and_oversized_starts_are_refused() {
     let mock = MockServer::start();
-    *mock.state.gate.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    *mock
+        .state
+        .gate
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
     let dir = tempfile::tempdir().unwrap_or_else(|_| panic!("tempdir"));
     let mut rig = Rig::new(&mock, dir.path());
     rig.command(UploadCommand::Cancel {

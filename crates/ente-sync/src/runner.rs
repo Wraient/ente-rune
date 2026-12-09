@@ -286,7 +286,7 @@ impl Runner {
             Command::Upload(command) => self.upload_command(command),
             Command::Logout => {
                 self.shutdown_upload();
-                self.apply(EngineEvent::SignOut).await
+                self.apply(EngineEvent::SignOut).await;
             }
         }
         Ok(())
