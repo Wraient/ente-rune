@@ -1,6 +1,10 @@
 use super::test_events;
 use crate::*;
 
+fn owner() -> ThumbOwner {
+    ThumbOwner::test(1)
+}
+
 #[test]
 fn stale_thumbnail_queued_before_newer_generation_is_not_drained() {
     let mut queue = VecDeque::from([
@@ -9,6 +13,7 @@ fn stale_thumbnail_queued_before_newer_generation_is_not_drained() {
             generation: 1,
             token: 10,
             jpeg: vec![1],
+            owner: owner(),
         },
         Event::SyncDone(Counts {
             collections: 0,
@@ -20,24 +25,38 @@ fn stale_thumbnail_queued_before_newer_generation_is_not_drained() {
             generation: 2,
             token: 20,
             jpeg: vec![2],
+            owner: owner(),
         },
         Event::ThumbnailFailed {
             id: 3,
             generation: 1,
             token: 30,
             message: "stale".into(),
+            owner: owner(),
         },
         Event::ThumbnailsOverloaded {
             generation: 1,
             requests: vec![ThumbRequest { id: 4, token: 40 }],
             overflowed: false,
             watermark: 40,
+            owner: owner(),
         },
     ]);
-    let drained = drain_current(&mut queue, 2);
+    // Only this owner's fence applies; another owner's fence is independent.
+    let albums = ThumbOwner::test(2);
+    let fenced = std::collections::HashMap::from([(owner(), 2), (albums, 1)]);
+    queue.push_back(Event::ThumbnailReady {
+        id: 5,
+        generation: 1,
+        token: 50,
+        jpeg: vec![5],
+        owner: albums,
+    });
+    let drained = drain_current(&mut queue, &fenced);
     assert!(queue.is_empty());
-    assert_eq!(drained.len(), 2);
+    assert_eq!(drained.len(), 3);
     assert!(matches!(drained[1], Event::ThumbnailReady { id: 2, .. }));
+    assert!(matches!(drained[2], Event::ThumbnailReady { id: 5, .. }));
 }
 
 #[test]
@@ -55,6 +74,7 @@ fn undrained_overload_notices_stay_bounded_and_say_when_they_overflowed() {
                 .collect(),
             overflowed: false,
             watermark,
+            owner: owner(),
         }
     };
     events.push(overloaded(1, vec![1, 2]));
@@ -70,6 +90,7 @@ fn undrained_overload_notices_stay_bounded_and_say_when_they_overflowed() {
                     requests,
                     overflowed,
                     watermark,
+                    ..
                 } => Some((*generation, requests.len(), *overflowed, *watermark)),
                 _ => None,
             })
@@ -99,8 +120,9 @@ fn operation_display_preserves_subsystem_names() {
 
 #[test]
 fn newer_generation_cancel_still_fences_stale_answers_when_queue_is_full() {
-    // Only the Clear path bumps the gallery generation; its cancel carries the newer
-    // generation and fences via the atomic even when the command itself is dropped.
+    // Only the Clear path bumps a consumer's generation; its cancel carries the newer
+    // generation and fences via the per-owner entry even when the command itself is
+    // dropped. Another consumer's fence is untouched.
     let (commands, _rx) = mpsc::channel(1);
     let events = test_events();
     events.push(Event::ThumbnailReady {
@@ -108,21 +130,24 @@ fn newer_generation_cancel_still_fences_stale_answers_when_queue_is_full() {
         generation: 1,
         token: 70,
         jpeg: vec![1],
+        owner: owner(),
     });
-    let engine = Engine::fixture(commands, events, Arc::new(AtomicU64::new(1)), 1);
+    let engine = Engine::fixture(commands, events, 1);
     engine
-        .send(Command::Sync)
+        .send(Command::Sync { generation: 0 })
         .expect("first command fills capacity-1 queue");
     assert!(
         engine
             .send(Command::CancelThumbnails {
                 requests: vec![crate::ThumbRequest { id: 7, token: 70 }],
-                generation: 2
+                generation: 2,
+                owner: owner(),
             })
             .is_err(),
         "queue is full"
     );
-    assert_eq!(engine.core().generation.load(Ordering::Acquire), 2);
+    assert_eq!(engine.handle().thumbnail_generation(owner()), 2);
+    assert_eq!(engine.handle().thumbnail_generation(ThumbOwner::test(2)), 0);
     assert!(
         engine.drain_events().is_empty(),
         "stale gen-1 answer must be dropped even when the newer-generation CancelThumbnails hit a full queue"
@@ -141,21 +166,23 @@ fn failed_same_generation_cancel_preserves_current_generation() {
         generation: 1,
         token: 70,
         jpeg: vec![1],
+        owner: owner(),
     });
-    let engine = Engine::fixture(commands, events, Arc::new(AtomicU64::new(1)), 1);
+    let engine = Engine::fixture(commands, events, 1);
     engine
-        .send(Command::Sync)
+        .send(Command::Sync { generation: 0 })
         .expect("first command fills capacity-1 queue");
     assert!(
         engine
             .send(Command::CancelThumbnails {
                 requests: vec![crate::ThumbRequest { id: 7, token: 70 }],
-                generation: 1
+                generation: 1,
+                owner: owner(),
             })
             .is_err(),
         "queue is full"
     );
-    assert_eq!(engine.core().generation.load(Ordering::Acquire), 1);
+    assert_eq!(engine.handle().thumbnail_generation(owner()), 1);
     let drained = engine.drain_events();
     assert!(
         matches!(
@@ -179,16 +206,25 @@ fn drain_events_reads_generation_while_holding_event_queue_lock() {
         generation: 1,
         token: 10,
         jpeg: vec![1],
+        owner: owner(),
     });
-    let engine = Engine::fixture(commands, events, Arc::new(AtomicU64::new(1)), 1);
+    let engine = Engine::fixture(commands, events, 1);
     let drained = engine.drain_events_with(|| {
-        // Concurrent publish of generation 2 right as drain_events acquires the queue lock.
-        engine.core().generation.fetch_max(2, Ordering::AcqRel);
+        // Concurrent fence to generation 2 right as drain_events acquires the queue lock.
+        engine
+            .handle()
+            .send(Command::CancelThumbnails {
+                requests: vec![],
+                generation: 2,
+                owner: owner(),
+            })
+            .expect("queue has room");
         engine.core().events.push(Event::ThumbnailReady {
             id: 2,
             generation: 2,
             token: 20,
             jpeg: vec![2],
+            owner: owner(),
         });
     });
     assert!(
@@ -213,22 +249,31 @@ fn failed_request_thumbnails_send_preserves_current_generation() {
         generation: 1,
         token: 70,
         jpeg: vec![1],
+        owner: owner(),
     });
-    let engine = Engine::fixture(commands, events, Arc::new(AtomicU64::new(1)), 1);
+    let engine = Engine::fixture(commands, events, 1);
+    // Seed this owner's fence first (an admitted send): the failed newer send below
+    // must not move it.
     engine
-        .send(Command::Sync)
-        .expect("first command fills capacity-1 queue");
+        .handle()
+        .send(Command::CancelThumbnails {
+            requests: vec![],
+            generation: 1,
+            owner: owner(),
+        })
+        .expect("queue has room");
     assert!(
         engine
             .send(Command::RequestThumbnails {
                 requests: vec![crate::ThumbRequest { id: 8, token: 80 }],
                 priority: 1,
                 generation: 2,
+                owner: owner(),
             })
             .is_err(),
         "queue is full"
     );
-    assert_eq!(engine.core().generation.load(Ordering::Acquire), 1);
+    assert_eq!(engine.handle().thumbnail_generation(owner()), 1);
     let drained = engine.drain_events();
     assert!(
         matches!(
@@ -251,7 +296,7 @@ fn auth_answers_are_protected_bounded_and_filtered_by_worker_generation() {
         drained: Arc::new(Notify::new()),
     };
     let (commands, mut receiver) = mpsc::channel(32);
-    let engine = Engine::fixture(commands, events.clone(), Arc::new(AtomicU64::new(0)), 7);
+    let engine = Engine::fixture(commands, events.clone(), 7);
     for attempt in 1..=16 {
         events.push(Event::AuthResult {
             ticket: AuthTicket { generation: 7, attempt },
@@ -310,7 +355,7 @@ fn auth_answers_are_protected_bounded_and_filtered_by_worker_generation() {
 #[test]
 fn oversized_auth_allocations_are_rejected_before_enqueue() {
     let (commands, mut rx) = mpsc::channel(32);
-    let engine = Engine::fixture(commands, test_events(), Arc::new(AtomicU64::new(0)), 1);
+    let engine = Engine::fixture(commands, test_events(), 1);
     let large = || zeroize::Zeroizing::new("x".repeat(MAX_AUTH_PAYLOAD_BYTES + 1));
     for command in [
         AuthCommand::LoginStart {
@@ -370,7 +415,7 @@ fn query_owners_are_never_reused_across_handles() {
     // The gallery and the info panel each hold a handle; their owners must never collide,
     // even after either side drops a handle (logout keeps the same engine and counter).
     let (commands, _rx) = mpsc::channel(1);
-    let engine = Engine::fixture(commands, test_events(), Arc::new(AtomicU64::new(0)), 1);
+    let engine = Engine::fixture(commands, test_events(), 1);
     let gallery = engine.handle();
     let mut owners = vec![engine.query_owner(), gallery.query_owner()];
     drop(gallery);
@@ -385,7 +430,7 @@ fn undrained_query_answers_refuse_more_queries() {
     // A consumer that never drains must not grow the event queue with more answers.
     let (commands, _rx) = mpsc::channel(32);
     let events = test_events();
-    let engine = Engine::fixture(commands, events.clone(), Arc::new(AtomicU64::new(0)), 1);
+    let engine = Engine::fixture(commands, events.clone(), 1);
     for attempt in 1..=16 {
         events.push(Event::QueryAnswer {
             owner: QueryOwner::test(1),
@@ -410,5 +455,7 @@ fn undrained_query_answers_refuse_more_queries() {
         .expect_err("undrained query answers must refuse another query");
     assert_eq!(refused.reason, SendRefusal::QueryAnswersUndrained);
     // Other commands are unaffected; the bound protects only the query answer stream.
-    engine.send(Command::Sync).expect("sync is not a query");
+    engine
+        .send(Command::Sync { generation: 0 })
+        .expect("sync is not a query");
 }

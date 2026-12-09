@@ -669,7 +669,7 @@ async fn shutdown_reconciles_entered_save_on_new_generation_startup() -> Result<
             waker: Arc::new(|| ()),
             drained: Arc::new(Notify::new()),
         };
-        let mut replacement = Runner::new(config, vault, events, Arc::new(AtomicU64::new(0)), 2)?;
+        let mut replacement = Runner::new(config, vault, events, 2)?;
         tokio::time::timeout(Duration::from_secs(5), replacement.resume())
             .await
             .expect("replacement generation resumed")?;

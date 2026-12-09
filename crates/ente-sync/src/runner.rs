@@ -49,7 +49,11 @@ pub(crate) struct Runner {
     store: Arc<Mutex<Store>>,
     vault: Arc<Vault>,
     events: Events,
-    generation: Arc<AtomicU64>,
+    /// Gallery generation the running/next sync's removals belong to, taken from
+    /// `Command::Sync` (the gallery stamps its live tiles generation). A mid-sync Clear
+    /// moves the gallery past it, so the gallery ignores the stale removals and the
+    /// sync's reload refills the grid.
+    sync_epoch: u64,
     client: Arc<AccountsClient>,
     auth: AuthState,
     flow: FlowState,
@@ -90,7 +94,6 @@ pub(crate) async fn run(
     mut commands: mpsc::Receiver<Command>,
     mut stopped: oneshot::Receiver<()>,
     events: Events,
-    generation: Arc<AtomicU64>,
     worker_generation: u64,
 ) -> Result<()> {
     // `Engine::start` created both directories and checked they are separate.
@@ -104,12 +107,11 @@ pub(crate) async fn run(
     let v = vault.clone();
     let _ = tokio::task::spawn_blocking(move || v.signed_out().then(|| v.clear())).await?;
     media::clear_full_staging(&config.cache_dir)?;
-    let mut runner = Runner::new(config, vault, events, generation, worker_generation)?;
+    let mut runner = Runner::new(config, vault, events, worker_generation)?;
     runner.resume().await?;
     loop {
-        let current = runner.generation.load(Ordering::Acquire);
         let backlog = lock(&runner.events.queue).len();
-        runner.apply(EngineEvent::Pump { current, backlog }).await;
+        runner.apply(EngineEvent::Pump { backlog }).await;
         let wake = tokio::select! {
             _ = &mut stopped => Wake::Stop,
             () = runner.events.drained.notified() => Wake::Drained,
@@ -222,7 +224,6 @@ impl Runner {
     }
 
     async fn command(&mut self, command: Command) -> Result<()> {
-        let current = self.generation.load(Ordering::Acquire);
         match command {
             Command::Query(request) => self.start_query(request),
             Command::Mutate(request) => crate::mutate::handle(&request),
@@ -238,7 +239,12 @@ impl Runner {
                     self.retire_auth().await;
                 }
             }
-            Command::Sync => self.apply(EngineEvent::SyncRequested).await,
+            Command::Sync { generation } => {
+                // The gallery stamps its live tiles generation: staged removals belong to
+                // exactly that grid, so a mid-sync Clear moves the gallery past them.
+                self.sync_epoch = generation;
+                self.apply(EngineEvent::SyncRequested).await;
+            }
             Command::LoadTimeline { limit, offset } => {
                 if self.scheduler.session().is_none() {
                     self.events.error(Operation::Timeline, "login required");
@@ -253,20 +259,25 @@ impl Runner {
                 requests,
                 priority,
                 generation,
+                owner,
             } => {
                 let event = EngineEvent::Thumbnails {
                     requests,
                     priority,
                     generation,
-                    current,
+                    owner,
                 };
                 self.apply(event).await;
             }
-            Command::CancelThumbnails { requests, generation } => {
+            Command::CancelThumbnails {
+                requests,
+                generation,
+                owner,
+            } => {
                 self.apply(EngineEvent::CancelThumbnails {
                     requests,
                     generation,
-                    current,
+                    owner,
                 })
                 .await;
             }
@@ -494,9 +505,9 @@ impl Runner {
                         probe("start-sync");
                     }
                     let (store, events) = (self.store.clone(), self.events.clone());
-                    let (generation, ledger) = (self.generation.clone(), self.removal_ledger.clone());
+                    let (epoch, ledger) = (self.sync_epoch, self.removal_ledger.clone());
                     let handle = self.sync.spawn(async move {
-                        if let Err(e) = replica::sync(session, store, &events, generation, ledger).await {
+                        if let Err(e) = replica::sync(session, store, &events, epoch, ledger).await {
                             events.error(Operation::Sync, e);
                         }
                     });
@@ -523,12 +534,14 @@ impl Runner {
                     generation,
                     requests,
                     watermark,
+                    owner,
                 } => {
                     self.events.push(Event::ThumbnailsOverloaded {
                         generation,
                         requests,
                         overflowed: false,
                         watermark,
+                        owner,
                     });
                 }
                 EngineEffect::TrimCache => {
@@ -549,13 +562,12 @@ impl Runner {
         // Fails only if hashing fails; the job then reports the error as its result.
         let cache = self.cache_of(session.user_id);
         let (gate, epoch) = (self.gate.clone(), self.gate.epoch());
-        let current = self.generation.clone();
         let abort = self.media.spawn(async move {
             let result = match cache {
                 Err(e) => Err(e),
                 Ok(dir) => {
                     let thumbnails = media::ThumbnailCache { dir, gate, epoch };
-                    media::thumbnail(session, store, thumbnails, job.id, job.generation, current)
+                    media::thumbnail(session, store, thumbnails, job.id)
                         .await
                         .map(|v| v.map(Payload::Thumbnail))
                 }
@@ -581,25 +593,30 @@ impl Runner {
                 (task.ticket, None)
             }
         };
-        let current = self.generation.load(Ordering::Acquire);
-        let deliver = (self
-            .scheduler
-            .step(EngineEvent::MediaFinished { ticket, current })
-            .into_iter())
-        .find_map(|effect| match effect {
-            EngineEffect::Deliver(job) => Some(job),
-            _ => None,
-        });
+        let deliver =
+            (self.scheduler.step(EngineEvent::MediaFinished { ticket }).into_iter()).find_map(|effect| match effect {
+                EngineEffect::Deliver(job) => Some(job),
+                _ => None,
+            });
         if let Some(job) = deliver {
             let failed = |message: String| Event::ThumbnailFailed {
                 id: job.id,
                 generation: job.generation,
                 token: job.token,
                 message,
+                owner: job.owner,
             };
             match result {
                 Some(Ok(Some(Payload::Thumbnail(jpeg)))) => {
-                    publish_thumbnail(&self.events, &self.store, job.id, job.generation, job.token, jpeg);
+                    publish_thumbnail(
+                        &self.events,
+                        &self.store,
+                        job.id,
+                        job.generation,
+                        job.token,
+                        job.owner,
+                        jpeg,
+                    );
                 }
                 // The UI can mark this tile failed and offer a retry.
                 Some(Err(e)) => self.events.push(failed(format!("{e:#}"))),

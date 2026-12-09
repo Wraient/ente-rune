@@ -131,6 +131,7 @@ fn full_event_queue_never_evicts_the_owed_timeline_page() {
             generation: 1,
             token: id as u64,
             jpeg: vec![],
+            owner: ThumbOwner::test(1),
         });
     }
     events.push(Event::Timeline(vec![]));
@@ -174,6 +175,7 @@ fn full_event_queue_never_evicts_sync_done() {
             generation: 1,
             token: id as u64,
             jpeg: vec![],
+            owner: ThumbOwner::test(1),
         });
     }
     events.push(Event::Timeline(vec![]));
@@ -253,6 +255,7 @@ fn full_event_queue_never_evicts_the_latest_auth_state() {
             generation: 1,
             token: id as u64,
             jpeg: vec![],
+            owner: ThumbOwner::test(1),
         });
     }
     events.push(Event::AuthChanged(AuthState::SignedIn {
@@ -306,6 +309,7 @@ fn full_event_queue_never_evicts_an_answer_to_an_admitted_request() {
         generation: 1,
         token: id as u64,
         jpeg: vec![],
+        owner: ThumbOwner::test(1),
     };
     events.push(Event::Error {
         operation: Operation::Sync,
@@ -321,6 +325,7 @@ fn full_event_queue_never_evicts_an_answer_to_an_admitted_request() {
             requests: vec![ThumbRequest { id, token: id as u64 }],
             overflowed: false,
             watermark: id as u64,
+            owner: ThumbOwner::test(1),
         });
     }
     for id in 40..63 {
@@ -331,6 +336,7 @@ fn full_event_queue_never_evicts_an_answer_to_an_admitted_request() {
         generation: 1,
         token: 63,
         message: "x".into(),
+        owner: ThumbOwner::test(1),
     });
     let queued = lock(&events.queue).drain(..).collect::<Vec<_>>();
     let answered = queued

@@ -96,7 +96,7 @@ impl Harness {
                     }
                     GalleryEffect::CancelThumbnails { .. }
                     | GalleryEffect::LoadTimeline { .. }
-                    | GalleryEffect::Sync
+                    | GalleryEffect::Sync { .. }
                     | GalleryEffect::ScrollTo { .. } => {}
                     other => local.push(other),
                 }
@@ -126,6 +126,7 @@ impl Harness {
                 generation,
                 token,
                 jpeg: ente_media::synthetic::jpeg(id as u64),
+                owner: ente_sync::ThumbOwner::default(),
             }));
         }
     }

@@ -101,6 +101,7 @@ impl Harness {
                                 generation,
                                 token: request.token,
                                 jpeg: vec![1],
+                                owner: ente_sync::ThumbOwner::default(),
                             }));
                         }
                     }
@@ -117,7 +118,7 @@ impl Harness {
                         }));
                     }
                     GalleryEffect::LoadTimeline { .. }
-                    | GalleryEffect::Sync
+                    | GalleryEffect::Sync { .. }
                     | GalleryEffect::CancelThumbnails { .. }
                     | GalleryEffect::CancelDecodes { .. }
                     | GalleryEffect::DecodeGeneration(_)

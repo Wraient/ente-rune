@@ -6,10 +6,7 @@ use anyhow::Result;
 use ente_collections::client;
 use ente_core::crypto::Key;
 use ente_store::{Collection, File, FileChange, Store, TrashChange};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, Mutex};
 
 /// Items whose keys or metadata could not be decrypted or interpreted.
 ///
@@ -195,16 +192,14 @@ pub async fn sync(
     session: Arc<Client>,
     store: Arc<Mutex<Store>>,
     events: &Events,
-    generation: Arc<AtomicU64>,
+    epoch: u64,
     ledger: Arc<Mutex<RemovalLedger>>,
 ) -> Result<()> {
     let mut skipped = Skipped::default();
-    let result = sync_stages(session, &store, events, &mut skipped, &generation, &ledger).await;
+    let result = sync_stages(session, &store, events, &mut skipped, epoch, &ledger).await;
     skipped.report(events);
     result?;
-    publish_sync_done(events, &ledger, generation.load(Ordering::Acquire), || {
-        Ok(lock(&store).counts()?)
-    })
+    publish_sync_done(events, &ledger, epoch, || Ok(lock(&store).counts()?))
 }
 
 /// Publish `SyncDone` only after the count read succeeds. A failed post-commit read keeps the
@@ -227,7 +222,7 @@ async fn sync_stages(
     store: &Mutex<Store>,
     events: &Events,
     skipped: &mut Skipped,
-    generation: &AtomicU64,
+    epoch: u64,
     ledger: &Mutex<RemovalLedger>,
 ) -> Result<()> {
     // Pre-stage snapshot: the file loop's set, plus envelopes for collections deleted later.
@@ -261,7 +256,6 @@ async fn sync_stages(
                 }
             }
         }
-        let epoch = generation.load(Ordering::Acquire);
         let removed = lock(store).apply_collections(&changes, &skipped_here, next)?;
         report_stage(events, store, ledger, epoch, removed)?;
         skipped.collections.extend(skipped_here);
@@ -286,7 +280,6 @@ async fn sync_stages(
                 file_changes(page.files, &key, user_id, &mut skipped_here).map(|c| (c, skipped_here))
             })
             .await??;
-            let epoch = generation.load(Ordering::Acquire);
             let removed = lock(store).apply_files(collection.id, &changes, &skipped_here, next)?;
             report_stage(events, store, ledger, epoch, removed)?;
             skipped.files.extend(skipped_here);
@@ -314,7 +307,6 @@ async fn sync_stages(
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let epoch = generation.load(Ordering::Acquire);
         let removed = lock(store).apply_trash(&changes, page.cursor)?;
         report_stage(events, store, ledger, epoch, removed)?;
         cursor = page.cursor;

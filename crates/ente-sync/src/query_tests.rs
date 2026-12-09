@@ -349,6 +349,7 @@ fn review_probe_query_answer_survives_a_full_queue() {
             generation: 0,
             token,
             message: String::new(),
+            owner: crate::ThumbOwner::test(1),
         });
     }
     let queue = crate::lock(&events.queue);
@@ -426,6 +427,7 @@ fn mixed_backlog_of_thumbnails_and_query_answers_never_evicts_answers() {
             generation: 0,
             token,
             message: String::new(),
+            owner: crate::ThumbOwner::test(1),
         });
     }
     for attempt in 1..=10u64 {

@@ -253,6 +253,10 @@ fn idle_waits_for_in_flight_thumbnails() {
                         generation,
                         token,
                         jpeg: vec![1, 2, 3],
+                        // The driver test steps the machine directly, bypassing the
+                        // shell's owner routing; the unallocated owner is the convention
+                        // for unlinked/machine-level driving.
+                        owner: ente_sync::ThumbOwner::default(),
                     }),
                 );
                 let _ = ente_feature_gallery::machine::step(

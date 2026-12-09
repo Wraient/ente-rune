@@ -129,7 +129,7 @@ fn main() -> Result<()> {
         }
     }
     let sync_start = Instant::now();
-    probe.engine.send(Command::Sync)?;
+    probe.engine.send(Command::Sync { generation: 0 })?;
     loop {
         if let Event::SyncDone(counts) = probe.next()? {
             println!(
@@ -162,7 +162,7 @@ fn main() -> Result<()> {
                 _ => (),
             }
         }
-        resumed.engine.send(Command::Sync)?;
+        resumed.engine.send(Command::Sync { generation: 0 })?;
         loop {
             if let Event::SyncDone(counts) = resumed.next()? {
                 println!(
@@ -176,10 +176,12 @@ fn main() -> Result<()> {
         bail!("need 20 visible photos for acceptance; found {}", ids.len());
     }
     let thumbs_start = Instant::now();
+    let thumbs = probe.engine.handle().thumb_owner();
     probe.engine.send(Command::RequestThumbnails {
         requests: ids.iter().map(|&id| ThumbRequest { id, token: 0 }).collect(),
         priority: 1,
         generation: 1,
+        owner: thumbs,
     })?;
     let mut got = HashSet::new();
     let mut sizes = Vec::new();
@@ -250,6 +252,7 @@ fn main() -> Result<()> {
         requests: got.iter().map(|&id| ThumbRequest { id, token: 0 }).collect(),
         priority: 1,
         generation: 2,
+        owner: thumbs,
     })?;
     let mut cached = HashSet::new();
     while cached.len() < on_disk.len() {

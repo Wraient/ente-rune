@@ -159,6 +159,7 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
             generation,
             token,
             jpeg,
+            ..
         } => {
             step_tiles(
                 m,
@@ -181,6 +182,7 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
             requests,
             overflowed,
             watermark,
+            ..
         } => {
             step_tiles(
                 m,
@@ -294,7 +296,9 @@ fn timeline(m: &mut Model, files: Vec<File>, fx: &mut Vec<GalleryEffect>) {
     let present: HashSet<i64> = m.items.iter().map(|i| i.id).collect();
     m.feed = match purpose {
         Purpose::Cached => {
-            fx.push(GalleryEffect::Sync);
+            fx.push(GalleryEffect::Sync {
+                generation: m.tiles.generation(),
+            });
             FeedState::Syncing
         }
         Purpose::Synced => FeedState::Live,
