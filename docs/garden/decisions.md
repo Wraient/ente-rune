@@ -523,16 +523,19 @@ the same code the official web client's `changePassword` Wasm binding runs (Sens
 lives here. `zxcvbn-rs` 3.1.2 is a first-party UI dependency for the official strength
 message and weak-password gate (the web pins zxcvbn 4.4.2, the same model). The reset
 presentation has no back action, keeps both typed values while busy/failed for correction,
-and clears them on success or exit.
+and clears them on success or exit. A crash after the recovery save resumes the signed-in
+session only when it was persisted (keyring or opted-in plaintext fallback); a `MemoryOnly`
+session is lost like any other login.
 
 **Size exception.** The reset is one capability, so it cannot split without shipping a
 dead intermediate: the engine commit marker and pending-reset flow exist only for this
 screen, the `ChangePassword` machine state only answers this command, and the screen only
 makes sense once the command exists. The next independent slice is settings
-change-password, which has no recovery pending state. The 1,150 counted lines are the
-engine command (69), machine state/step (147), view state (111+99), password modes (114),
-screen (203) and scenes (70); each pair is only testable end to end through the loopback
-mock journey.
+change-password, which has no recovery pending state. The counted lines group as 185 in
+`ente-sync` (command, pending flow, runner/worker wiring), 885 in the auth feature (machine,
+step, view, password modes and screen), 87 in the desktop (scenes and the updated test
+harness) and 9 in manifests/scripts; each group is only testable end to end through the
+loopback mock journey.
 
 ## Account recovery entry (#26)
 

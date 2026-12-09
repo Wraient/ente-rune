@@ -5,8 +5,11 @@
 #![forbid(unsafe_code)]
 
 use crate::Root;
+use crate::Root;
 use crate::mock_accounts_tests::MockAccounts;
 use crate::wiring_tests::{CODE, EMAIL, PASSWORD, click, config, once_mock_keyring, signal_runtime, wait_for_signal};
+use ente_core::b64;
+use ente_core::crypto::{Nonce, Salt, argon, secretbox};
 use ente_feature_auth::AuthState;
 use ente_feature_auth::RecoveryKind;
 
@@ -126,6 +129,29 @@ pub(crate) fn account_recovery_lands_on_the_reset_form_and_updates_srp_for_the_n
     // (1 GiB × 4); the server floor is 128 MiB.
     assert!(mem >= 134_217_728, "{mem}");
     assert_eq!(mem * ops, 1_073_741_824 * 4, "{mem} x {ops}");
+    // Identity, not only ciphertext rotation: the updated attributes must decrypt to the
+    // same master key under the new password's KEK.
+    let salt = Salt::try_from_slice(&b64::decode(updated["kekSalt"].as_str().unwrap()).unwrap()).unwrap();
+    let kek = argon::derive_key(
+        new_password,
+        &salt,
+        argon::Params {
+            mem_limit: mem,
+            ops_limit: u32::try_from(ops).expect("fixture ops limit fits u32"),
+        },
+    )
+    .unwrap();
+    let nonce = Nonce::try_from_slice(&b64::decode(updated["keyDecryptionNonce"].as_str().unwrap()).unwrap()).unwrap();
+    let decrypted = secretbox::decrypt(
+        &b64::decode(updated["encryptedKey"].as_str().unwrap()).unwrap(),
+        &nonce,
+        &kek,
+    )
+    .unwrap();
+    assert_eq!(
+        decrypted, api.master_key,
+        "the master key must survive the re-encryption"
+    );
     rt.state.shutdown_engine();
     drop(rt);
     api.finish().unwrap();

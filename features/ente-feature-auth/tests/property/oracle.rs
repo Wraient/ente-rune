@@ -485,6 +485,12 @@ pub fn check_invariants(pre: &AuthState, event: &AuthEvent, post: &AuthState, fx
                     state: EngineAuthState::SignedIn { .. },
                     ..
                 }
+            ) || matches!(
+                (pre, event),
+                (
+                    AuthState::Busy { return_to, .. },
+                    AuthEvent::EnginePasswordChanged { .. }
+                ) if matches!(return_to.as_ref(), FormSnapshot::ChangePassword { .. })
             ),
             "SignedIn from form input: {pre:?} + {event:?}"
         );

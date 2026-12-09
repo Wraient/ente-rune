@@ -151,6 +151,9 @@ pub struct MockAccounts {
     /// The fixture account's original key attributes, for reset assertions.
     #[cfg_attr(not(test), allow(dead_code))]
     pub key_attributes: serde_json::Value,
+    /// The fixture account's master key, for the reset's re-encryption assertion.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub master_key: Vec<u8>,
     /// Captured `POST /users/srp/update` bodies, for the post-recovery reset test.
     #[cfg_attr(not(test), allow(dead_code))]
     pub srp_updates: Arc<Mutex<Vec<serde_json::Value>>>,
@@ -263,6 +266,7 @@ impl MockAccounts {
         let recovery_key_hex = keys.private_key_attributes.recovery_key.into_string();
         let key_attributes = serde_json::to_value(&keys.key_attributes).map_err(std::io::Error::other)?;
         let fixture_key_attributes = key_attributes.clone();
+        let master_key = b64::decode(&keys.private_key_attributes.key).map_err(std::io::Error::other)?;
         // Second-factor recovery (`two-factor/recover.tsx:64-140`): a fixture envelope over a
         // fixed fixture secret, and the sealed fixture token the removal returns.
         let recovery_key =
@@ -403,6 +407,7 @@ impl MockAccounts {
             requests,
             recovery_key_hex,
             key_attributes: fixture_key_attributes,
+            master_key,
             srp_updates,
             thread: Some(thread),
         })

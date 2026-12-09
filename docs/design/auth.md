@@ -776,7 +776,9 @@ that as an explicit state.
   sends `POST /users/srp/update` with the updated key attributes. Success is
   `AuthOutcome::PasswordChanged`; `insufficient_memory` is its own typed failure, every
   other failure is the official `generic_error` over the same form. The pending reset lives
-  only in memory; a crash after the save resumes the signed-in session (official behaviour).
+  only in memory; a crash after the save resumes the signed-in session when the session was
+  persisted (keyring or opted-in plaintext fallback), while a `MemoryOnly` session is lost
+  like any other login.
 - **Machine.** `Busy(Recovery(Account))` + a tagged `SignedIn` answer enters
   `ChangePassword { email, session }` (a late resumed session still wins). `SubmitNewPassword`
   moves one attempt, `Busy` holds `FormSnapshot::ChangePassword`, a matching

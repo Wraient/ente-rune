@@ -16,7 +16,6 @@ fn fixture_passkey(url: &str) -> ente_sync::auth::PasskeyUrl {
         None => panic!("fixture passkey url"),
     }
 }
-
 use ente_feature_auth::{
     Attempt, AuthEffect, AuthEvent, AuthState, EngineAuthState, FlowPurpose, FormSnapshot, IdleResend, PasskeyPhase,
     ResendPhase, SecondFactorMethods, SecondFactorOptions, SignOutStart, SignedInSession, step,
@@ -144,6 +143,21 @@ fn property_passkey_queue_walks_hold_invariants() {
     for seed in 1001..=1060 {
         let (start, issued, shell) = drive_to_checking_queued();
         walk(seed, start, issued, shell, 30);
+    }
+}
+
+#[test]
+fn property_password_reset_walks_hold_invariants() {
+    for seed in 3001..=3060 {
+        let start = AuthState::ChangePassword {
+            email: "user@example.com".into(),
+            session: SignedInSession {
+                user_id: 7,
+                resumed: false,
+                storage: None,
+            },
+        };
+        walk(seed, start, Vec::new(), None, 30);
     }
 }
 

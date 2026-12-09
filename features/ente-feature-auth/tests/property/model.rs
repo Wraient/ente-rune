@@ -332,6 +332,7 @@ pub fn expected_command(pre: &AuthState, event: &AuthEvent) -> Option<&'static s
             AuthEvent::SubmitCode { is_six_digits: true },
         ) => Some("SendCode"),
         (AuthState::Password { .. }, AuthEvent::SubmitPassword { non_empty: true }) => Some("SendPassword"),
+        (AuthState::ChangePassword { .. }, AuthEvent::SubmitNewPassword { non_empty: true }) => Some("SendNewPassword"),
         (AuthState::Password { .. }, AuthEvent::RecoverAccount) => Some("SendStartAccountRecovery"),
         // reason: a passkey-only choice has no TOTP field, so a code submit there is
         // a stale event, not user input. Written out instead of calling the
@@ -450,6 +451,10 @@ pub fn commands_of(fx: &[AuthEffect]) -> Vec<Cmd> {
             }),
             AuthEffect::SendPassword { attempt } => Some(Cmd::Send {
                 name: "SendPassword",
+                attempt: *attempt,
+            }),
+            AuthEffect::SendNewPassword { attempt } => Some(Cmd::Send {
+                name: "SendNewPassword",
                 attempt: *attempt,
             }),
             AuthEffect::SendCode { attempt } => Some(Cmd::Send {
