@@ -769,3 +769,22 @@ fn passkey_only_challenge_enters_waiting_and_opens_the_browser() {
     let (choice, _) = run(next, AuthEvent::Back);
     assert_eq!(choice, AuthState::SecondFactor(opts));
 }
+
+#[test]
+fn passkey_only_second_factor_starts_passkey_recovery() {
+    // `Go back` from the waiting screen shows the passkey-only `SecondFactor`
+    // screen; its recovery link must ask for the passkey factor
+    // (`PasskeyVerificationForm.tsx:120-125`), not the unreachable TOTP one.
+    let (next, fx) = run(
+        AuthState::SecondFactor(passkey_only_opts()),
+        AuthEvent::RecoverTwoFactor(TwoFactorKind::Passkey),
+    );
+    match next {
+        AuthState::Busy { attempt, .. } => assert!(fx.iter().any(|e| matches!(
+            e,
+            AuthEffect::SendStartTwoFactorRecovery { attempt: a, kind: TwoFactorKind::Passkey }
+            if *a == attempt
+        ))),
+        other => panic!("expected Busy, got {other:?}"),
+    }
+}

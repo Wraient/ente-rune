@@ -70,10 +70,14 @@ pub(crate) fn run_effects(view: &mut LoginView, pending: Vec<AuthEffect>, tx: &m
             AuthEffect::DisarmResendCooldown => view.queue_request(AuthRequest::DisarmResendCooldown),
             AuthEffect::RestartEngine => view.queue_request(AuthRequest::RestartEngine),
             AuthEffect::SendLogout => view.queue_request(AuthRequest::Logout),
-            // The 2FA-recovery screen lands in its own slice; the shell answers
-            // the attempt terminally so the form never stays busy.
-            AuthEffect::SendStartTwoFactorRecovery { attempt, .. } => {
-                view.queue_request(AuthRequest::Unsupported { attempt });
+            AuthEffect::SendStartTwoFactorRecovery { attempt, kind } => {
+                // Official `two-factor/recover.tsx:64-90`: fetch the envelope for
+                // the active challenge before asking for the key.
+                queue(
+                    view,
+                    attempt,
+                    AuthCommand::StartTwoFactorRecovery(crate::link::engine_kind(kind)),
+                );
             }
             AuthEffect::OpenBrowser { url } => {
                 // Official `shell.openExternal`: shell opens via its `Tx::open_url` boundary.

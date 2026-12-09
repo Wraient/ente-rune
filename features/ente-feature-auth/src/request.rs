@@ -43,9 +43,4 @@ pub enum AuthRequest {
     Logout,
     /// Fatal boot failure: restart the engine (the shell re-enters `Booting`).
     RestartEngine,
-    /// An effect this build cannot send while its screen is a placeholder. The shell answers
-    /// the attempt with the terminal `Unsupported` error so the form never stays busy.
-    Unsupported {
-        attempt: Attempt,
-    },
 }

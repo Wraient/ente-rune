@@ -254,17 +254,6 @@ fn drain_auth_requests(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 ente_feature_auth::AuthRequest::OpenBrowser { url } => {
                     open_browser(tx, &url);
                 }
-                ente_feature_auth::AuthRequest::Unsupported { attempt } => {
-                    dispatch_and_run(
-                        &mut s.auth,
-                        vec![AuthEvent::EngineError {
-                            attempt: Some(attempt),
-                            error: AuthError::new(AuthErrorKind::Unsupported),
-                        }],
-                        tx,
-                    );
-                    changed = true;
-                }
                 request => {
                     let answers = match s.engine() {
                         Some(engine) => auth_link::send(engine, request),
@@ -370,11 +359,10 @@ fn no_engine_answer(request: &ente_feature_auth::AuthRequest) -> Vec<AuthEvent> 
         // Fixture mode cannot log out: no command was admitted, so keep the session return
         // path instead of claiming cleanup failed.
         AuthRequest::Logout => vec![AuthEvent::LogoutNotAdmitted],
-        // reason: the resend timer, engine restart and unsupported settlement are shell-owned.
-        AuthRequest::ArmResendCooldown { .. }
-        | AuthRequest::DisarmResendCooldown
-        | AuthRequest::RestartEngine
-        | AuthRequest::Unsupported { .. } => Vec::new(),
+        // reason: the resend timer and engine restart are shell-owned.
+        AuthRequest::ArmResendCooldown { .. } | AuthRequest::DisarmResendCooldown | AuthRequest::RestartEngine => {
+            Vec::new()
+        }
     }
 }
 

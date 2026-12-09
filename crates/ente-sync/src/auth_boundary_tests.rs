@@ -300,10 +300,9 @@ async fn zero_and_replayed_tickets_each_receive_a_typed_refusal() -> Result<()> 
                 ticket: AuthTicket { generation: 1, attempt },
                 deadline: tokio::time::Instant::now() + Duration::from_secs(45),
                 // reason: the probe needs a command with no side effects and a
-                // deterministic terminal answer; account recovery executes for
-                // real since #99, so the still-unimplemented 2FA start stands
-                // in instead.
-                command: AuthCommand::StartTwoFactorRecovery,
+                // deterministic terminal answer; tagged logout is still the
+                // unimplemented command that answers `Unsupported`.
+                command: AuthCommand::Logout,
             })
             .await?;
         if attempt == 1 && !runner.auth_tasks.is_empty() {
@@ -478,9 +477,9 @@ async fn busy_refusal_consumes_identity_without_retiring_active_work() -> Result
     let request = |attempt| Command::Auth {
         ticket: AuthTicket { generation: 1, attempt },
         deadline: tokio::time::Instant::now() + Duration::from_secs(45),
-        // reason: same probe rationale as above — 2FA recovery still answers
+        // reason: same probe rationale as above — tagged logout still answers
         // `Unsupported` with no side effects.
-        command: AuthCommand::StartTwoFactorRecovery,
+        command: AuthCommand::Logout,
     };
     runner.command(request(2)).await?;
     assert!(matches!(

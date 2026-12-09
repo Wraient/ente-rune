@@ -26,6 +26,12 @@ impl std::ops::Deref for PasskeyUrl {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TwoFactorType {
+    Totp,
+    Passkey,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthState {
     SignedOut,
@@ -35,6 +41,11 @@ pub enum AuthState {
     SecondFactor {
         totp: bool,
         passkey_url: Option<PasskeyUrl>,
+    },
+    /// `GET /users/two-factor/recover` answered: the flow holds the envelope the
+    /// recovery key decrypts (`web/packages/accounts/pages/two-factor/recover.tsx:64-90`).
+    TwoFactorRecoveryReady {
+        kind: TwoFactorType,
     },
     SignedIn {
         user_id: i64,
@@ -92,6 +103,7 @@ pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffec
             | AuthState::EmailCode
             | AuthState::Password
             | AuthState::SecondFactor { .. }
+            | AuthState::TwoFactorRecoveryReady { .. }
             | AuthState::AccountRecoveryReady => (AuthState::Busy, Some(AuthEffect::Start)),
             AuthState::Busy | AuthState::SignedIn { .. } | AuthState::SignOutFailed => (state.clone(), None),
         },
@@ -105,6 +117,7 @@ pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffec
             | AuthState::Busy
             | AuthState::EmailCode
             | AuthState::SecondFactor { .. }
+            | AuthState::TwoFactorRecoveryReady { .. }
             | AuthState::SignedIn { .. }
             | AuthState::SignOutFailed => (state.clone(), None),
         },
@@ -114,6 +127,7 @@ pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffec
             | AuthState::Busy
             | AuthState::Password
             | AuthState::SecondFactor { .. }
+            | AuthState::TwoFactorRecoveryReady { .. }
             | AuthState::SignedIn { .. }
             | AuthState::SignOutFailed
             | AuthState::AccountRecoveryReady => (state.clone(), None),
@@ -125,6 +139,7 @@ pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffec
             | AuthState::EmailCode
             | AuthState::Password
             | AuthState::SecondFactor { .. }
+            | AuthState::TwoFactorRecoveryReady { .. }
             | AuthState::SignedIn { .. }
             | AuthState::SignOutFailed
             | AuthState::AccountRecoveryReady => (state.clone(), None),
@@ -138,6 +153,7 @@ pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffec
             | AuthState::EmailCode
             | AuthState::Password
             | AuthState::SecondFactor { passkey_url: None, .. }
+            | AuthState::TwoFactorRecoveryReady { .. }
             | AuthState::SignedIn { .. }
             | AuthState::SignOutFailed
             | AuthState::AccountRecoveryReady => (state.clone(), None),
@@ -148,6 +164,7 @@ pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffec
             | AuthState::Busy
             | AuthState::Password
             | AuthState::SecondFactor { .. }
+            | AuthState::TwoFactorRecoveryReady { .. }
             | AuthState::SignedIn { .. }
             | AuthState::SignOutFailed
             | AuthState::AccountRecoveryReady => (state.clone(), None),
@@ -157,6 +174,7 @@ pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffec
             | AuthState::EmailCode
             | AuthState::Password
             | AuthState::SecondFactor { .. }
+            | AuthState::TwoFactorRecoveryReady { .. }
             | AuthState::SignedIn { .. }
             | AuthState::AccountRecoveryReady => (AuthState::Busy, Some(AuthEffect::Auxiliary)),
             AuthState::Busy | AuthState::SignOutFailed => (state.clone(), None),
@@ -167,6 +185,7 @@ pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffec
             | AuthState::EmailCode
             | AuthState::Password
             | AuthState::SecondFactor { .. }
+            | AuthState::TwoFactorRecoveryReady { .. }
             | AuthState::SignedIn { .. }
             | AuthState::SignOutFailed
             | AuthState::AccountRecoveryReady => (state.clone(), None),
@@ -177,6 +196,7 @@ pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffec
             | AuthState::EmailCode
             | AuthState::Password
             | AuthState::SecondFactor { .. }
+            | AuthState::TwoFactorRecoveryReady { .. }
             | AuthState::SignedIn { .. }
             | AuthState::SignOutFailed
             | AuthState::AccountRecoveryReady => (state.clone(), None),
@@ -187,6 +207,7 @@ pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffec
             | AuthState::EmailCode
             | AuthState::Password
             | AuthState::SecondFactor { .. }
+            | AuthState::TwoFactorRecoveryReady { .. }
             | AuthState::SignedIn { .. }
             | AuthState::SignOutFailed
             | AuthState::AccountRecoveryReady => (AuthState::SignedOut, Some(AuthEffect::Logout)),
@@ -197,6 +218,7 @@ pub fn step(state: &AuthState, event: AuthEvent) -> (AuthState, Option<AuthEffec
             | AuthState::EmailCode
             | AuthState::Password
             | AuthState::SecondFactor { .. }
+            | AuthState::TwoFactorRecoveryReady { .. }
             | AuthState::SignedIn { .. }
             | AuthState::SignOutFailed
             | AuthState::AccountRecoveryReady => (AuthState::SignOutFailed, None),

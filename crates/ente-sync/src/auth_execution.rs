@@ -1,5 +1,9 @@
 //! Attempt-scoped auth arbitration. See `docs/design/auth-execution.md`.
-use crate::{CredentialStorage, auth::AuthState, session::Client};
+use crate::{
+    CredentialStorage,
+    auth::{AuthState, TwoFactorType},
+    session::Client,
+};
 use ente_accounts::login::LoginFlow;
 use std::{future::Future, pin::Pin, sync::Arc};
 use tokio::{sync::Mutex, time::Instant};
@@ -22,7 +26,7 @@ pub enum AuthCommand {
     PollPasskey,
     PasskeyDeepLink(Zeroizing<String>),
     StartAccountRecovery,
-    StartTwoFactorRecovery,
+    StartTwoFactorRecovery(TwoFactorType),
     Recovery(Zeroizing<String>),
     /// Tagged logout and its tombstone report land in the next independent slice.
     Logout,
@@ -40,7 +44,7 @@ impl AuthCommand {
             Self::Resend
             | Self::PollPasskey
             | Self::StartAccountRecovery
-            | Self::StartTwoFactorRecovery
+            | Self::StartTwoFactorRecovery(_)
             | Self::Logout => 0,
         }
     }
@@ -71,6 +75,9 @@ pub enum AuthFailureKind {
     /// surfaces as the field error (`recover.tsx:60-78`); the form stays for a
     /// retry (`docs/design/auth.md` §3.4).
     IncorrectRecoveryKey,
+    /// `TwoFactorRecoveryNotConfigured` (`client.rs:471`): the factor has no
+    /// recovery secret, so the contact-support dialog opens instead of a form.
+    TwoFactorRecoveryNotConfigured,
     Network,
     /// Valid credentials, but `Fence::commit` could not store the session (restart-only).
     SaveFailed,
