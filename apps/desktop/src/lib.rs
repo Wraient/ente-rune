@@ -40,6 +40,10 @@ mod sidebar_tests;
 #[cfg(test)]
 mod sign_out_screen_tests;
 mod startup;
+mod upload_scenes;
+mod upload_shell;
+#[cfg(test)]
+mod upload_shell_tests;
 #[cfg(test)]
 mod viewer_fullscreen_tests;
 mod viewer_host;
@@ -79,6 +83,7 @@ use ente_feature_gallery::calendar_clock::{self, MidnightEffect, MidnightEvent, 
 use ente_feature_gallery::dates::Calendar;
 use ente_feature_gallery::machine::GalleryEvent;
 use ente_feature_gallery::scrubber::Overlays;
+use ente_feature_upload::{UploadPanel, UploadUiEffect};
 #[cfg(test)]
 use ente_sync::Config;
 use ente_sync::EngineHandle;
@@ -169,6 +174,14 @@ pub struct State {
     pub gallery: Gallery,
     /// The Albums overview machine and its paged query/cover services.
     pub albums: Albums,
+    /// The upload panel: the session machine and its effect outbox; the shell
+    /// feeds it picker and drop events (`upload_shell`).
+    pub upload: UploadPanel,
+    /// Effects the upload machine produced that the engine link (slice U4,
+    /// `upload_link.rs`) has not run yet.
+    pub(crate) upload_effects: Vec<UploadUiEffect>,
+    /// A file drag is over the window and the drop target accepts it.
+    pub(crate) upload_drop_over: bool,
     pub auth: LoginView,
     pub viewer: ente_feature_viewer::view::ViewerView,
     /// Whether the viewer screen is mounted (see [`ViewerMount`]).
@@ -260,6 +273,9 @@ impl State {
             section: Section::Photos,
             gallery,
             albums,
+            upload: UploadPanel::new(),
+            upload_effects: Vec::new(),
+            upload_drop_over: false,
             auth: LoginView::default(),
             viewer: ente_feature_viewer::view::ViewerView::default(),
             viewer_mount: ViewerMount::Hidden,
@@ -440,6 +456,12 @@ pub fn spec() -> AppSpec<State> {
             s.gallery = Gallery::fixture(0);
             s.midnight = MidnightState::Fixed;
         }),
+        // The window's file-drop hint; scenes can't hold a live OS drag, so the flag the
+        // drag hover sets (`upload_shell`) stands in.
+        ("upload-drop", |s| {
+            s.section = Section::Photos;
+            s.upload_drop_over = true;
+        }),
         ("gallery-loading", |s| {
             s.section = Section::Photos;
             // Deterministic skeleton: a fixture library forced into `Loading`, because the
@@ -477,6 +499,7 @@ pub fn spec() -> AppSpec<State> {
     ];
     scenes.extend(auth_scenes::scenes());
     scenes.extend(viewer_scenes::scenes());
+    scenes.extend(upload_scenes::scenes());
     AppSpec {
         scenes: Box::leak(scenes.into_boxed_slice()),
         setup: Some(|s, waker| {
@@ -597,7 +620,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
         // The gallery stays mounted under the viewer, inert, so its scroll position and mounted
         // rows survive (FileListWithViewer.tsx:218-262 keeps the list under the viewer).
-        return stack(main(s, cx, &p).inert()).child(viewer.pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)));
+        let root = stack(main(s, cx, &p).inert()).child(viewer.pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)));
+        return with_drop_hint(root, s, dark, &p);
     }
     if s.root() == Root::Auth {
         // The auth tree's own root carries the width; the main shell's `root` key
@@ -611,13 +635,43 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             px >= ente_ui::tokens::auth::space::TWO_COLUMN_MIN,
         );
     }
-    stack(main(s, cx, &p))
+    let mut root = with_drop_hint(stack(main(s, cx, &p)), s, dark, &p);
+    let window = cx.layout_with("root", |r| (r[2], r[3])).unwrap_or(space::WINDOW);
+    if let Some(panel) = upload_panel(s, &p, dark, window) {
+        root = root.child(panel);
+    }
+    root
+}
+
+/// The upload panel over the shell: `None` while idle (`UploadProgress.tsx:33-37` renders
+/// nothing when closed). The album list feeds U2b's choice surface; the albums machine has
+/// no shell mapping for it yet.
+fn upload_panel(s: &State, p: &Palette, dark: bool, window: (f32, f32)) -> Option<El> {
+    ente_feature_upload::view(&s.upload, &[], p, dark, |s: &mut State| &mut s.upload, window)
 }
 
 /// One parent for the shell with or without the viewer over it, so opening and closing the
 /// viewer keeps the shell's element identity (and the grid's rows and scroll offset).
+///
+/// It is also the window's upload drop target (`pages/gallery.tsx:56` wraps the whole shell
+/// in `FullScreenDropZone`): no inner element accepts files, so drops anywhere reach it.
 fn stack(main: El) -> El {
-    el().key("main-stack").w_full().h_full().child(main)
+    el().key("main-stack")
+        .w_full()
+        .h_full()
+        .on_drop_files(|s: &mut State, files, tx| upload_shell::dropped(s, files, tx))
+        .accepts_drag(|s: &State, _: &[std::path::PathBuf]| upload_shell::accepts_drop(s))
+        .on_drop_hover(|s: &mut State, over, _| s.upload_drop_over = over)
+        .child(main)
+}
+
+/// The drop hint paints over everything, including an open viewer.
+fn with_drop_hint(root: El, s: &State, dark: bool, p: &Palette) -> El {
+    if s.upload_drop_over {
+        root.child(upload_shell::drop_overlay(dark, p))
+    } else {
+        root
+    }
 }
 
 /// The signed-in shell: top bar, rail, sidebar and the content card.

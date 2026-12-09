@@ -123,6 +123,10 @@ pub(crate) fn app_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= crate::viewer_host::poll(s, now, tx);
     changed |= s.gallery.poll(now, tx);
     changed |= s.albums.poll();
+    // The panel's own view dispatches Close/Retry/Stop itself; collect its outbox, then let
+    // the upload engine link (slice U4) drain `upload_effects` and answer as EngineReply.
+    crate::upload_shell::collect_effects(s);
+    changed |= crate::upload_shell::link_tick(s, now, tx);
     // The album page is a follow-up slice; consume every press in order so none queue twice.
     while let Some(id) = s.albums.take_open_album() {
         log::info!("albums: opening album {id} is a later slice");

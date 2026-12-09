@@ -79,8 +79,7 @@ pub fn body(s: &State, p: &Palette, width: Width, window: (f32, f32), reduced: b
 }
 
 /// The top bar: toggle at the start, the wordmark centred on the window, Upload at the end.
-/// The toggle is the sidebar's trigger; Upload has no flow behind it yet
-/// (docs/parity/ledger.md) and does nothing when pressed.
+/// The toggle is the sidebar's trigger; Upload opens the file picker (`upload_shell`).
 pub fn top_bar(s: &State, p: &Palette, width: Width, mode: Mode) -> El {
     // Equal-growth sides from a zero basis keep the wordmark on the window's centre line
     // whatever their contents' widths, as the web's absolutely centred `EnteLogoBox` sits.
@@ -99,7 +98,7 @@ pub fn top_bar(s: &State, p: &Palette, width: Width, mode: Mode) -> El {
                 .label("ente")
                 .color(p.text),
         )
-        .child(side().justify_end().child(upload(p, width)));
+        .child(side().justify_end().child(upload(s, p, width)));
     // `PhotosNavigationShell.tsx:129-131`: leaving mobile closes the drawer. The top bar spans
     // the window, so its rect is the mode's source.
     bar.on_layout(|s: &mut State, r: [f32; 4]| sidebar::observe(s, Width::of(r[2])))
@@ -152,27 +151,42 @@ fn nav_toggle(s: &State, p: &Palette, mode: Mode) -> El {
     button
 }
 
-fn upload(p: &Palette, width: Width) -> El {
-    let glyph = icon(&icons::UPLOAD, space::HEADER_ICON).color(p.text);
-    if width == Width::Narrow {
-        return secondary_button(p, "upload", "Upload").child(glyph);
+fn upload(s: &State, p: &Palette, width: Width) -> El {
+    // `PhotosNavigationShell.tsx:469`: disabled while a session runs. A finished panel also
+    // holds the button until Close, which emits DismissSession (the machine ignores
+    // UploadRequested outside Idle).
+    let enabled = crate::upload_shell::button_enabled(&s.upload);
+    let ink = if enabled { p.text } else { p.text_faint };
+    let fill = if enabled { p.rail_button } else { p.fill_faint };
+    let glyph = icon(&icons::UPLOAD, space::HEADER_ICON).color(ink);
+    let button = (if width == Width::Narrow {
+        secondary_button(p, "upload", "Upload").child(glyph)
+    } else {
+        row()
+            .key("upload")
+            .role("button")
+            .label("Upload")
+            .focusable(true)
+            .min_w(space::UPLOAD_MIN_WIDTH)
+            .h(space::UPLOAD_HEIGHT)
+            .px(space::UPLOAD_PAD_X)
+            .gap(space::UPLOAD_GAP)
+            .items_center()
+            .justify_center()
+            .radius(radius::PILL)
+            .child(glyph)
+            .child(text("Upload").font(type_::BUTTON_SMALL).color(ink))
+    })
+    // MUI's disabled contained button (`palette.action.disabledBackground`/`disabled`).
+    .fill(fill)
+    .hover_fill(if enabled { p.rail_button_hover } else { p.fill_faint });
+    if enabled {
+        button.on_press_tx(|s: &mut State, tx: &mut Tx| {
+            crate::upload_shell::dispatch(s, ente_feature_upload::UploadUiEvent::UploadRequested, tx);
+        })
+    } else {
+        button.disabled(true)
     }
-    row()
-        .key("upload")
-        .role("button")
-        .label("Upload")
-        .focusable(true)
-        .min_w(space::UPLOAD_MIN_WIDTH)
-        .h(space::UPLOAD_HEIGHT)
-        .px(space::UPLOAD_PAD_X)
-        .gap(space::UPLOAD_GAP)
-        .items_center()
-        .justify_center()
-        .radius(radius::PILL)
-        .fill(p.rail_button)
-        .hover_fill(p.rail_button_hover)
-        .child(glyph)
-        .child(text("Upload").font(type_::BUTTON_SMALL).color(p.text))
 }
 
 /// The rail's destinations, top to bottom, before the gap that pushes Settings down. The
