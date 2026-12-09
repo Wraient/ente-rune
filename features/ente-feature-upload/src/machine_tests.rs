@@ -527,9 +527,3 @@ fn view_progress_panel_renders_all_phases() {
 fn stub_desktop_entry_points_drive_the_machine() {
     unimplemented!("slice U3: wire button, drop and picker into UploadUiEvent")
 }
-
-#[test]
-#[ignore = "slice U4 (shell link): effects drain to Command::Upload and replies map back"]
-fn stub_engine_link_sends_start_and_maps_replies() {
-    unimplemented!("slice U4: run UploadUiEffect against EngineHandle and feed UploadReply back")
-}

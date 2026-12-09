@@ -214,6 +214,10 @@ fn engine_event(s: &mut State, event: EngineEvent, now: f64, tx: &mut Tx) -> boo
         }
         return changed;
     }
+    if let EngineEvent::Upload(reply) = event {
+        changed |= crate::upload_link::on_reply(s, reply, tx);
+        return changed;
+    }
     let boot_event = match &event {
         EngineEvent::AuthChanged(_) => Some(BootEvent::Resumed),
         EngineEvent::Error {
