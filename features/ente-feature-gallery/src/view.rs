@@ -11,7 +11,7 @@ use std::borrow::Cow;
 
 use ente_ui::icons;
 use ente_ui::tokens::{Palette, Width, radius, space, type_};
-use rune::{Color, El, GrowthSpec, Icon, Key, KeyEvent, ScrollSpec, Shadow, col, el, icon, row, text};
+use rune::{Color, El, GrowthSpec, Icon, Key, KeyEvent, ScrollSpec, Shadow, Tx, col, el, icon, row, text};
 
 use crate::dates::memories;
 use crate::layout::{GAP, GROUP_SPACER, Row};
@@ -39,7 +39,11 @@ pub fn view<S: 'static>(
         // insert a sibling above the grid, not replace the root and remount the list (which
         // drops the held drag and resets the scroll offset; #67).
         Screen::Grid => {
-            let mut root = col().grow(1.0).min_h(0.0).w_full();
+            let mut root = col()
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .on_key_preview(selection_preview(lens_mut));
             if g.model.selection.is_selecting() {
                 root = root.child(selection_bar(g, p, lens_mut));
             }
@@ -50,6 +54,7 @@ pub fn view<S: 'static>(
                 .grow(1.0)
                 .min_h(0.0)
                 .w_full()
+                .on_key_preview(selection_preview(lens_mut))
                 .child(sync_warning(p, &why, lens_mut));
             if g.model.selection.is_selecting() {
                 root = root.child(selection_bar(g, p, lens_mut));
@@ -68,6 +73,28 @@ pub fn view<S: 'static>(
             message: why,
             retryable,
         } => failed_screen(p, &why, retryable, lens_mut),
+    }
+}
+
+/// Selection shortcuts preview (`use-selection-shortcuts.ts:62-68`): Escape
+/// clears, Ctrl/Cmd+A selects all. Mounted on the gallery root so it also
+/// fires while focus is on the selection bar (a sibling of the grid);
+/// preview runs before focus navigation, and a modal above the gallery
+/// (viewer, dialogs) blocks it.
+fn selection_preview<S: 'static>(
+    lens_mut: fn(&mut S) -> &mut Gallery,
+) -> impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static {
+    move |s: &mut S, ev: &KeyEvent, _tx| {
+        let gallery = lens_mut(s);
+        if ev.key == Key::Escape && gallery.model.selection.is_selecting() {
+            gallery.selection_event(SelectionEvent::ClearRequested);
+            true
+        } else if ev.is_command('a') {
+            gallery.selection_event(SelectionEvent::SelectAll);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -158,20 +185,6 @@ fn grid<S: 'static>(
         .grow(1.0)
         .min_h(0.0)
         .w_full()
-        // Preview so Escape clears before focus navigation or a tile's own keys
-        // see it; a modal above the gallery (viewer, dialogs) blocks preview.
-        .on_key_preview(move |s: &mut S, ev: &KeyEvent, _tx| {
-            let gallery = lens_mut(s);
-            if ev.key == Key::Escape && gallery.model.selection.is_selecting() {
-                gallery.selection_event(SelectionEvent::ClearRequested);
-                true
-            } else if ev.is_command('a') {
-                gallery.selection_event(SelectionEvent::SelectAll);
-                true
-            } else {
-                false
-            }
-        })
         .child(viewport)
         .children(scrubber_view::overlays::<S>(g, p, overlays))
 }
@@ -508,7 +521,7 @@ pub fn tile_key(id: i64) -> String {
 fn tile<S: 'static>(g: &Gallery, p: &Palette, item: Item, size: f32, lens_mut: fn(&mut S) -> &mut Gallery) -> El {
     let id = item.id;
     let selected = g.model.selection.contains(id);
-    // Official handleClick (FileList.tsx:1246): while selecting, a tile press
+    // Official handleClick (FileList.tsx:1189-1199): while selecting, a tile press
     // toggles (Shift ranges); otherwise it opens the viewer. The read of
     // `is_selecting` routes the press; the mutation goes through the machine.
     let mut t = el()
@@ -557,7 +570,7 @@ fn tile<S: 'static>(g: &Gallery, p: &Palette, item: Item, size: f32, lens_mut: f
     t.child(tile_checkbox::<S>(p, id, selected, lens_mut))
 }
 
-/// The tile checkbox: official `Check` (FileList.tsx:1334-1425) — a 31 pt hit
+/// The tile checkbox: official `Check` (FileList.tsx:1230-1235, style `:1324-1419`) — a 31 pt hit
 /// box at the top-left with a 19 pt circle inset 6 pt, invisible until the
 /// tile is hovered (opacity 0.5) or the file is selected (accent, opacity 1).
 /// `hover_group_pointer` on the tile + `group_opacity` here is the CSS

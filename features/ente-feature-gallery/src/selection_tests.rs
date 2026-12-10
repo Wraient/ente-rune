@@ -428,7 +428,7 @@ fn shift_press_over_a_fully_selected_range_deselects_it_and_clears_anchor() {
     press(&mut state, SelectionEvent::TilePressed { id: 12, shift: true }, &items);
     // Anchor is 12 now; range 12..10 is fully selected, so the whole
     // inclusive range deselects upstream (loop plus endpoint), emptying
-    // the selection (FileList.tsx:549-557).
+    // the selection (FileList.tsx:536-551).
     press(&mut state, SelectionEvent::TilePressed { id: 10, shift: true }, &items);
     assert_eq!(state, SelectionState::None);
     // Anchor cleared upstream: a further shift-press does nothing.
@@ -450,7 +450,7 @@ fn deselecting_the_anchor_by_plain_press_clears_it() {
     press(&mut state, SelectionEvent::TilePressed { id: 11, shift: false }, &items);
     assert_eq!(ids(&state), [10]);
     press(&mut state, SelectionEvent::TilePressed { id: 13, shift: true }, &items);
-    assert_eq!(ids(&state), [10], "no anchor, no range (FileList.tsx:536)");
+    assert_eq!(ids(&state), [10], "no anchor, no range (FileList.tsx:529-552)");
 }
 
 #[test]
@@ -541,6 +541,49 @@ fn items_changed_prunes_files_anchor_and_refreshes_owners() {
 }
 
 #[test]
+fn shift_range_over_30k_items_is_linear() {
+    // Regression pin for the O(k^2) range toggle (review Major): selecting a
+    // whole 30k library by one Shift-press must stay linear. The quadratic
+    // version rescanned the growing selection per file (~seconds at 30k);
+    // the budget below is coarse by design so CI timing cannot flake, while
+    // still failing clearly on the quadratic path.
+    let day = date(2026, 12, 1);
+    let items: Vec<Item> = (0..30_000)
+        .map(|i| Item {
+            id: 30_000 - i,
+            owner_id: 7,
+            creation_time: 30_000 - i,
+            day,
+            kind: FileKind::Image,
+        })
+        .collect();
+    let mut state = SelectionState::None;
+    press(
+        &mut state,
+        SelectionEvent::CheckboxPressed {
+            id: items[0].id,
+            shift: false,
+        },
+        &items,
+    );
+    let started = std::time::Instant::now();
+    press(
+        &mut state,
+        SelectionEvent::TilePressed {
+            id: items[29_999].id,
+            shift: true,
+        },
+        &items,
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(state.count(), 30_000);
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "30k range took {elapsed:?}"
+    );
+}
+
+#[test]
 fn unknown_ids_change_nothing() {
     let items = items();
     let mut state = SelectionState::None;
@@ -557,4 +600,45 @@ fn unknown_ids_change_nothing() {
     );
     selection_step(&mut state, SelectionEvent::TilePressed { id: 999, shift: true }, &items);
     assert_eq!(ids(&state), [10]);
+}
+
+#[test]
+fn escape_and_ctrl_a_work_while_the_action_bar_has_focus() {
+    // Regression pin (review Major): the shortcuts preview must live on the
+    // gallery root, not the grid, or keys die once focus moves to the bar.
+    let mut rt = runtime(init60);
+    settle(&mut rt);
+    let first = rt.state.model.items[0].id;
+    click(&mut rt, &format!("tile-select-{first}"));
+    assert_eq!(rt.state.model.selection.count(), 1);
+
+    // Focus the bar (Archive staged an intent, selection unchanged).
+    click(&mut rt, "gallery-selection-archive");
+    let _ = rt.state.take_selection_intents();
+    assert_eq!(rt.state.model.selection.count(), 1);
+
+    rt.key(KeyEvent {
+        key: Key::Command('a'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0);
+    assert_eq!(
+        rt.state.model.selection.count(),
+        rt.state.model.items.len(),
+        "Ctrl+A from bar focus selects all"
+    );
+
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0);
+    assert_eq!(
+        rt.state.model.selection,
+        SelectionState::None,
+        "Escape from bar focus clears"
+    );
 }

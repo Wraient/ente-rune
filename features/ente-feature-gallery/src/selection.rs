@@ -1,8 +1,9 @@
 //! Gallery multi-selection, matching Electron's `FileList` selection at rev 82415edd:
-//! hover checkbox (`FileList.tsx:1288,1334` `Check`), click-to-toggle while
-//! selecting (`FileList.tsx:1246-1253` `handleClick` with `selectOnClick`),
-//! Shift-click range select (`FileList.tsx:534-559` `handleRangeSelect`,
-//! anchor set by `utils/photoFrame/index.ts:7` `handleSelectCreator`),
+//! hover checkbox (`FileList.tsx:1230-1235` `Check`, style `:1324-1419`),
+//! click-to-toggle while selecting (`FileList.tsx:1189-1199` `handleClick`
+//! with `selectOnClick`), Shift-click range select (`FileList.tsx:529-552`
+//! `handleRangeSelect`, anchor set by `utils/photoFrame/index.ts:8`
+//! `handleSelectCreator`),
 //! per-day select-all checkbox (`FileList.tsx:477-499,749`), Escape clears
 //! (`gallery/media/use-selection-shortcuts.ts:62`), Ctrl/Cmd+A selects all
 //! (`use-selection-shortcuts.ts:63-68`).
@@ -14,7 +15,7 @@
 //! features never depend on each other (AGENTS.md tier rules), so the shell
 //! maps between them when T4 wires the machines together.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use jiff::civil::Date;
 
@@ -154,6 +155,24 @@ fn index_of(items: &[Item], id: i64) -> Option<usize> {
     items.iter().position(|item| item.id == id)
 }
 
+fn id_set(files: &[SelectionFile]) -> HashSet<i64> {
+    files.iter().map(|f| f.id).collect()
+}
+
+/// Rebuild `files` as the timeline-ordered members of `keep`. Bulk membership
+/// changes (range, day, reconcile) go through here so they cost O(n + k)
+/// instead of rescanning the growing selection per file.
+fn rebuild(files: &mut Vec<SelectionFile>, items: &[Item], keep: &HashSet<i64>) -> bool {
+    let next: Vec<SelectionFile> = items
+        .iter()
+        .filter(|item| keep.contains(&item.id))
+        .map(SelectionFile::from)
+        .collect();
+    let changed = next != *files;
+    *files = next;
+    changed
+}
+
 /// Insert in timeline order or remove `item`; true when membership changed.
 /// `index` maps id → timeline position, built once per event.
 fn set_membership(files: &mut Vec<SelectionFile>, index: &HashMap<i64, usize>, item: &Item, select: bool) -> bool {
@@ -217,15 +236,15 @@ fn range_toggle(
         return false;
     };
     let (lo, hi) = (from.min(to), from.max(to));
-    let fully = items[lo..=hi].iter().all(|item| files.iter().any(|f| f.id == item.id));
-    let select = !fully;
-    let mut changed = false;
-    for item in &items[lo..=hi] {
-        if item.id != target.id {
-            changed |= set_membership(files, index, item, select);
-        }
-    }
-    changed |= set_membership(files, index, target, select);
+    let selected = id_set(files);
+    let in_range: HashSet<i64> = items[lo..=hi].iter().map(|item| item.id).collect();
+    let select = !in_range.iter().all(|id| selected.contains(id));
+    let next: HashSet<i64> = if select {
+        selected.union(&in_range).copied().collect()
+    } else {
+        selected.difference(&in_range).copied().collect()
+    };
+    let changed = rebuild(files, items, &next);
     *anchor = select.then_some(target.id);
     changed
 }
@@ -313,16 +332,19 @@ pub fn step(state: &mut SelectionState, event: SelectionEvent, items: &[Item]) -
             }
         }
         (true, SelectionEvent::DayTogglePressed { day }) => {
-            let day_files = all_of_day(items, day);
-            let select = !day_files.iter().all(|f| files.iter().any(|g| g.id == f.id));
-            let index = index_map(items);
-            let mut changed = false;
-            for f in &day_files {
-                if let Some(item) = items.iter().find(|item| item.id == f.id) {
-                    changed |= set_membership(&mut files, &index, item, select);
-                }
-            }
-            if changed {
+            let selected = id_set(&files);
+            let day_ids: HashSet<i64> = items
+                .iter()
+                .filter(|item| item.day == day)
+                .map(|item| item.id)
+                .collect();
+            let select = !day_ids.iter().all(|id| selected.contains(id));
+            let next: HashSet<i64> = if select {
+                selected.union(&day_ids).copied().collect()
+            } else {
+                selected.difference(&day_ids).copied().collect()
+            };
+            if rebuild(&mut files, items, &next) {
                 fx.push(SelectionEffect::Rebuild);
             }
         }
@@ -346,9 +368,10 @@ pub fn step(state: &mut SelectionState, event: SelectionEvent, items: &[Item]) -
         }
         (true, SelectionEvent::ItemsChanged) => {
             let before = (files.len(), anchor);
+            let selected = id_set(&files);
             files = items
                 .iter()
-                .filter(|item| files.iter().any(|f| f.id == item.id))
+                .filter(|item| selected.contains(&item.id))
                 .map(SelectionFile::from)
                 .collect();
             if anchor.is_some_and(|a| index_of(items, a).is_none()) {
