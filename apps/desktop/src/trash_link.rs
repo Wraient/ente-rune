@@ -551,13 +551,20 @@ pub(crate) fn tick(s: &mut State) -> bool {
     }
     let (entered, mount) = mount_step(s.trash_link.entered, s.section);
     s.trash_link.entered = entered;
-    if let Some(screen) = mount {
+    // Without an engine (fixture scenes) no query can answer, so entry must not start
+    // a load: the scene's prebuilt screen stays exactly as staged.
+    if let Some(screen) = mount.filter(|_| s.engine().is_some()) {
         changed = true;
         match screen {
             PagedScreen::Trash => s.trash.push_view(TrashViewEvent::LoadRequested),
             PagedScreen::Archive => s.archive.push_view(ArchiveViewEvent::LoadRequested),
         }
     }
+    if s.engine().is_none() {
+        return changed;
+    }
+    // Live screens track the signed-in user and shell clock; fixture scenes keep their
+    // staged values, so now-relative labels stay stable for the golden baselines.
     let user = user_id(s);
     if let Some(user) = user {
         s.trash.user_id = user;
@@ -566,9 +573,6 @@ pub(crate) fn tick(s: &mut State) -> bool {
     let now = (s.now)().as_microsecond();
     s.trash.set_now(now);
     s.archive.set_now(now);
-    if s.engine().is_none() {
-        return changed;
-    }
     if let Some(user) = user {
         for intent in s.gallery.take_selection_intents() {
             let event = match intent {

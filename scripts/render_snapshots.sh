@@ -31,6 +31,13 @@ for theme in dark light; do
   snap "gallery-selection-none-$theme" --scene gallery-selection-none --theme "$theme"
   snap "gallery-selecting-$theme" --scene gallery-selecting --theme "$theme"
   snap "gallery-selection-day-$theme" --scene gallery-selection-day --theme "$theme"
+  # Trash/Archive screens (T4): every T2 fixture scene through the shell.
+  for trash_scene in trash trash-selected trash-confirm-empty trash-emptying trash-empty-failed \
+    trash-confirm-delete trash-restore trash-op-failed trash-loading trash-loading-more \
+    trash-failed trash-empty archive archive-selected archive-pending archive-loading \
+    archive-failed archive-empty; do
+    snap "$trash_scene-$theme" --scene "$trash_scene" --theme "$theme"
+  done
   # Upload session panels: the shell mounts U2's fixture panel over the gallery.
   for upload_scene in upload-uploading upload-confirm-stop upload-cancelling upload-done upload-done-retry; do
     snap "$upload_scene-$theme" --scene "$upload_scene" --theme "$theme"
