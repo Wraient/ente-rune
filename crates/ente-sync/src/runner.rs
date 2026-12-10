@@ -237,8 +237,9 @@ impl Runner {
         match command {
             Command::Query(request) => self.start_query(request),
             Command::Mutate(request) => {
-                for reply in crate::mutate::handle(&request) {
-                    self.events.push(Event::Mutate(reply));
+                let session = self.scheduler.session().cloned();
+                if crate::mutate::dispatch(&self.events, session, self.store.clone(), request).await {
+                    self.apply(EngineEvent::SyncRequested).await;
                 }
             }
             Command::Account(request) => crate::account::handle(&request),
@@ -794,3 +795,6 @@ mod tests;
 #[cfg(test)]
 #[path = "auth_runner_tests.rs"]
 mod auth_tests;
+#[cfg(test)]
+#[path = "mutate_tests.rs"]
+mod mutate_tests;
