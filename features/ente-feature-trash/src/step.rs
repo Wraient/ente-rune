@@ -334,19 +334,31 @@ pub fn step_trash_view(state: &mut TrashViewState, event: TrashViewEvent) -> Vec
                 total,
                 next_offset,
             } => {
-                *state = if a == attempt {
-                    S::Ready {
-                        page: TrashPageData {
-                            trash_cursor,
-                            items,
-                            total,
-                            next_offset,
-                            next_attempt,
-                        },
-                    }
-                } else {
-                    S::Loading { attempt, next_attempt }
+                if a != attempt {
+                    *state = S::Loading { attempt, next_attempt };
+                    return vec![];
+                }
+                let page = TrashPageData {
+                    trash_cursor,
+                    items,
+                    total,
+                    next_offset,
+                    next_attempt,
                 };
+                // An empty first page with a continuation is not an empty trash: the
+                // producer skips unreadable rows (`crates/ente-sync/src/query.rs:608`
+                // in `trash()`), so every scanned row can miss while more remain.
+                // Auto-request the next page instead of stranding the user on the
+                // empty state; a continuation that does not advance the offset
+                // (`off == 0` here) falls through to Ready so a producer that makes
+                // no progress cannot spin loads forever.
+                if page.items.is_empty()
+                    && let Some(off) = page.next_offset
+                    && off != 0
+                {
+                    return start_loading_more(state, page, off, |page| S::Ready { page });
+                }
+                *state = S::Ready { page };
                 vec![]
             }
             E::PageFailed { attempt: a } => {
@@ -412,16 +424,25 @@ pub fn step_trash_view(state: &mut TrashViewState, event: TrashViewEvent) -> Vec
                 total,
                 next_offset,
             } => {
-                if a == attempt {
-                    let mut page = page;
-                    page.trash_cursor = trash_cursor;
-                    page.items.extend(more);
-                    page.total = total;
-                    page.next_offset = next_offset;
-                    *state = S::Ready { page };
-                } else {
+                if a != attempt {
                     *state = S::LoadingMore { page, offset, attempt };
+                    return vec![];
                 }
+                let mut page = page;
+                page.trash_cursor = trash_cursor;
+                page.items.extend(more);
+                page.total = total;
+                page.next_offset = next_offset;
+                // Still nothing readable and a continuation waits: keep paging in
+                // this step (see the Loading arm), unless the offset did not
+                // advance past the page just loaded, which would spin forever.
+                if page.items.is_empty()
+                    && let Some(off) = page.next_offset
+                    && off != offset
+                {
+                    return start_loading_more(state, page, off, |page| S::Ready { page });
+                }
+                *state = S::Ready { page };
                 vec![]
             }
             E::PageFailed { attempt: a } => {

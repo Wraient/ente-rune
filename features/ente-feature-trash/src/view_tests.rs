@@ -145,6 +145,111 @@ fn thumbs_drop_ids_that_leave_the_list() {
 }
 
 #[test]
+fn empty_continuation_page_keeps_the_skeleton_not_the_empty_state() {
+    // First page empty with a continuation: the step auto-loads the next page, and
+    // the viewport keeps the skeleton while nothing readable has arrived yet. The
+    // screen is driven inside the harness init, so the first frame commits it.
+    let spec = AppSpec::new(
+        "Trash Test",
+        space::WINDOW,
+        || {
+            let mut screen = TrashScreen::new(USER_ID, NOW_MICROS);
+            screen.resized(1170.0);
+            let first = match screen.update_view(TrashViewEvent::LoadRequested).as_slice() {
+                [crate::machine::TrashViewEffect::LoadTrashPage { attempt, .. }] => *attempt,
+                other => panic!("first load must emit one page load, got {other:?}"),
+            };
+            let effects = screen.update_view(TrashViewEvent::PageLoaded {
+                attempt: first,
+                trash_cursor: 4242,
+                items: vec![],
+                total: 9,
+                next_offset: Some(40),
+            });
+            assert_eq!(
+                effects,
+                vec![crate::machine::TrashViewEffect::LoadTrashPage {
+                    attempt: first + 1,
+                    offset: 40
+                }],
+                "the empty continuation page must request the next page at once"
+            );
+            TrashHarness { screen }
+        },
+        |h, cx| {
+            let p = Palette::for_dark(cx.system_dark());
+            trash_view(
+                &h.screen,
+                &p,
+                |h: &TrashHarness| &h.screen,
+                |h: &mut TrashHarness| &mut h.screen,
+            )
+        },
+    );
+    let mut rt = App::new(spec).headless_runtime(
+        space::WINDOW,
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(2.0 / 60.0);
+    assert!(matches!(
+        rt.state.screen.view,
+        crate::machine::TrashViewState::LoadingMore { .. }
+    ));
+    assert!(
+        rt.find("trash-loading").is_some(),
+        "settling empty page shows the skeleton"
+    );
+    assert!(
+        rt.find("trash-empty-state").is_none(),
+        "settling empty page is not the duck state"
+    );
+}
+
+#[test]
+fn thumbnail_admission_is_bounded_in_entries_and_bytes() {
+    use crate::widgets::{THUMB_MAX_BYTES, THUMB_MAX_ENTRIES};
+
+    fn px(width: u32, height: u32) -> rune::Pixels {
+        let pixels = rune::Pixels::new();
+        pixels.set(width, height, vec![0u8; (width * height * 4) as usize]);
+        pixels
+    }
+
+    // Entry bound: tiny decodes still stop at the cap, oldest evicted first.
+    let mut screen = TrashScreen::new(USER_ID, NOW_MICROS);
+    for id in 1..=(THUMB_MAX_ENTRIES as i64 + 5) {
+        screen.set_thumb(id, px(1, 1));
+    }
+    assert_eq!(
+        screen.thumb_count(),
+        THUMB_MAX_ENTRIES,
+        "entries stop at the admission cap"
+    );
+
+    // Byte bound: fifty-million-byte budget admits twelve 4 MB decodes, not thirteen.
+    let mut screen = TrashScreen::new(USER_ID, NOW_MICROS);
+    for id in 1..=13 {
+        screen.set_thumb(id, px(1000, 1000));
+    }
+    assert!(
+        screen.thumb_bytes() <= THUMB_MAX_BYTES,
+        "decoded bytes {} exceed the budget {THUMB_MAX_BYTES}",
+        screen.thumb_bytes()
+    );
+    assert_eq!(screen.thumb_count(), 12, "the thirteenth decode evicts the oldest");
+
+    // A single decode over the whole budget is never retained.
+    screen.set_thumb(99, px(4000, 4000));
+    assert_eq!(screen.thumb_count(), 12, "an oversize decode is refused at admission");
+    assert!(screen.thumb_bytes() <= THUMB_MAX_BYTES);
+}
+
+#[test]
 fn rows_version_ignores_dialogs_and_selection() {
     let mut screen = fixture::trash_scene("trash");
     let version = screen.rows_version;

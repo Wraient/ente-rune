@@ -7,9 +7,11 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::{HashMap, HashSet, VecDeque};
+
 use ente_ui::icons;
 use ente_ui::tokens::{Palette, radius, space, type_};
-use rune::{Color, El, ScrollSpec, Tx, col, el, icon, row, text};
+use rune::{Color, El, Pixels, ScrollSpec, Tx, col, el, icon, row, text};
 
 use crate::machine::{ConfirmKind, FileOpsEvent, FileOpsState, SelectionFile};
 use crate::view::{Destination, PageView, Screen};
@@ -21,6 +23,79 @@ pub(crate) fn selection_count(selection: &[SelectionFile], user_id: i64) -> Stri
         format!("{} selected", selection.len())
     } else {
         format!("{} selected ({owned} yours)", selection.len())
+    }
+}
+
+/// Decoded-byte admission bound for screen thumbnails: the shared active pixel budget
+/// (PLAN D6, [`ente_media::ACTIVE_BYTES`]). The gallery cache is a feature-local
+/// working set this feature must not depend on, so the screen enforces the same budget here.
+/// Each entry costs `width × height × 4` decoded bytes (`Pixels::size`).
+pub(crate) const THUMB_MAX_BYTES: usize = ente_media::ACTIVE_BYTES;
+
+/// Entry admission bound beside [`THUMB_MAX_BYTES`]: at most this many tiles stay decoded,
+/// however small each decode is.
+pub(crate) const THUMB_MAX_ENTRIES: usize = 512;
+
+/// Screen-local decoded thumbnails. Every insertion is admitted against both caps and the
+/// oldest admissions are evicted first, so paging through a long list never retains every
+/// decoded frame it passed. Visible tiles keep full-quality pixels; eviction only drops
+/// handles, and the host re-binds a tile when it mounts again. [`ThumbCache::prune`] removes
+/// ids that left the loaded list outright.
+#[derive(Default)]
+pub(crate) struct ThumbCache {
+    entries: HashMap<i64, (Pixels, usize)>,
+    order: VecDeque<i64>,
+    bytes: usize,
+}
+
+impl ThumbCache {
+    /// Admits one decoded thumbnail, evicting oldest-first until both caps hold. A single
+    /// decode larger than the byte budget is never retained.
+    pub(crate) fn insert(&mut self, id: i64, pixels: Pixels) {
+        let (width, height) = pixels.size();
+        let bytes = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+        if bytes > THUMB_MAX_BYTES {
+            return;
+        }
+        if let Some((_, replaced)) = self.entries.remove(&id) {
+            self.bytes -= replaced;
+            self.order.retain(|&queued| queued != id);
+        }
+        self.entries.insert(id, (pixels, bytes));
+        self.order.push_back(id);
+        self.bytes += bytes;
+        while self.entries.len() > THUMB_MAX_ENTRIES || self.bytes > THUMB_MAX_BYTES {
+            let Some(oldest) = self.order.pop_front() else { break };
+            if let Some((_, evicted)) = self.entries.remove(&oldest) {
+                self.bytes -= evicted;
+            }
+        }
+    }
+
+    pub(crate) fn get(&self, id: i64) -> Option<&Pixels> {
+        self.entries.get(&id).map(|(pixels, _)| pixels)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Drops ids outside `live` (restore, delete, unarchive, refresh) and frees their bytes.
+    pub(crate) fn prune(&mut self, live: &HashSet<i64>) {
+        let mut dropped = 0usize;
+        self.entries.retain(|id, (_, bytes)| {
+            let keep = live.contains(id);
+            if !keep {
+                dropped += *bytes;
+            }
+            keep
+        });
+        self.bytes -= dropped;
+        self.order.retain(|id| self.entries.contains_key(id));
     }
 }
 

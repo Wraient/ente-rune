@@ -13,7 +13,7 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ops::Range;
 
 use ente_sync::{FileKind as SyncFileKind, TrashItem};
@@ -26,8 +26,8 @@ use crate::machine::{FileOpsEffect, FileOpsEvent, FileOpsState, SelectionFile, T
 use crate::machine::{TrashViewEvent, TrashViewState};
 use crate::step::{step_file_ops, step_trash_view};
 use crate::widgets::{
-    ScreenAction, action_button, archive_actions, empty_button, empty_confirm_dialog, empty_state, ops_dialog,
-    selection_count,
+    ScreenAction, ThumbCache, action_button, archive_actions, empty_button, empty_confirm_dialog, empty_state,
+    ops_dialog, selection_count,
 };
 use crate::widgets::{skeleton_grid, trash_actions};
 
@@ -50,10 +50,9 @@ pub fn tile_row(tile: f32) -> f32 {
     tile + 4.0
 }
 
-/// Tile overlay label for a trashed file's `delete_by` (epoch microseconds), formatted like
-/// `formattedDateRelative` (`i18n-date.ts:65`): the largest unit the elapsed time strictly
-/// exceeds, rounded like official `Math.round(elapsed / size)`, so 29.6 days out reads
-/// `in 30 days` and exactly 24 hours reads `in 24 hours`. `now_micros` is the viewer's clock.
+/// Tile overlay for a trashed file's `delete_by` (epoch microseconds), like
+/// `formattedDateRelative` (`i18n-date.ts:65`): largest unit strictly exceeded, rounded as
+/// official `Math.round(elapsed / size)`; `now_micros` is the viewer's clock.
 pub fn days_left_label(delete_by: i64, now_micros: i64) -> String {
     const UNITS: &[(&str, &str, i64)] = &[
         ("year", "years", 365 * 24 * 60 * 60 * 1000),
@@ -135,6 +134,10 @@ pub trait PageView: 'static {
     /// Row-cache fingerprint: item count, keyed total and continuation.
     fn page_print(&self) -> (usize, u64, Option<usize>);
     fn first_loading(&self) -> bool;
+    /// Loading more with nothing readable yet: keep the skeleton, not the empty state.
+    fn settling_empty(&self) -> bool {
+        false
+    }
     /// `LoadMoreRequested` when a continuation waits, else `None`.
     fn more_event(&self) -> Option<Self::Event>;
     /// `RetryRequested` when failed, else `None`; the banner shows only then.
@@ -183,6 +186,9 @@ impl PageView for TrashViewState {
     }
     fn first_loading(&self) -> bool {
         matches!(self, Self::Loading { .. })
+    }
+    fn settling_empty(&self) -> bool {
+        matches!(self, Self::LoadingMore { page, .. } if page.items.is_empty())
     }
     fn more_event(&self) -> Option<Self::Event> {
         match self {
@@ -247,7 +253,7 @@ pub struct Screen<V: PageView> {
     pub user_id: i64,
     pub now_micros: i64,
     pub destinations: Vec<Destination>,
-    thumbs: HashMap<i64, Pixels>,
+    thumbs: ThumbCache,
     grid_width: f32,
     pub(crate) rows_version: u64,
     rows_print: (usize, u64, Option<usize>, usize),
@@ -266,8 +272,7 @@ pub type ArchiveScreen = Screen<ArchiveViewState>;
 pub const VIEWPORT_TRASH: &str = "trash-viewport";
 pub const VIEWPORT_ARCHIVE: &str = "archive-viewport";
 
-/// The Trash screen: title header (Empty trash while non-empty), the trashed-file grid, the
-/// selection bar, and the file-ops and empty-trash dialogs.
+/// The Trash screen: Empty-trash header, trashed-file grid, selection bar, dialogs.
 pub fn trash_view<S: 'static>(
     s: &TrashScreen,
     p: &Palette,
@@ -390,9 +395,8 @@ fn header<S: 'static, V: PageView>(
             );
         }
         header = header.child(el().grow(1.0));
-        // The button stays mounted while trash is non-empty, disabled through busy, failed
-        // and confirm states: its dialog opens over the unchanged header, so the list below
-        // never reflows (#163). Presses outside Ready are step no-ops. Archive never offers it.
+        // Stays mounted while non-empty, disabled through busy/failed/confirm: the dialog
+        // opens over the unchanged header, so the list never reflows (#163). Archive never offers it.
         if V::OFFERS_EMPTY_TRASH && s.view.total() > 0 {
             let inert = busy || s.view.error().is_some() || s.view.confirming_empty();
             header = header.child(empty_button(prefix, inert, *p, lens_mut));
@@ -453,8 +457,7 @@ fn header<S: 'static, V: PageView>(
     }
 }
 
-/// The scroll viewport is always mounted under this key; loading, empty and error bodies swap
-/// inside it so the scroll anchor survives state changes (#159/#163).
+/// Always mounted under this key; loading/empty/error bodies swap inside it (#159/#163).
 fn viewport<S: 'static, V: PageView>(
     s: &Screen<V>,
     prefix: &'static str,
@@ -465,7 +468,7 @@ fn viewport<S: 'static, V: PageView>(
 ) -> El {
     let inner = if !s.measured() {
         el()
-    } else if s.view.first_loading() {
+    } else if s.view.first_loading() || s.view.settling_empty() {
         skeleton_grid(prefix, s.columns(), s.tile(), p)
     } else if s.view.items().is_empty() {
         // A failed first load is an error, not an empty library: the banner above names the
@@ -643,7 +646,7 @@ impl<V: PageView> Screen<V> {
             user_id,
             now_micros,
             destinations: Vec::new(),
-            thumbs: HashMap::new(),
+            thumbs: ThumbCache::default(),
             grid_width: 0.0,
             rows_version: 0,
             rows_print: (0, 0, None, 0),
@@ -657,9 +660,8 @@ impl<V: PageView> Screen<V> {
     }
 
     /// Drives the real page step; the row-cache version follows page changes only, so dialogs
-    /// and selection never remount the list (#159/#163). Thumbnails that no longer belong to
-    /// the listed items are dropped here, so the map holds at most one fixed-size entry per
-    /// listed item (the host re-binds thumbs after each page it answers).
+    /// and selection never remount the list (#159/#163). Thumbnails outside the listed items
+    /// are dropped here; admission itself is bounded (see `ThumbCache` in widgets).
     pub fn update_view(&mut self, event: V::Event) -> Vec<V::Effect> {
         let effects = V::update(&mut self.view, event);
         let (len, total, next) = self.view.page_print();
@@ -774,20 +776,24 @@ impl<V: PageView> Screen<V> {
         self.thumbs.insert(id, pixels);
     }
 
-    /// How many thumbnail handles the screen currently holds (at most one per listed item).
+    /// How many thumbnail handles the screen currently holds (bounded by admission).
     pub fn thumb_count(&self) -> usize {
         self.thumbs.len()
     }
 
-    /// Drops thumbnails whose items left the list (restore, delete, unarchive, refresh), so
-    /// the map stays bounded by the listed items. Runs at the end of every [`Self::update_view`];
-    /// hosts that bind thumbs themselves call it after pruning item lists too.
+    /// Decoded bytes currently retained; admission caps keep this bounded.
+    pub fn thumb_bytes(&self) -> usize {
+        self.thumbs.bytes()
+    }
+
+    /// Drops thumbnails whose items left the list (restore, delete, unarchive, refresh).
+    /// Runs at the end of every [`Self::update_view`]; hosts binding thumbs themselves call it too.
     pub fn prune_thumbs(&mut self) {
         let live: HashSet<i64> = self.view.items().iter().map(V::Item::tile_id).collect();
-        self.thumbs.retain(|id, _| live.contains(id));
+        self.thumbs.prune(&live);
     }
 
     fn thumb(&self, id: i64) -> Option<&Pixels> {
-        self.thumbs.get(&id)
+        self.thumbs.get(id)
     }
 }

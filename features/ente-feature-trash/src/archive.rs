@@ -99,18 +99,29 @@ pub fn step_archive_view(state: &mut ArchiveViewState, event: ArchiveViewEvent) 
                 total,
                 next_offset,
             } => {
-                *state = if a == attempt {
-                    S::Ready {
-                        page: ArchivePageData {
-                            items,
-                            total,
-                            next_offset,
-                            next_attempt,
-                        },
-                    }
-                } else {
-                    S::Loading { attempt, next_attempt }
+                if a != attempt {
+                    *state = S::Loading { attempt, next_attempt };
+                    return vec![];
+                }
+                let page = ArchivePageData {
+                    items,
+                    total,
+                    next_offset,
+                    next_attempt,
                 };
+                // An empty first page with a continuation is not an empty archive:
+                // keyed `total` counts rows the page may skip as unreadable, like
+                // trash's producer (`crates/ente-sync/src/query.rs:608`). Keep
+                // paging in this step instead of stranding the user on the empty
+                // state; a continuation at the offset just loaded (0 here) makes
+                // no progress and falls through to Ready, so loads cannot spin.
+                if page.items.is_empty()
+                    && let Some(off) = page.next_offset
+                    && off != 0
+                {
+                    return start_archive_more(state, page, off, |page| S::Ready { page });
+                }
+                *state = S::Ready { page };
                 vec![]
             }
             E::PageFailed { attempt: a } => {
@@ -160,15 +171,24 @@ pub fn step_archive_view(state: &mut ArchiveViewState, event: ArchiveViewEvent) 
                 total,
                 next_offset,
             } => {
-                if a == attempt {
-                    let mut page = page;
-                    page.items.extend(more);
-                    page.total = total;
-                    page.next_offset = next_offset;
-                    *state = S::Ready { page };
-                } else {
+                if a != attempt {
                     *state = S::LoadingMore { page, offset, attempt };
+                    return vec![];
                 }
+                let mut page = page;
+                page.items.extend(more);
+                page.total = total;
+                page.next_offset = next_offset;
+                // Still nothing readable and a continuation waits: keep paging
+                // in this step (see the Loading arm), unless the offset did not
+                // advance past the page just loaded, which would spin forever.
+                if page.items.is_empty()
+                    && let Some(off) = page.next_offset
+                    && off != offset
+                {
+                    return start_archive_more(state, page, off, |page| S::Ready { page });
+                }
+                *state = S::Ready { page };
                 vec![]
             }
             E::PageFailed { attempt: a } => {
@@ -306,6 +326,9 @@ impl PageView for ArchiveViewState {
     }
     fn first_loading(&self) -> bool {
         matches!(self, Self::Loading { .. })
+    }
+    fn settling_empty(&self) -> bool {
+        matches!(self, Self::LoadingMore { page, .. } if page.items.is_empty())
     }
     fn more_event(&self) -> Option<Self::Event> {
         match self {
