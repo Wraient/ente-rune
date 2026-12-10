@@ -415,10 +415,15 @@ fn panel_body(s: &State, p: &Palette, narrow: bool) -> El {
                 .color(p.text_faint)
                 .wrap(),
         )
-        // Archive and Trash shortcuts, official order (AlbumsNavigation.tsx:171,176:
-        // archiveItems before trash). Screens land in T2/T4; presses stage
-        // navigation intents on the sidebar for the shell to drain.
-        .child(
+        .children(shortcuts(s, p))
+}
+
+/// Archive and Trash shortcuts for the Albums navigation (official order,
+/// AlbumsNavigation.tsx:171,176: archiveItems before trash). Screens land in
+/// T2/T4; presses stage navigation intents on the sidebar for the shell.
+fn shortcuts(s: &State, p: &Palette) -> Option<El> {
+    match s.section {
+        Section::Photos | Section::Albums => Some(
             col()
                 .key("sidebar-shortcuts")
                 .w_full()
@@ -430,7 +435,9 @@ fn panel_body(s: &State, p: &Palette, narrow: bool) -> El {
                     SidebarEvent::NavigateArchive,
                 ))
                 .child(nav_entry(p, "sidebar-trash", "Trash", SidebarEvent::NavigateTrash)),
-        )
+        ),
+        Section::Search | Section::Feed | Section::Links | Section::Map | Section::Settings => None,
+    }
 }
 
 /// One sidebar shortcut row: full-width press row in the panel's text style.
@@ -466,4 +473,40 @@ fn close_button(p: &Palette) -> El {
         .hover_fill(p.rail_button_hover)
         .on_press(|s: &mut State| dispatch(s, SidebarEvent::Dismiss))
         .child(icon(&CLOSE, 20.0).color(p.text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigate_events_stage_intents_and_close_the_narrow_drawer() {
+        let mut s = State::default();
+        dispatch(&mut s, SidebarEvent::NavigateTrash);
+        dispatch(&mut s, SidebarEvent::NavigateArchive);
+        assert_eq!(
+            s.sidebar.take_intents(),
+            [SidebarIntent::GoToTrash, SidebarIntent::GoToArchive]
+        );
+        assert!(s.sidebar.take_intents().is_empty(), "intents drain once");
+
+        // Wide panel: navigation leaves visibility untouched.
+        let mut wide = SidebarState::Wide { panel_open: true };
+        step(&mut wide, SidebarEvent::NavigateTrash);
+        assert_eq!(wide, SidebarState::Wide { panel_open: true });
+
+        // Narrow: choosing a destination closes the modal drawer, panel_open kept.
+        let mut narrow = SidebarState::Narrow {
+            drawer_open: true,
+            panel_open: true,
+        };
+        step(&mut narrow, SidebarEvent::NavigateArchive);
+        assert_eq!(
+            narrow,
+            SidebarState::Narrow {
+                drawer_open: false,
+                panel_open: true,
+            }
+        );
+    }
 }

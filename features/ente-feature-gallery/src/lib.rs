@@ -686,6 +686,9 @@ mod empty_tests;
 mod scrubber_probe_tests;
 #[cfg(test)]
 mod scrubber_tests;
+#[cfg(test)]
+#[path = "selection_tests.rs"]
+mod selection_tests;
 
 #[cfg(test)]
 mod thumb_saturation_tests;

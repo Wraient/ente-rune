@@ -28,6 +28,9 @@ for theme in dark light; do
   snap "sidebar-open-$theme" --scene sidebar-open --theme "$theme" --at 0.6
   snap "sidebar-drawer-open-$theme" --scene sidebar-drawer-open --size 800x700 --theme "$theme" --at 0.6
   snap "gallery-video-badges-$theme" --scene gallery-video-badges --theme "$theme"
+  snap "gallery-selection-none-$theme" --scene gallery-selection-none --theme "$theme"
+  snap "gallery-selecting-$theme" --scene gallery-selecting --theme "$theme"
+  snap "gallery-selection-day-$theme" --scene gallery-selection-day --theme "$theme"
   # Upload session panels: the shell mounts U2's fixture panel over the gallery.
   for upload_scene in upload-uploading upload-confirm-stop upload-cancelling upload-done upload-done-retry; do
     snap "$upload_scene-$theme" --scene "$upload_scene" --theme "$theme"
