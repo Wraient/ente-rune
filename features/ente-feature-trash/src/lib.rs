@@ -13,6 +13,10 @@ mod widgets;
 #[cfg(test)]
 mod machine_tests;
 #[cfg(test)]
+mod scene_dump_tests;
+#[cfg(test)]
+mod thumb_tests;
+#[cfg(test)]
 mod view_tests;
 
 pub use archive::{
