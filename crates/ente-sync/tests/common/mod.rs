@@ -131,9 +131,9 @@ fn read_request(stream: &mut std::net::TcpStream) -> Option<Recorded> {
             Ok(read) => buffer.extend_from_slice(&chunk[..read]),
         }
     };
-    let head = String::from_utf8_lossy(&buffer[..header_end]).to_lowercase();
-    let first = String::from_utf8_lossy(&buffer[..header_end]);
-    let first = first.lines().next()?.to_owned();
+    let header_text = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+    let head = header_text.to_lowercase();
+    let first = header_text.lines().next()?.to_owned();
     let mut parts = first.split_whitespace();
     let method = parts.next()?.to_owned();
     let path = parts.next()?.to_owned();
@@ -148,10 +148,13 @@ fn read_request(stream: &mut std::net::TcpStream) -> Option<Recorded> {
             Ok(read) => buffer.extend_from_slice(&chunk[..read]),
         }
     }
-    let content_md5 = head
-        .lines()
-        .find_map(|line| line.strip_prefix("content-md5:"))
-        .map(|value| value.trim().to_owned());
+    // Header names are case-insensitive; the value is recorded verbatim so a
+    // digest pin exercises its exact base64 (case included).
+    let content_md5 = header_text.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("content-md5")
+            .then(|| value.trim().to_owned())
+    });
     Some(Recorded {
         method,
         path,
