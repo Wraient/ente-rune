@@ -428,6 +428,15 @@ pub fn step_trash_view(state: &mut TrashViewState, event: TrashViewEvent) -> Vec
                     *state = S::LoadingMore { page, offset, attempt };
                     return vec![];
                 }
+                if trash_cursor != page.trash_cursor {
+                    // A sync landed between pages and the cursor moved: appending
+                    // would widen the Empty trash cutoff (`last_updated_at`, the
+                    // cursor page one was read under — `docs/design/trash-archive.md:102-104`)
+                    // to files trashed after page one that the user never saw.
+                    // Discard this continuation and restart the chain from page one.
+                    let next = page.next_attempt;
+                    return start_load(state, next, 0, || S::LoadingMore { page, offset, attempt });
+                }
                 let mut page = page;
                 page.trash_cursor = trash_cursor;
                 page.items.extend(more);

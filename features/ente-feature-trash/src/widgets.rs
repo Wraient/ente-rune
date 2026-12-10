@@ -170,10 +170,12 @@ pub(crate) fn action_button<S: 'static>(
 }
 
 /// The dialog's continue button: 104×44, radius 20, danger or accent fill with a light label
-/// (the sign-out dialog's danger button in `sign_out_screen.rs:179-206`).
+/// (the sign-out dialog's danger button in `sign_out_screen.rs:179-206`). Never autofocused:
+/// official `MiniDialog.tsx:105-120` passes `autoFocus={attributes.continue.autoFocus}` through
+/// and these confirms do not ask for it, so a keyboard double-Enter cannot fire a destructive
+/// action the user only just opened the dialog for.
 fn continue_button<S: 'static>(
     key: String,
-    focus_key: String,
     label: &str,
     danger: bool,
     p: Palette,
@@ -197,9 +199,6 @@ fn continue_button<S: 'static>(
                 .color(if danger { Color::WHITE } else { p.on_accent }),
         )
         .on_press(on_press)
-        .on_mount(move |_: &mut S, tx: &mut Tx| {
-            tx.focus(focus_key.clone(), true);
-        })
 }
 
 /// The centered MiniDialog-shaped panel over a dimmed backdrop: Esc and outside click dismiss
@@ -212,7 +211,6 @@ fn panel<S: 'static, E: Clone + 'static>(
     message: &str,
     dismiss_label: &str,
     dismiss_event: E,
-    confirm_key: String,
     confirm_label: &str,
     confirm_event: E,
     danger: bool,
@@ -263,7 +261,6 @@ fn panel<S: 'static, E: Clone + 'static>(
                         ))
                         .child(continue_button(
                             format!("{prefix}-{key}-confirm"),
-                            confirm_key,
                             confirm_label,
                             danger,
                             *p,
@@ -312,7 +309,6 @@ pub(crate) fn ops_dialog<S: 'static, V: crate::view::PageView>(
                 &message,
                 "Cancel",
                 FileOpsEvent::ConfirmDismissed,
-                "ops-confirm-confirm".to_owned(),
                 confirm,
                 FileOpsEvent::ConfirmAccepted,
                 true,
@@ -331,7 +327,6 @@ pub(crate) fn ops_dialog<S: 'static, V: crate::view::PageView>(
             "Something went wrong, please try again",
             "Cancel",
             FileOpsEvent::FailureDismissed,
-            "ops-failed-confirm".to_owned(),
             "Try again",
             FileOpsEvent::RetryRequested,
             false,
@@ -416,7 +411,6 @@ pub(crate) fn empty_confirm_dialog<S: 'static, V: PageView>(
         "These files will be permanently deleted from your Ente account.",
         "Cancel",
         dismissed,
-        format!("{prefix}-empty-confirm-confirm"),
         "Empty trash",
         confirmed,
         true,

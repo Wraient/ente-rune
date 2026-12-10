@@ -616,8 +616,8 @@ fn tile<S: 'static, V: PageView>(
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .px(6.0)
                 .py(6.0)
-                .justify_end()
-                .items_center()
+                .justify_center()
+                .items_end()
                 .clip_rounded(radius::TILE)
                 .linear_gradient(
                     std::f32::consts::PI,

@@ -617,6 +617,62 @@ fn trash_view_empty_page_with_continuation_auto_loads_the_next_page() {
 }
 
 #[test]
+fn trash_view_cursor_change_between_pages_restarts_from_page_one() {
+    // Page one was read under cursor 100; a sync moves the cursor to 200 before the
+    // continuation lands. Appending would widen the Empty trash cutoff to 200 and
+    // delete files trashed after page one that the user never saw
+    // (`docs/design/trash-archive.md:102-104`), so the chain restarts at page one.
+    let mut state = TrashViewState::Ready {
+        page: TrashPageData {
+            trash_cursor: 100,
+            items: vec![item(1)],
+            total: 2,
+            next_offset: Some(1),
+            next_attempt: 3,
+        },
+    };
+    let effects = step_trash_view(&mut state, TrashViewEvent::LoadMoreRequested);
+    assert_eq!(effects, vec![TrashViewEffect::LoadTrashPage { attempt: 3, offset: 1 }]);
+    let effects = step_trash_view(
+        &mut state,
+        TrashViewEvent::PageLoaded {
+            attempt: 3,
+            trash_cursor: 200,
+            items: vec![item(2)],
+            total: 3,
+            next_offset: None,
+        },
+    );
+    assert_eq!(
+        effects,
+        vec![TrashViewEffect::LoadTrashPage { attempt: 4, offset: 0 }],
+        "a moved cursor discards the continuation and reloads page one"
+    );
+    assert!(matches!(state, TrashViewState::Loading { attempt: 4, .. }));
+    let effects = step_trash_view(
+        &mut state,
+        TrashViewEvent::PageLoaded {
+            attempt: 4,
+            trash_cursor: 100,
+            items: vec![item(1)],
+            total: 2,
+            next_offset: None,
+        },
+    );
+    assert!(effects.is_empty());
+    step_trash_view(&mut state, TrashViewEvent::EmptyTrashRequested);
+    let effects = step_trash_view(&mut state, TrashViewEvent::EmptyConfirmed);
+    assert_eq!(
+        effects,
+        vec![TrashViewEffect::EmptyTrash {
+            attempt: 5,
+            last_updated_at: 100
+        }],
+        "Empty trash still posts the cursor the confirmed page was read under"
+    );
+}
+
+#[test]
 fn trash_view_empty_continuation_without_progress_settles_instead_of_spinning() {
     // A continuation at the offset just loaded (0 on the first page) cannot advance:
     // settle in Ready with no second load, rather than paging forever.
