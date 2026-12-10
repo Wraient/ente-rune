@@ -183,10 +183,7 @@ fn archive_ready_owned(specs: &[(i64, i64)]) -> ArchiveScreen {
         id: 21,
         name: "Camera".into(),
     }];
-    let items: Vec<StoreFile> = specs
-        .iter()
-        .map(|(id, owner)| archive_item(*id, *owner))
-        .collect();
+    let items: Vec<StoreFile> = specs.iter().map(|(id, owner)| archive_item(*id, *owner)).collect();
     load_archive(&mut screen, items.clone(), None);
     // Thumbs bind after the page lands: `update_view` drops thumbs whose items left the list.
     for item in &items {
@@ -321,13 +318,8 @@ pub fn archive_scene(name: &str) -> ArchiveScreen {
     match name {
         "archive" => archive_ready(&[1, 2, 3, 4, 5, 6, 7, 8]),
         "archive-selected" => {
-            let mut screen = archive_ready_owned(&[
-                (1, USER_ID),
-                (2, USER_ID),
-                (3, USER_ID),
-                (4, USER_ID),
-                (9, OTHER_ID),
-            ]);
+            let mut screen =
+                archive_ready_owned(&[(1, USER_ID), (2, USER_ID), (3, USER_ID), (4, USER_ID), (9, OTHER_ID)]);
             for id in [1, 3] {
                 screen.toggle_selection(SelectionFile { id, owner_id: USER_ID });
             }
