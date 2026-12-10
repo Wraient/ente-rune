@@ -469,7 +469,7 @@ pub(crate) fn expect_state_matches(expected: &serde_json::Value, actual: &serde_
         return false;
     };
     expected.iter().all(|(key, value)| {
-        if key == "gallery" || key == "upload" {
+        if key == "gallery" || key == "upload" || key == "trash" || key == "archive" {
             let (Some(want), Some(got)) = (value.as_object(), actual.get(key).and_then(|g| g.as_object())) else {
                 return false;
             };
@@ -557,6 +557,16 @@ pub(crate) fn validate_expect(expect: &serde_json::Value) -> Result<(), String> 
                         .ok_or("expect.state.upload must be an object".to_string())?;
                     if upload.is_empty() {
                         return Err("expect.state.upload must not be empty".to_string());
+                    }
+                }
+                for key in ["trash", "archive"] {
+                    if let Some(screen) = state.get(key) {
+                        let screen = screen
+                            .as_object()
+                            .ok_or_else(|| format!("expect.state.{key} must be an object"))?;
+                        if screen.is_empty() {
+                            return Err(format!("expect.state.{key} must not be empty"));
+                        }
                     }
                 }
             }
@@ -763,10 +773,17 @@ pub(crate) fn state_summary(rt: &rune::Runtime<State>) -> serde_json::Value {
     if let Some(retryable) = retryable {
         gallery_json["retryable"] = retryable.into();
     }
-    serde_json::json!({
+    let mut summary = serde_json::json!({
         "auth": auth, "root": root_name(&rt.state.root()), "gallery": gallery_json,
         "viewer": viewer_name(rt.state.viewer.state()), "upload": super::upload::summary(rt.state.upload.state()),
-    })
+    });
+    if let (Some(summary), Some(extra)) = (
+        summary.as_object_mut(),
+        crate::trash_link::state_json(&rt.state).as_object().cloned(),
+    ) {
+        summary.extend(extra);
+    }
+    summary
 }
 
 fn root_name(root: &Root) -> &'static str {

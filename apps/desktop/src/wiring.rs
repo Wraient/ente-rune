@@ -35,6 +35,7 @@ pub(crate) fn ready(s: &State) -> bool {
     let section_ready = match s.section {
         Section::Photos => s.gallery.settled(),
         Section::Albums => s.albums.settled(),
+        Section::Trash | Section::Archive => crate::trash_link::section_ready(s),
         _ => true,
     };
     (fixture_loading || s.root() == Root::Viewer || s.root() == Root::Auth || section_ready)
@@ -56,6 +57,7 @@ pub(crate) fn section_settled(s: &State) -> bool {
         Root::Main => match s.section {
             Section::Photos => s.gallery.settled(),
             Section::Albums => s.albums.settled(),
+            Section::Trash | Section::Archive => crate::trash_link::section_ready(s),
             Section::Search | Section::Feed | Section::Links | Section::Map | Section::Settings => true,
         },
         Root::Auth | Root::Viewer => true,
@@ -127,6 +129,7 @@ pub(crate) fn app_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // the upload engine link (slice U4) drain `upload_effects` and answer as EngineReply.
     crate::upload_shell::collect_effects(s);
     changed |= crate::upload_shell::link_tick(s, now, tx);
+    changed |= crate::trash_link::tick(s);
     // The album page is a follow-up slice; consume every press in order so none queue twice.
     while let Some(id) = s.albums.take_open_album() {
         log::info!("albums: opening album {id} is a later slice");
@@ -172,6 +175,7 @@ fn run_boot(s: &mut State, event: BootEvent, tx: &mut Tx) -> bool {
                 // Each consumer takes its own identity from the shared handle; answers echo it.
                 let albums_owner = handle.query_owner();
                 s.albums.link_engine(handle.clone(), albums_owner);
+                crate::trash_link::link_engine(s, handle.clone());
                 s.gallery.link_engine(handle);
                 changed = true;
             }
@@ -217,6 +221,32 @@ fn engine_event(s: &mut State, event: EngineEvent, now: f64, tx: &mut Tx) -> boo
     if let EngineEvent::Upload(reply) = event {
         changed |= crate::upload_link::on_reply(s, reply, tx);
         return changed;
+    }
+    // Trash/Archive link answers: mutation replies and its page queries. Foreign
+    // owners fall through to their own consumers below.
+    match &event {
+        EngineEvent::Mutate(reply) => {
+            changed |= crate::trash_link::on_mutate(s, *reply);
+            return changed;
+        }
+        EngineEvent::QueryAnswer {
+            owner,
+            ticket,
+            query,
+            result,
+        } => {
+            if let Some(answered) = crate::trash_link::on_query_answer(s, *owner, *ticket, *query, result.clone()) {
+                changed |= answered;
+                return changed;
+            }
+        }
+        EngineEvent::SyncDone(_) => {
+            changed |= crate::trash_link::on_sync_done(s);
+        }
+        EngineEvent::AuthChanged(ente_sync::auth::AuthState::SignedOut) => {
+            crate::trash_link::signed_out(s);
+        }
+        _ => {}
     }
     let boot_event = match &event {
         EngineEvent::AuthChanged(_) => Some(BootEvent::Resumed),

@@ -209,6 +209,7 @@ impl Driver {
         rt.update(|s, _| {
             s.gallery.link_engine(engine.handle());
             s.albums.link_engine(engine.handle(), engine.handle().query_owner());
+            crate::trash_link::link_engine(s, engine.handle());
         });
         let mut driver = Self {
             rt,

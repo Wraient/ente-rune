@@ -305,7 +305,7 @@ pub(crate) fn observe(s: &mut State, width: Width) {
 /// disabled, as the official button is (`PhotosNavigationShell.tsx:282`).
 pub(crate) fn has_navigation(section: Section) -> bool {
     match section {
-        Section::Photos | Section::Albums | Section::Links | Section::Map => true,
+        Section::Photos | Section::Albums | Section::Links | Section::Map | Section::Trash | Section::Archive => true,
         Section::Search | Section::Feed | Section::Settings => false,
     }
 }
@@ -320,6 +320,8 @@ fn panel_title(section: Section) -> &'static str {
         Section::Links => "Links",
         Section::Map => "Map",
         Section::Settings => "Settings",
+        Section::Trash => "Trash",
+        Section::Archive => "Archive",
     }
 }
 
@@ -436,7 +438,13 @@ fn shortcuts(s: &State, p: &Palette) -> Option<El> {
                 ))
                 .child(nav_entry(p, "sidebar-trash", "Trash", SidebarEvent::NavigateTrash)),
         ),
-        Section::Search | Section::Feed | Section::Links | Section::Map | Section::Settings => None,
+        Section::Search
+        | Section::Feed
+        | Section::Links
+        | Section::Map
+        | Section::Settings
+        | Section::Trash
+        | Section::Archive => None,
     }
 }
 

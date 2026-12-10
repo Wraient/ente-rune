@@ -40,6 +40,10 @@ mod sidebar_tests;
 #[cfg(test)]
 mod sign_out_screen_tests;
 mod startup;
+mod trash_dialog;
+mod trash_link;
+#[cfg(test)]
+mod trash_link_tests;
 mod upload_link;
 #[cfg(test)]
 mod upload_link_tests;
@@ -109,6 +113,8 @@ pub enum Section {
     Links,
     Map,
     Settings,
+    Trash,
+    Archive,
 }
 
 impl Section {
@@ -121,6 +127,8 @@ impl Section {
             Section::Links => "rail-links",
             Section::Map => "rail-map",
             Section::Settings => "rail-settings",
+            Section::Trash => "rail-trash",
+            Section::Archive => "rail-archive",
         }
     }
 
@@ -134,6 +142,8 @@ impl Section {
             Section::Links => "Links",
             Section::Map => "Map",
             Section::Settings => "Settings",
+            Section::Trash => "Trash",
+            Section::Archive => "Archive",
         }
     }
 
@@ -187,6 +197,12 @@ pub struct State {
     pub(crate) upload_drop_over: bool,
     pub auth: LoginView,
     pub viewer: ente_feature_viewer::view::ViewerView,
+    /// Trash/Archive screens and their engine link (`trash_link`); gallery-originated
+    /// file ops run on `gallery_ops` with dialogs from `trash_dialog`.
+    pub trash: ente_feature_trash::view::TrashScreen,
+    pub archive: ente_feature_trash::view::ArchiveScreen,
+    pub gallery_ops: ente_feature_trash::FileOpsState,
+    pub(crate) trash_link: trash_link::TrashLink,
     /// Whether the viewer screen is mounted (see [`ViewerMount`]).
     pub viewer_mount: ViewerMount,
     /// The viewer's pending wake.
@@ -279,6 +295,10 @@ impl State {
             upload: UploadPanel::new(),
             upload_effects: Vec::new(),
             upload_drop_over: false,
+            trash: ente_feature_trash::view::TrashScreen::new(0, 0),
+            archive: ente_feature_trash::view::ArchiveScreen::new(0, 0),
+            gallery_ops: ente_feature_trash::FileOpsState::default(),
+            trash_link: trash_link::TrashLink::default(),
             auth: LoginView::default(),
             viewer: ente_feature_viewer::view::ViewerView::default(),
             viewer_mount: ViewerMount::Hidden,
@@ -373,6 +393,14 @@ pub(crate) fn auth_esc(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if s.root() == Root::Auth {
         return ente_feature_auth::screen::esc_unfocused(&mut s.auth, ev, tx);
+    }
+    // Unfocused Escape on the gallery clears its selection (G1 deferred this shell
+    // route; `use-selection-shortcuts.ts:62` at `82415edd`). Focused Escape already
+    // cleared it through the gallery view's key preview.
+    if s.section == Section::Photos && ev.key == rune::Key::Escape && s.gallery.model.selection.is_selecting() {
+        return s
+            .gallery
+            .selection_event(ente_feature_gallery::selection::SelectionEvent::ClearRequested);
     }
     false
 }
@@ -520,6 +548,7 @@ pub fn spec() -> AppSpec<State> {
             s.auth = LoginView::new(AuthState::Email(EmailField::empty()));
         }),
     ];
+    scenes.extend(trash_link::scenes());
     scenes.extend(auth_scenes::scenes());
     scenes.extend(viewer_scenes::scenes());
     scenes.extend(upload_scenes::scenes());
@@ -663,6 +692,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(panel) = upload_panel(s, &p, dark, window) {
         root = root.child(panel);
     }
+    if s.section == Section::Photos
+        && let Some(dialog) = trash_dialog::gallery_ops_dialog(s, &p)
+    {
+        root = root.child(dialog);
+    }
     root
 }
 
@@ -733,6 +767,15 @@ fn card(s: &State, p: &Palette, width: Width) -> El {
             |s: &State| &s.albums,
             |s: &mut State| &mut s.albums,
             width,
+        ),
+        Section::Trash => {
+            ente_feature_trash::view::trash_view(&s.trash, p, |s: &State| &s.trash, |s: &mut State| &mut s.trash)
+        }
+        Section::Archive => ente_feature_trash::view::archive_view(
+            &s.archive,
+            p,
+            |s: &State| &s.archive,
+            |s: &mut State| &mut s.archive,
         ),
         _ => col().key("placeholder").grow(1.0).min_h(0.0).w_full().center().child(
             text(format!("{}: coming in a later slice", s.section.title()))
