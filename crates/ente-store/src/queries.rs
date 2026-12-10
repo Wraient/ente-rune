@@ -468,9 +468,8 @@ impl Store {
             .optional()
     }
 
-    /// Every collection holding this file, for resolving a move-to-trash batch: one
-    /// `{fileID, collectionID}` item per (file, collection) pair, as web's
-    /// per-collection file objects do (`collection.ts:786`).
+    /// Every collection holding this file, for resolving the one owned collection a
+    /// move-to-trash item names per file (`collection.ts:786`).
     pub fn file_collections(&self, file_id: i64) -> Result<Vec<i64>> {
         let mut statement = self
             .0

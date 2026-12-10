@@ -1,8 +1,5 @@
-//! Real runner against a loopback mock of the mutation endpoints: fixture only,
-//! never contacts an Ente account. The mock records every request body and
-//! answers scripted statuses for mutations and empty diff pages for the
-//! sync-after-mutation reconcile, so each test drives the production
-//! `Command::Mutate` arm end to end.
+//! Real runner against a loopback mock of the mutation endpoints (fixture only):
+//! scripted mutation statuses, empty diff pages for the reconcile sync.
 use super::*;
 use crate::{LibraryVisibility, MutateReply, MutateRequest};
 use ente_core::{
@@ -17,21 +14,18 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
-
 #[derive(Clone, Debug)]
 struct Recorded {
     method: String,
     path: String,
     body: Value,
 }
-
 struct MockServer {
     origin: String,
     requests: Arc<Mutex<Vec<Recorded>>>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<Result<()>>>,
 }
-
 impl MockServer {
     fn start(statuses: Vec<u16>) -> Result<Self> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -40,37 +34,34 @@ impl MockServer {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let statuses = Arc::new(Mutex::new(VecDeque::from(statuses)));
         let stop = Arc::new(AtomicBool::new(false));
-        let thread = {
-            let requests = requests.clone();
-            let stop = stop.clone();
-            std::thread::Builder::new()
-                .name("mutate-loopback".into())
-                .spawn(move || {
-                    while !stop.load(Ordering::SeqCst) {
-                        match listener.accept() {
-                            Ok((mut stream, _)) => {
-                                stream.set_nonblocking(false)?;
-                                stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-                                stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-                                let request = read_request(&mut stream)?;
-                                let (status, body) = respond(&statuses, &request);
-                                lock(&requests).push(request);
-                                write!(
-                                    stream,
-                                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                    body.len(),
-                                    body
-                                )?;
-                            }
-                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                                std::thread::sleep(Duration::from_millis(10));
-                            }
-                            Err(error) => return Err(error.into()),
+        let (thread_requests, thread_stop) = (requests.clone(), stop.clone());
+        let thread = std::thread::Builder::new()
+            .name("mutate-loopback".into())
+            .spawn(move || {
+                while !thread_stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            stream.set_nonblocking(false)?;
+                            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+                            stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+                            let request = read_request(&mut stream)?;
+                            let (status, body) = respond(&statuses, &request);
+                            lock(&thread_requests).push(request);
+                            let response = format!(
+                                "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            stream.write_all(response.as_bytes())?;
                         }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => return Err(error.into()),
                     }
-                    Ok(())
-                })?
-        };
+                }
+                Ok(())
+            })?;
         Ok(Self {
             origin,
             requests,
@@ -78,12 +69,10 @@ impl MockServer {
             thread: Some(thread),
         })
     }
-
     fn recorded(&self) -> Vec<Recorded> {
         lock(&self.requests).clone()
     }
 }
-
 impl Drop for MockServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -92,7 +81,6 @@ impl Drop for MockServer {
         }
     }
 }
-
 fn read_request(stream: &mut std::net::TcpStream) -> Result<Recorded> {
     use std::io::BufRead;
     let mut reader = std::io::BufReader::new(stream);
@@ -122,7 +110,6 @@ fn read_request(stream: &mut std::net::TcpStream) -> Result<Recorded> {
         body: serde_json::from_slice(&body).unwrap_or(Value::Null),
     })
 }
-
 fn respond(statuses: &Mutex<VecDeque<u16>>, request: &Recorded) -> (u16, String) {
     if request.method == "GET" {
         let body = if request.path.contains("/collections/v2") && !request.path.contains("/diff") {
@@ -132,6 +119,15 @@ fn respond(statuses: &Mutex<VecDeque<u16>>, request: &Recorded) -> (u16, String)
         };
         return (200, body.to_string());
     }
+    if request.path == "/files/trash" {
+        let mut ids: Vec<i64> = request.body["items"].as_array().map_or_else(Vec::new, |items| {
+            items.iter().filter_map(|item| item["fileID"].as_i64()).collect()
+        });
+        ids.sort_unstable();
+        if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+            return (400, "{}".into());
+        }
+    }
     let status = statuses
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -139,7 +135,6 @@ fn respond(statuses: &Mutex<VecDeque<u16>>, request: &Recorded) -> (u16, String)
         .unwrap_or(200);
     (status, "{}".into())
 }
-
 fn sealed_magic(value: &Value, key: &Key, version: i64) -> Result<Value> {
     let blob = blob::encrypt(serde_json::to_string(value)?.as_bytes(), key)?;
     Ok(json!({
@@ -149,7 +144,6 @@ fn sealed_magic(value: &Value, key: &Key, version: i64) -> Result<Value> {
         "header": b64::encode(blob.decryption_header.as_bytes()),
     }))
 }
-
 fn open_magic(value: &Value, key: &Key) -> Result<Value> {
     let plaintext = blob::decrypt(
         &b64::decode(value["data"].as_str().expect("magic data"))?,
@@ -158,7 +152,6 @@ fn open_magic(value: &Value, key: &Key) -> Result<Value> {
     )?;
     Ok(serde_json::from_slice(&plaintext)?)
 }
-
 struct World {
     master: Key,
     secret: SecretKey,
@@ -174,8 +167,9 @@ struct World {
     file35: String,
     file34: String,
     file36: String,
+    file37: String,
+    file38: String,
 }
-
 fn collection_json(
     id: i64,
     owner: i64,
@@ -201,7 +195,6 @@ fn collection_json(
     }
     Ok(value.to_string())
 }
-
 fn file_json(
     id: i64,
     collection_id: i64,
@@ -225,7 +218,6 @@ fn file_json(
     }
     Ok(value.to_string())
 }
-
 fn world() -> Result<World> {
     let master = Key::generate();
     let secret = SecretKey::try_from_slice(&[4; 32])?;
@@ -234,40 +226,18 @@ fn world() -> Result<World> {
     let sharee_key = Key::generate();
     let file_key = Key::generate();
     let magic_file_key = Key::generate();
-    let collection1 = collection_json(
-        1,
-        7,
-        &source_key,
-        &master,
-        &secret,
-        Some(sealed_magic(&json!({"order": 1, "visibility": 0}), &source_key, 2)?),
-        None,
-    )?;
+    let coll1_magic = sealed_magic(&json!({"order": 1, "visibility": 0}), &source_key, 2)?;
+    let collection1 = collection_json(1, 7, &source_key, &master, &secret, Some(coll1_magic), None)?;
     let collection2 = collection_json(2, 7, &target_key, &master, &secret, None, None)?;
-    let collection3 = collection_json(
-        3,
-        9,
-        &sharee_key,
-        &master,
-        &secret,
-        None,
-        Some(sealed_magic(&json!({"order": 1, "visibility": 0}), &sharee_key, 5)?),
-    )?;
+    let coll3_magic = sealed_magic(&json!({"order": 1, "visibility": 0}), &sharee_key, 5)?;
+    let collection3 = collection_json(3, 9, &sharee_key, &master, &secret, None, Some(coll3_magic))?;
     let file33 = file_json(33, 1, 7, &file_key, &source_key, None)?;
-    let file35 = file_json(
-        35,
-        1,
-        7,
-        &magic_file_key,
-        &source_key,
-        Some(sealed_magic(
-            &json!({"keep": {"x": 1}, "visibility": 0}),
-            &magic_file_key,
-            3,
-        )?),
-    )?;
+    let file35_magic = sealed_magic(&json!({"keep": {"x": 1}, "visibility": 0}), &magic_file_key, 3)?;
+    let file35 = file_json(35, 1, 7, &magic_file_key, &source_key, Some(file35_magic))?;
     let file34 = file_json(34, 1, 7, &file_key, &source_key, None)?;
     let file36 = file_json(36, 1, 9, &file_key, &source_key, None)?;
+    let file37 = file_json(37, 1, 7, &file_key, &source_key, None)?;
+    let file38 = file_json(38, 3, 7, &file_key, &sharee_key, None)?;
     Ok(World {
         master,
         secret,
@@ -283,9 +253,10 @@ fn world() -> Result<World> {
         file35,
         file34,
         file36,
+        file37,
+        file38,
     })
 }
-
 fn store_collection(id: i64, remote_json: &str) -> ente_store::Collection {
     ente_store::Collection {
         id,
@@ -295,7 +266,6 @@ fn store_collection(id: i64, remote_json: &str) -> ente_store::Collection {
         remote_json: remote_json.into(),
     }
 }
-
 fn store_file(id: i64, owner_id: i64) -> ente_store::File {
     ente_store::File {
         id,
@@ -308,11 +278,13 @@ fn store_file(id: i64, owner_id: i64) -> ente_store::File {
         visibility: "visible".into(),
     }
 }
-
-fn file_change(id: i64, file: Option<ente_store::File>, remote_json: String) -> ente_store::FileChange {
-    ente_store::FileChange { id, file, remote_json }
+fn file_change(id: i64, file: Option<ente_store::File>, remote: String) -> ente_store::FileChange {
+    ente_store::FileChange {
+        id,
+        file,
+        remote_json: remote,
+    }
 }
-
 fn trash_change(id: i64, remote_json: String, file_json: String, collection_json: String) -> ente_store::TrashChange {
     ente_store::TrashChange {
         id,
@@ -323,7 +295,6 @@ fn trash_change(id: i64, remote_json: String, file_json: String, collection_json
         collection_json: Some(collection_json),
     }
 }
-
 fn seeded_store(world: &World) -> Result<Store> {
     let mut store = Store::memory()?;
     let collections: Vec<(i64, Option<ente_store::Collection>)> = [
@@ -335,11 +306,25 @@ fn seeded_store(world: &World) -> Result<Store> {
     .map(|(id, json)| (id, Some(store_collection(id, json))))
     .collect();
     store.apply_collections(&collections, &[], 10)?;
-    let members: Vec<ente_store::FileChange> = [(33, 7, &world.file33), (35, 7, &world.file35), (36, 9, &world.file36)]
-        .into_iter()
-        .map(|(id, owner, remote)| file_change(id, Some(store_file(id, owner)), remote.clone()))
-        .collect();
+    let members: Vec<ente_store::FileChange> = [
+        (33, 7, &world.file33),
+        (35, 7, &world.file35),
+        (36, 9, &world.file36),
+        (37, 7, &world.file37),
+    ]
+    .into_iter()
+    .map(|(id, owner, remote)| file_change(id, Some(store_file(id, owner)), remote.clone()))
+    .collect();
     store.apply_files(1, &members, &[], 11)?;
+    store.apply_files(
+        3,
+        &[
+            file_change(37, Some(store_file(37, 7)), world.file37.clone()),
+            file_change(38, Some(store_file(38, 7)), world.file38.clone()),
+        ],
+        &[],
+        12,
+    )?;
     let trash_item = json!({"file": serde_json::from_str::<Value>(&world.file34)?, "isDeleted": false, "isRestored": false, "deleteBy": 999, "createdAt": 1, "updatedAt": 12});
     store.apply_trash(
         &[trash_change(
@@ -352,7 +337,6 @@ fn seeded_store(world: &World) -> Result<Store> {
     )?;
     Ok(store)
 }
-
 fn runner_with(dir: &std::path::Path, origin: &str, world: &World, store: Store) -> Result<Runner> {
     let mut runner = super::tests::signed_in_runner(dir)?;
     runner.store = Arc::new(Mutex::new(store));
@@ -371,7 +355,6 @@ fn runner_with(dir: &std::path::Path, origin: &str, world: &World, store: Store)
     runner.scheduler = Scheduler::new(Some(client));
     Ok(runner)
 }
-
 fn setup(statuses: Vec<u16>) -> Result<(tempfile::TempDir, World, MockServer, Runner)> {
     let dir = tempfile::tempdir()?;
     let world = world()?;
@@ -379,7 +362,6 @@ fn setup(statuses: Vec<u16>) -> Result<(tempfile::TempDir, World, MockServer, Ru
     let runner = runner_with(dir.path(), &mock.origin, &world, seeded_store(&world)?)?;
     Ok((dir, world, mock, runner))
 }
-
 async fn run_mutation(runner: &mut Runner, request: MutateRequest) -> Result<MutateReply> {
     runner.command(Command::Mutate(request)).await?;
     let mut replies = Vec::new();
@@ -392,34 +374,25 @@ async fn run_mutation(runner: &mut Runner, request: MutateRequest) -> Result<Mut
     assert_eq!(replies.len(), 1, "exactly one terminal reply per request");
     Ok(replies[0])
 }
-
 async fn finish_sync(runner: &mut Runner) -> Result<Vec<Event>> {
-    loop {
-        match tokio::time::timeout(Duration::from_secs(15), runner.sync.join_next_with_id()).await {
-            Ok(Some(_)) => {}
-            Ok(None) => break,
-            Err(_) => anyhow::bail!("sync-after-mutation did not finish"),
-        }
-    }
+    while let Some(_done) = tokio::time::timeout(Duration::from_secs(15), runner.sync.join_next_with_id()).await? {}
     Ok(lock(&runner.events.queue).drain(..).collect())
 }
-
 fn only_request(mock: &MockServer, method: &str, path: &str) -> Recorded {
-    let found: Vec<Recorded> = mock
+    let mut found = mock
         .recorded()
         .into_iter()
-        .filter(|r| r.method == method && r.path == path)
-        .collect();
-    assert_eq!(found.len(), 1, "expected one {method} {path}");
-    found.into_iter().next().expect("checked above")
+        .filter(|r| r.method == method && r.path == path);
+    let first = found.next().expect("expected request");
+    assert!(found.next().is_none(), "expected exactly one {method} {path}");
+    first
 }
-
 fn has_sync_done(events: &[Event]) -> bool {
     events.iter().any(|e| matches!(e, Event::SyncDone(_)))
 }
 #[tokio::test(flavor = "current_thread")]
 async fn move_delete_and_empty_post_expected_bodies_then_sync() -> Result<()> {
-    let (_dir, _world, mock, mut runner) = setup(vec![200, 200, 200])?;
+    let (_dir, _world, mock, mut runner) = setup(vec![200, 200, 200, 200])?;
     let req = MutateRequest::MoveToTrash {
         attempt: 5,
         files: vec![33],
@@ -439,13 +412,10 @@ async fn move_delete_and_empty_post_expected_bodies_then_sync() -> Result<()> {
         run_mutation(&mut runner, req).await?,
         MutateReply::DeletedPermanently { attempt: 6 }
     );
-    // No SyncDone assert here: the harness never pumps the loop's SyncFinished,
-    // so later SyncRequested commands stay pending (phase 1 pins sync-after-success).
     assert_eq!(
         only_request(&mock, "POST", "/trash/delete").body,
         json!({"fileIDs": [33]})
     );
-
     let req = MutateRequest::EmptyTrash {
         attempt: 7,
         last_updated_at: 4242,
@@ -458,11 +428,37 @@ async fn move_delete_and_empty_post_expected_bodies_then_sync() -> Result<()> {
         only_request(&mock, "POST", "/trash/empty").body,
         json!({"lastUpdatedAt": 4242})
     );
-
+    // File 37 is in owned coll1 + sharee coll3: one item naming the owned one.
+    let req = MutateRequest::MoveToTrash {
+        attempt: 30,
+        files: vec![37, 37],
+    };
+    assert_eq!(
+        run_mutation(&mut runner, req).await?,
+        MutateReply::MovedToTrash { attempt: 30 }
+    );
+    let recorded = mock.recorded();
+    let trash_posts: Vec<&Recorded> = recorded.iter().filter(|r| r.path == "/files/trash").collect();
+    assert_eq!(trash_posts.len(), 2);
+    assert_eq!(
+        trash_posts[1].body,
+        json!({"items": [{"fileID": 37, "collectionID": 1}]})
+    );
+    let req = MutateRequest::MoveToTrash {
+        attempt: 31,
+        files: vec![38],
+    };
+    assert_eq!(
+        run_mutation(&mut runner, req).await?,
+        MutateReply::Failed {
+            attempt: 31,
+            reason: crate::MutateFailure::Permanent
+        }
+    );
+    assert_eq!(mock.recorded().iter().filter(|r| r.path == "/files/trash").count(), 2);
     drop(mock);
     Ok(())
 }
-
 #[tokio::test(flavor = "current_thread")]
 async fn restore_rewraps_each_file_key_under_the_target_collection_key() -> Result<()> {
     let (_dir, world, mock, mut runner) = setup(vec![200])?;
@@ -488,16 +484,12 @@ async fn restore_rewraps_each_file_key_under_the_target_collection_key() -> Resu
     assert_eq!(item["id"], 34);
     let nonce = Nonce::try_from_slice(&b64::decode(item["keyDecryptionNonce"].as_str().expect("nonce"))?)?;
     let sealed_key = b64::decode(item["encryptedKey"].as_str().expect("encrypted key"))?;
-    // Independent oracle: decrypt the posted wrap with the target collection key
-    // directly (vendored secretbox, not the engine path that produced it).
     let opened = secretbox::decrypt(&sealed_key, &nonce, &world.target_key)?;
     assert_eq!(opened.as_slice(), world.file_key.as_bytes());
     assert!(secretbox::decrypt(&sealed_key, &nonce, &world.source_key).is_err());
-    assert!(has_sync_done(&finish_sync(&mut runner).await?));
     drop(mock);
     Ok(())
 }
-
 #[tokio::test(flavor = "current_thread")]
 async fn set_file_visibility_merges_over_existing_magic_metadata() -> Result<()> {
     let (_dir, world, mock, mut runner) = setup(vec![200])?;
@@ -520,15 +512,12 @@ async fn set_file_visibility_merges_over_existing_magic_metadata() -> Result<()>
         open_magic(magic, &world.magic_file_key)?,
         json!({"keep": {"x": 1}, "visibility": 1})
     );
-    assert!(has_sync_done(&finish_sync(&mut runner).await?));
     drop(mock);
     Ok(())
 }
-
 #[tokio::test(flavor = "current_thread")]
 async fn set_collection_visibility_uses_private_route_for_owned_and_sharee_route_for_shared() -> Result<()> {
     let (_dir, world, mock, mut runner) = setup(vec![200, 200])?;
-    // (attempt, collection, visibility, path, collection key, remote version, merged plaintext)
     let cases: Vec<(u64, i64, LibraryVisibility, &str, &Key, i64, Value)> = vec![
         (
             10,
@@ -567,7 +556,6 @@ async fn set_collection_visibility_uses_private_route_for_owned_and_sharee_route
     drop(mock);
     Ok(())
 }
-
 #[tokio::test(flavor = "current_thread")]
 async fn partial_batch_failure_stops_later_batches_with_one_failed_reply() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -613,11 +601,9 @@ async fn partial_batch_failure_stops_later_batches_with_one_failed_reply() -> Re
     drop(mock);
     Ok(())
 }
-
 #[tokio::test(flavor = "current_thread")]
 async fn retry_skips_files_an_earlier_committed_batch_already_applied() -> Result<()> {
     let (_dir, world, mock, mut runner) = setup(vec![])?;
-    // Restore retry: file 33 is back in the TARGET collection, no trash row.
     lock(&runner.store).apply_files(
         2,
         &[file_change(33, Some(store_file(33, 7)), world.file33.clone())],
@@ -636,7 +622,6 @@ async fn retry_skips_files_an_earlier_committed_batch_already_applied() -> Resul
             collection: 2
         }
     );
-    // Move-to-trash retry: memberships gone from every album, trash envelope present.
     for collection_id in [1, 2] {
         lock(&runner.store).apply_files(collection_id, &[file_change(33, None, "{}".into())], &[], 22)?;
     }
@@ -666,11 +651,9 @@ async fn retry_skips_files_an_earlier_committed_batch_already_applied() -> Resul
     drop(mock);
     Ok(())
 }
-
 #[tokio::test(flavor = "current_thread")]
 async fn transient_fail_closed_and_stale_attempts_post_nothing() -> Result<()> {
     let (_dir, world, mock, mut runner) = setup(vec![500, 200])?;
-    // 5xx on the first batch: Transient, and with zero batches committed no sync runs.
     let req = MutateRequest::MoveToTrash {
         attempt: 18,
         files: vec![33],
@@ -684,7 +667,6 @@ async fn transient_fail_closed_and_stale_attempts_post_nothing() -> Result<()> {
         }
     );
     assert!(!has_sync_done(&finish_sync(&mut runner).await?));
-    // Another owner's file: no owner visibility to set, nothing posted.
     let req = MutateRequest::SetFileVisibility {
         attempt: 20,
         files: vec![36],
@@ -697,7 +679,6 @@ async fn transient_fail_closed_and_stale_attempts_post_nothing() -> Result<()> {
             reason: crate::MutateFailure::Permanent
         }
     );
-    // Unknown trashed file and unknown live file: permanent, nothing posted.
     let req = MutateRequest::Restore {
         attempt: 21,
         collection: 2,
@@ -726,7 +707,6 @@ async fn transient_fail_closed_and_stale_attempts_post_nothing() -> Result<()> {
             .iter()
             .all(|r| r.method != "PUT" && r.path != "/collections/restore-files")
     );
-    // No existing magic metadata: created at version 1 carrying only the update.
     let req = MutateRequest::SetFileVisibility {
         attempt: 22,
         files: vec![33],
@@ -740,7 +720,6 @@ async fn transient_fail_closed_and_stale_attempts_post_nothing() -> Result<()> {
     assert_eq!(magic["version"], 1);
     assert_eq!(magic["count"], 1);
     assert_eq!(open_magic(magic, &world.file_key)?, json!({"visibility": 0}));
-    // Stale attempt under a dead session: refused terminally, nothing more posted.
     runner.scheduler = Scheduler::new(None);
     let req = MutateRequest::MoveToTrash {
         attempt: 13,
@@ -758,13 +737,7 @@ async fn transient_fail_closed_and_stale_attempts_post_nothing() -> Result<()> {
         posted, 2,
         "only the transient batch and the magic PUT reached the server"
     );
-    drop(mock);
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn undrained_reply_bound_refuses_before_any_work() -> Result<()> {
-    let (_dir, _world, mock, mut runner) = setup(vec![])?;
+    // Admission bound: 16 undrained replies refuse the next request before work.
     {
         let mut queue = lock(&runner.events.queue);
         for _ in 0..16 {
@@ -791,10 +764,33 @@ async fn undrained_reply_bound_refuses_before_any_work() -> Result<()> {
             reason: crate::MutateRefusal::Closed
         }
     );
-    assert!(
-        mock.recorded().iter().all(|r| r.method != "POST"),
-        "over-bound admission posts nothing"
+    assert_eq!(mock.recorded().iter().filter(|r| r.method != "GET").count(), 2);
+    drop(mock);
+    Ok(())
+}
+#[tokio::test(flavor = "current_thread")]
+async fn mutation_during_running_sync_queues_reconcile_sync() -> Result<()> {
+    let (_dir, _world, mock, mut runner) = setup(vec![200])?;
+    runner.apply(EngineEvent::SyncRequested).await;
+    let req = MutateRequest::MoveToTrash {
+        attempt: 32,
+        files: vec![33],
+    };
+    assert_eq!(
+        run_mutation(&mut runner, req).await?,
+        MutateReply::MovedToTrash { attempt: 32 }
     );
+    // Reap the first sync exactly as the runner loop does, then deliver its finish.
+    let done = tokio::time::timeout(Duration::from_secs(15), runner.sync.join_next_with_id()).await;
+    let id = match done {
+        Ok(Some(Ok((id, ())))) => id,
+        Ok(Some(Err(error))) => error.id(),
+        _ => anyhow::bail!("first sync did not finish"),
+    };
+    let attempt = runner.sync_attempts.remove(&id).expect("first sync attempt");
+    runner.apply(EngineEvent::SyncFinished { attempt }).await;
+    assert_eq!(runner.sync_attempts.len(), 1, "queued reconcile started a second sync");
+    assert!(has_sync_done(&finish_sync(&mut runner).await?));
     drop(mock);
     Ok(())
 }

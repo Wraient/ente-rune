@@ -236,11 +236,17 @@ async fn run(
     committed: &mut bool,
 ) -> Result<MutateReply, MutateFailure> {
     match op {
-        // `POST /files/trash` items (`collection.ts:786`): one per membership, the
-        // collection resolved from the replica (web carries `file.collectionID`).
+        // `POST /files/trash` items (`collection.ts:786`): one item per file, as web
+        // sends. The server rejects duplicate fileIDs and collections the user does
+        // not own, and trashing marks every membership of the file deleted anyway,
+        // so resolve one owned collection per file from the replica.
         MutateRequest::MoveToTrash { attempt, files } => {
             let mut items = Vec::with_capacity(files.len());
+            let mut seen = std::collections::HashSet::new();
             for id in files {
+                if !seen.insert(*id) {
+                    continue;
+                }
                 let collections = lock(store)
                     .file_collections(*id)
                     .map_err(|_| MutateFailure::Permanent)?;
@@ -255,11 +261,17 @@ async fn run(
                     }
                     continue;
                 }
-                items.extend(
-                    collections
-                        .into_iter()
-                        .map(|collection_id| json!({"fileID": id, "collectionID": collection_id})),
-                );
+                let mut owned = None;
+                for collection_id in collections {
+                    if collection_remote(store, collection_id)?.owner.id == session.user_id {
+                        owned = Some(collection_id);
+                        break;
+                    }
+                }
+                let Some(collection_id) = owned else {
+                    return permanent();
+                };
+                items.push(json!({"fileID": id, "collectionID": collection_id}));
             }
             for batch in items.chunks(BATCH) {
                 request(session, false, "/files/trash", &json!({"items": batch})).await?;
