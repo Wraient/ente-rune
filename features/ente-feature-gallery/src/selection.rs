@@ -306,7 +306,7 @@ pub fn step(state: &mut SelectionState, event: SelectionEvent, items: &[Item]) -
         (false, SelectionEvent::ActionMoveToTrash) => {}
         (false, SelectionEvent::ActionArchive) => {}
         (false, SelectionEvent::ItemsChanged) => {}
-        (true, SelectionEvent::TilePressed { id, shift }) | (true, SelectionEvent::CheckboxPressed { id, shift }) => {
+        (true, SelectionEvent::TilePressed { id, shift } | SelectionEvent::CheckboxPressed { id, shift }) => {
             let index = index_map(items);
             if press(&mut files, &mut anchor, items, &index, id, shift) {
                 fx.push(SelectionEffect::Rebuild);
