@@ -29,12 +29,12 @@ impl FileKind {
     }
 }
 
-/// One timeline entry: a file id, its timeline sort key, the local day it was taken and its
-/// type badge. Still 24 bytes with `kind` packed after `day` (the 4096-tombstone budget in
-/// machine.rs counts it).
+/// One timeline entry (32 bytes; the 4096-tombstone budget in machine.rs counts it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Item {
     pub id: i64,
+    /// Remote `ownerID` from the replica row, for owner-filtered selections.
+    pub owner_id: i64,
     /// Epoch microseconds; the timeline orders newest first, then id descending.
     pub creation_time: i64,
     pub day: Date,

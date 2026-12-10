@@ -430,6 +430,7 @@ fn tombstones_are_bounded_and_reset_with_the_generation() {
     let today = crate::fixture::calendar().today();
     let item = |id: i64| Item {
         id,
+        owner_id: 0,
         creation_time: id,
         day: today,
         kind: crate::FileKind::Image,

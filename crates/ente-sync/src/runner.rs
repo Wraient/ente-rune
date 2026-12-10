@@ -236,7 +236,11 @@ impl Runner {
     async fn command(&mut self, command: Command) -> Result<()> {
         match command {
             Command::Query(request) => self.start_query(request),
-            Command::Mutate(request) => crate::mutate::handle(&request),
+            Command::Mutate(request) => {
+                for reply in crate::mutate::handle(&request) {
+                    self.events.push(Event::Mutate(reply));
+                }
+            }
             Command::Account(request) => crate::account::handle(&request),
             Command::Viewer(command) => self.viewer_command(command),
             Command::Auth {

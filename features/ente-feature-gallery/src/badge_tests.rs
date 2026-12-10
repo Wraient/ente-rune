@@ -66,6 +66,7 @@ fn settle(rt: &mut rune::Runtime<Gallery>) {
 
 fn item(id: i64, kind: FileKind) -> Item {
     Item {
+        owner_id: 0,
         id,
         creation_time: id,
         day: date(2026, 12, 1),
@@ -181,6 +182,7 @@ fn timeline_items_carry_the_store_file_kind() {
     let files = [("video", 4), ("livephoto", 3), ("image", 2), ("not-a-kind", 1)]
         .into_iter()
         .map(|(kind, id)| ente_store::File {
+            owner_id: 0,
             id,
             title: format!("{id}.bin"),
             creation_time: id,
@@ -200,9 +202,8 @@ fn timeline_items_carry_the_store_file_kind() {
     );
 }
 
-/// The tombstone budget (4096 entries) counts `Item` as 24 bytes; adding the kind must not grow
-/// the timeline's metadata.
+/// The tombstone budget (4096 entries) counts `Item` as 32 bytes with the owner id.
 #[test]
-fn timeline_item_stays_24_bytes() {
-    assert_eq!(std::mem::size_of::<Item>(), 24);
+fn timeline_item_stays_32_bytes() {
+    assert_eq!(std::mem::size_of::<Item>(), 32);
 }

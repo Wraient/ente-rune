@@ -67,6 +67,7 @@ fn upstream_envelopes_metadata_and_corruption() -> Result<()> {
         &[ente_store::FileChange {
             id: 33,
             file: Some(File {
+                owner_id: 0,
                 id: 33,
                 title: interpreted.name,
                 creation_time: 12345,

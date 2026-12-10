@@ -44,8 +44,7 @@ use crate::tiles::{TileEffect, TileEvent, TileToken};
 /// Timeline rows per `LoadTimeline` (the engine's maximum).
 pub const PAGE: usize = 1000;
 
-/// Removed-but-restorable timeline entries. This is metadata only (an `Item` is 24 bytes):
-/// at most 4096 tombstones, ~96 KiB, counted with the gallery's metadata budget rather than
+/// Removed timeline entries (an `Item` is 32 bytes; at most 4096, ~128 KiB).
 /// the decoded-pixel budget (PLAN D6). Past the cap a restored id waits for the reload; its
 /// tile is not resurrected from a page the store no longer contains.
 pub const TOMBSTONE_BUDGET: usize = 4096;

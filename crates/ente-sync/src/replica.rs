@@ -99,6 +99,7 @@ pub fn file_changes(
             };
             Some(File {
                 id,
+                owner_id: remote.owner_id,
                 title: f.name,
                 creation_time: f.created_at_micros,
                 kind: f.kind.name().into(),

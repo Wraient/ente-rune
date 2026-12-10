@@ -49,6 +49,7 @@ pub fn library(n: usize, calendar: &Calendar) -> Vec<Item> {
             // a valid stable sort key for restoring a removed item into that order.
             items.push(Item {
                 id,
+                owner_id: 0,
                 creation_time: id,
                 day,
                 kind: FileKind::Image,
@@ -61,6 +62,7 @@ pub fn library(n: usize, calendar: &Calendar) -> Vec<Item> {
         let id = (n - items.len()) as i64;
         items.push(Item {
             id,
+            owner_id: 0,
             creation_time: id,
             day: oldest,
             kind: FileKind::Image,

@@ -16,6 +16,7 @@ use rune::Waker;
 
 fn timeline_file(id: i64) -> ente_store::File {
     ente_store::File {
+        owner_id: 0,
         id,
         title: format!("{id}.jpg"),
         creation_time: 1_764_590_400_000_000,
@@ -128,6 +129,7 @@ fn burst_of_300_ready_answers_never_moves_a_visible_tile_toward_failed() {
     // Same day so all 300 items sit in 60 tile rows (62 rows total) and are visible at once.
     let batch_files: Vec<ente_store::File> = (1..=300)
         .map(|id| ente_store::File {
+            owner_id: 0,
             id,
             title: format!("{id}.jpg"),
             creation_time: 1_764_590_400_000_000,

@@ -43,7 +43,7 @@ pub mod viewer;
 mod viewer_execution;
 mod viewer_fetch;
 pub use account::AccountRequest;
-pub use mutate::MutateRequest;
+pub use mutate::{LibraryVisibility, MutateFailure, MutateRefusal, MutateReply, MutateRequest};
 pub use query::{
     AlbumList, AlbumSection, AlbumSort, AlbumSummary, CollectionKind, FileDetails, FileKind, GeoPoint, MAX_ALBUM_BYTES,
     MAX_PAGE_BYTES, MAX_QUERY_PAGE, PseudoCollectionKind, PseudoCollectionSummary, Query, QueryAnswer, QueryFailure,
@@ -182,6 +182,8 @@ pub enum Event {
     /// One per-job upload reply; see `upload.rs`. Every admitted job gets exactly
     /// one terminal reply.
     Upload(UploadReply),
+    /// One terminal answer to [`Command::Mutate`]; see `mutate.rs`.
+    Mutate(MutateReply),
     AuthResult {
         ticket: AuthTicket,
         outcome: AuthOutcome,

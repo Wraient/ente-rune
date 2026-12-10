@@ -278,6 +278,7 @@ fn timeline(m: &mut Model, files: Vec<File>, fx: &mut Vec<GalleryEffect>) {
     *offset += files.len();
     pages.extend(files.into_iter().map(|file| Item {
         id: file.id,
+        owner_id: file.owner_id,
         creation_time: file.creation_time,
         day: calendar.day(file.creation_time),
         kind: FileKind::from_store(&file.kind),

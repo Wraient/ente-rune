@@ -266,9 +266,8 @@ fn key_seek_clears_hover_and_inactive_strips_preview_nothing() {
     assert!(rt.state.scroll.scroll_at()[0] > 0.0, "the key seek scrolled");
 }
 
-/// Electron mounts `DateScrubber` only when the timeline overflows (`showScrubber`,
-/// FileList.tsx:228-231). A tiny library must expose neither the rail nor its named slider,
-/// so Tab has no focus stop on a control that cannot move (#72).
+/// Electron mounts `DateScrubber` only on overflow (`showScrubber`,
+/// FileList.tsx:228-231); a tiny library exposes no rail or slider (#72).
 #[test]
 fn non_overflowing_library_mounts_no_scrubber_or_slider() {
     let spec = AppSpec {
@@ -339,8 +338,7 @@ fn back_to_top_hides_while_the_scrubber_is_active_and_returns_after_leave() {
     rt.pointer_move(x, y);
     rt.frame(1.0 / 60.0);
     assert_eq!(opacity(&rt), Some(0.0), "hovering the scrubber hides back to top");
-    // Give the hidden Click a focus to preserve: the slider stays focused and the
-    // button remains hidden.
+    // Give the hidden Click a focus to preserve: slider stays focused, button hidden.
     rt.update(|_, tx| tx.focus("scrubber-thumb", true));
     rt.frame(1.0 / 60.0);
     assert_eq!(opacity(&rt), Some(0.0), "keyboard focus also hides back to top");
@@ -418,6 +416,7 @@ fn relayout_drops_a_stale_visible_row_and_set_visible_repositions() {
     };
     let items_a: Vec<crate::Item> = (0..30)
         .map(|i| crate::Item {
+            owner_id: 0,
             id: 30 - i as i64,
             creation_time: 30 - i as i64,
             day: date(2026, 11, 1).checked_sub(jiff::Span::new().days(i as i64)).unwrap(),
@@ -426,6 +425,7 @@ fn relayout_drops_a_stale_visible_row_and_set_visible_repositions() {
         .collect();
     let items_b: Vec<crate::Item> = (0..10)
         .map(|i| crate::Item {
+            owner_id: 0,
             id: 10 - i as i64,
             creation_time: 10 - i as i64,
             day: if i < 5 { date(2026, 11, 20) } else { date(2026, 11, 19) },
@@ -490,6 +490,7 @@ fn height_only_resize_keeps_the_focused_pill_and_presented_row() {
     let grid = Grid::for_width(1063.0);
     let items: Vec<crate::Item> = (0..10)
         .map(|i| crate::Item {
+            owner_id: 0,
             id: 10 - i as i64,
             creation_time: 10 - i as i64,
             day: if i < 5 { date(2026, 11, 20) } else { date(2026, 11, 19) },
@@ -548,6 +549,7 @@ fn width_only_relayout_keeps_the_focused_pill() {
     let grid = Grid::for_width(1063.0);
     let items: Vec<crate::Item> = (0..10)
         .map(|i| crate::Item {
+            owner_id: 0,
             id: 10 - i as i64,
             creation_time: 10 - i as i64,
             day: if i < 5 { date(2026, 11, 20) } else { date(2026, 11, 19) },
@@ -603,9 +605,8 @@ fn width_only_relayout_keeps_the_focused_pill() {
     );
 }
 
-/// A 300-pt list viewport can overflow by ~24 pt while End still shows the title row, so the
-/// tail row index is zero. Drag seeks and the no-hover pill must use the clamped offset
-/// fraction there instead of collapsing every Move onto the last row.
+/// A 300-pt viewport can overflow by ~24 pt with tail row zero; drag and the
+/// no-hover pill must use the clamped fraction, not collapse onto the last row.
 #[test]
 fn short_viewport_end_drag_and_focused_pill_share_offset_space() {
     let mut rt = probe_harness_sized("scrubber-short", (1063.0, 300.0), fixture_1);
@@ -661,9 +662,8 @@ fn short_viewport_end_drag_and_focused_pill_share_offset_space() {
     rt.pointer_up(sx, sy + 100.0);
     rt.frame(1.0 / 60.0);
 
-    // Ticks survive a viewport that overflows while End still shows the title row:
-    // Electron keeps `timelineMarkers` whenever its maximum is positive, and the tick,
-    // thumb and pill share the offset space here (#72, #86).
+    // Ticks survive an overflowing viewport at End: Electron keeps
+    // `timelineMarkers` while its maximum is positive (#72, #86).
     let rail_top = rt
         .elements()
         .into_iter()
@@ -721,6 +721,7 @@ fn height_only_resize_reuses_row_keys() {
         .map(|i| {
             let id = 30 - i as i64;
             crate::Item {
+                owner_id: 0,
                 id,
                 creation_time: id,
                 day: date(2026, 11, 1).checked_sub(jiff::Span::new().days(i as i64)).unwrap(),

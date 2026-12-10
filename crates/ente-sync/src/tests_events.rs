@@ -56,6 +56,7 @@ fn repeated_undrained_timeline_requests_keep_one_owed_answer() {
     let events = test_events();
     for id in 0..200 {
         events.push(Event::Timeline(vec![File {
+            owner_id: 0,
             id,
             title: format!("{id}.jpg"),
             creation_time: id,

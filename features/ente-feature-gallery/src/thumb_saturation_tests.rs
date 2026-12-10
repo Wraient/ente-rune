@@ -36,6 +36,7 @@ impl Harness {
         let day = calendar.today();
         let items = (1..=tiles)
             .map(|id| Item {
+                owner_id: 0,
                 id,
                 creation_time: id,
                 day,

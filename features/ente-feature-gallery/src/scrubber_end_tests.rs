@@ -219,23 +219,25 @@ fn hovered_pill_tracks_the_pointer_not_the_month_start() {
     use crate::layout::Grid;
     use crate::machine::{Layout, LayoutState};
     use jiff::civil::date;
-    // One month only: hovering near the bottom first positions the pill at the
-    // pointer fraction. It must stay there, not jump to the row that introduces the
-    // month (DateScrubber.tsx positions the pill at `position(previewOffset)`).
+    // One month only: the pill stays at the pointer fraction, not the row that
+    // introduces the month (`position(previewOffset)`).
     let items = vec![
         crate::Item {
+            owner_id: 0,
             id: 3,
             creation_time: 3,
             day: date(2026, 5, 20),
             kind: crate::FileKind::Image,
         },
         crate::Item {
+            owner_id: 0,
             id: 2,
             creation_time: 2,
             day: date(2026, 5, 20),
             kind: crate::FileKind::Image,
         },
         crate::Item {
+            owner_id: 0,
             id: 1,
             creation_time: 1,
             day: date(2026, 5, 20),
@@ -281,10 +283,8 @@ fn resting_year_pointer_click_is_ignored_while_accessibility_click_seeks() {
     rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, 1e9));
     settle(&mut rt);
     let before = rt.state.scroll.scroll_at()[0];
-    // At rest (`opacity: 0`), pointer presses over the hidden year tick fall through
-    // without seeking, matching `pointer-events: none` (DateScrubber.tsx:170). This half
-    // pins the opacity hit floor (a resting tick is not hit at all, Rune hit.rs:561); the
-    // press gate itself is pinned by the AccessKit half below.
+    // At rest (`opacity: 0`) presses over the hidden tick fall through
+    // (`pointer-events: none`, DateScrubber.tsx:170; Rune hit.rs:561).
     let (bx, by) = rt.find("scrubber-year-2026").unwrap();
     rt.pointer_down(bx, by);
     rt.pointer_up(bx, by);
@@ -295,8 +295,7 @@ fn resting_year_pointer_click_is_ignored_while_accessibility_click_seeks() {
         "resting pointer click must seek nothing"
     );
 
-    // While the ticks fade out (`!active()`), AccessKit Click still activates the
-    // mounted `<button>` (DateScrubber.tsx:209-258) without showing a stray pill.
+    // Fading ticks: AccessKit Click still activates the mounted `<button>` (DateScrubber.tsx:209-258).
     let (x, y) = rt.find("scrubber").unwrap();
     rt.pointer_move(x, y);
     settle(&mut rt);
@@ -337,6 +336,7 @@ fn up_from_end_reaches_the_last_month_start_before_the_maximum() {
     for _ in 0..15 {
         items.push(crate::Item {
             id,
+            owner_id: 0,
             creation_time: id,
             day: date(2026, 11, 1),
             kind: crate::FileKind::Image,
@@ -345,6 +345,7 @@ fn up_from_end_reaches_the_last_month_start_before_the_maximum() {
     }
     for _ in 0..10 {
         items.push(crate::Item {
+            owner_id: 0,
             id,
             creation_time: id,
             day: date(2026, 10, 1),
@@ -353,6 +354,7 @@ fn up_from_end_reaches_the_last_month_start_before_the_maximum() {
         id -= 1;
     }
     items.push(crate::Item {
+        owner_id: 0,
         id,
         creation_time: id,
         day: date(2026, 9, 1),
@@ -551,9 +553,8 @@ fn accesskit_increment_steps_the_slider_one_month() {
         .iter()
         .position(|r| matches!(r, crate::layout::Row::Dates(_)))
         .expect("first month header");
-    // The next stop is the next distinct month in the fixture items, located in the
-    // laid-out date rows: neither `build_months` nor a prior seek defines the expectation,
-    // so an omitted month fails the exact-row assertions.
+    // The next stop is the next distinct month in the laid-out rows, so an omitted
+    // month fails the exact-row assertions.
     let items = &rt.state.model.items;
     let first_day = items.first().expect("fixture items").day;
     let first_month = (first_day.year(), first_day.month());
@@ -668,14 +669,14 @@ fn a11y_click_on_resting_year_marker_seeks_like_pointer() {
 fn clicking_expanded_year_pill_does_not_reset_to_top() {
     use jiff::civil::date;
 
-    // Multi-year 406-item library (years 2020..=2026) shaped so 2021 sits in the lower
-    // track where back-to-top (40x40 at right:24, bottom:24) overlaps the year label pill
-    // (right:32), matching the smoke-run failure geometry.
+    // 406-item library (2020..=2026) shaped so 2021 sits where back-to-top overlaps
+    // the year pill, matching the smoke-run failure geometry.
     let mut items = Vec::new();
     let mut next_id = 406i64;
     let mut push_year = |year: i16, month: i8, count: usize| {
         for _ in 0..count {
             items.push(crate::Item {
+                owner_id: 0,
                 id: next_id,
                 creation_time: next_id,
                 day: date(year, month, 15),
@@ -764,9 +765,8 @@ fn clicking_expanded_year_pill_does_not_reset_to_top() {
     );
     assert_eq!(rt.state.model.visible.as_ref().unwrap().start, expected_row);
 
-    // Even after a brief diagonal leave (ticks fading, back-to-top target=1) or when
-    // clicking the 8 px gap between pill and rail, landing on/beside the fading 2021
-    // pill must seek to 2021 rather than jumping to the top.
+    // After a brief leave or clicking beside the fading 2021 pill, landing there
+    // must seek to 2021, not jump to the top.
     let gap_x = pill_2021.rect[0] + pill_2021.rect[2] + 4.0;
     rt.update(|_, tx| tx.scroll_to_instant(crate::view::VIEWPORT, 0.0, dragged_offset));
     rt.pointer_move(sx - 200.0, rail.rect[1] + rail.rect[3] * 0.5);

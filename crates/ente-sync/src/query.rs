@@ -243,6 +243,8 @@ pub struct FileDetails {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrashItem {
     pub id: i64,
+    /// Remote `ownerID` of the trashed file, for owner-filtered selections.
+    pub owner_id: i64,
     pub title: String,
     pub kind: FileKind,
     pub creation_time: Option<i64>,
@@ -258,6 +260,8 @@ pub struct TrashItem {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrashList {
+    /// Trash cursor at answer time; Empty trash posts it as its cutoff.
+    pub trash_cursor: i64,
     pub items: Vec<TrashItem>,
     /// Keyed trash rows (the same set the page walks); unreadable rows are skipped.
     pub total: u64,
@@ -608,7 +612,9 @@ fn trash(
     let more = limit > 0 && offset.saturating_add(processed) < total_len;
     // Items keep the store's page order (deleteBy desc, file id desc) so one page and its
     // split pages agree; equal-deleteBy ties are a recorded parity gap (engine-queries.md).
+    let trash_cursor = lock(store).cursor("trash").map_err(|_| QueryFailure::Store)?;
     Ok(QueryAnswer::Trash(TrashList {
+        trash_cursor,
         items,
         total,
         next_offset: more.then(|| offset + processed),
@@ -632,6 +638,7 @@ fn trash_item(row: TrashRow, session: &Client) -> Result<TrashItem, QueryFailure
     cap_text(&mut title, MAX_TEXT_BYTES);
     Ok(TrashItem {
         id: row.file_id,
+        owner_id: entry.file.owner_id,
         title,
         kind: file_kind(&original),
         creation_time: file_creation(&public, &original),

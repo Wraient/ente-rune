@@ -68,6 +68,8 @@ pub struct Collection {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct File {
     pub id: i64,
+    /// Remote `ownerID` (column/population in T1); rows read 0 until then.
+    pub owner_id: i64,
     pub title: String,
     pub creation_time: i64,
     pub kind: String,
@@ -329,6 +331,7 @@ impl Store {
             .query_map(params![limit as i64, offset as i64], |r| {
                 Ok(File {
                     id: r.get(0)?,
+                    owner_id: 0,
                     title: r.get(1)?,
                     creation_time: r.get(2)?,
                     kind: r.get(3)?,
@@ -430,6 +433,7 @@ mod tests {
         FileChange {
             id,
             file: Some(File {
+                owner_id: 0,
                 id,
                 title: "Photo".into(),
                 creation_time: id,
@@ -508,6 +512,7 @@ mod tests {
             .map(|id| FileChange {
                 id,
                 file: Some(File {
+                    owner_id: 0,
                     id,
                     title: big.clone(),
                     creation_time: id,
@@ -731,6 +736,7 @@ mod issue16_benchmark {
         let change = FileChange {
             id: 1,
             file: Some(File {
+                owner_id: 0,
                 id: 1,
                 title: "one".into(),
                 creation_time: 1,

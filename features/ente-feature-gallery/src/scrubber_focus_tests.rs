@@ -116,6 +116,7 @@ fn focused_year_without_hover_has_no_pill() {
     use crate::machine::{Layout, LayoutState};
     use jiff::civil::date;
     let item = crate::Item {
+        owner_id: 0,
         id: 1,
         creation_time: 1,
         day: date(2026, 5, 20),

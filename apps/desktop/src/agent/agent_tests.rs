@@ -173,6 +173,7 @@ fn idle_waits_for_in_flight_thumbnails() {
     );
     let files: Vec<ente_store::File> = (1..=8)
         .map(|id| ente_store::File {
+            owner_id: 0,
             id,
             title: format!("{id}.jpg"),
             creation_time: 1_764_590_400_000_000 - id * 1_000,

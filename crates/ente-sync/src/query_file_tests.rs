@@ -360,6 +360,7 @@ fn fixture_page_and_text_caps_hold() {
     assert!(text.capacity() <= MAX_TEXT_BYTES);
     let files = (0..2000)
         .map(|id| ente_store::File {
+            owner_id: 0,
             id,
             title: "x".repeat(10_000),
             creation_time: id,

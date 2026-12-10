@@ -631,6 +631,7 @@ async fn envelope_lookup_failure_is_retryable() {
             &[ente_store::FileChange {
                 id: 9,
                 file: Some(ente_store::File {
+                    owner_id: 0,
                     id: 9,
                     title: "fixture".into(),
                     creation_time: 1,

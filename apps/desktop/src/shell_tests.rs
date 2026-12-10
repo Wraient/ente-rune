@@ -349,18 +349,21 @@ fn today_and_yesterday_labels_refresh_after_local_midnight_without_polling() {
             gallery.model.calendar = Calendar::new(TimeZone::UTC, start);
             gallery.model.items = vec![
                 Item {
+                    owner_id: 0,
                     id: 3,
                     creation_time: 3,
                     day: date(2026, 12, 2),
                     kind: ente_feature_gallery::FileKind::Image,
                 },
                 Item {
+                    owner_id: 0,
                     id: 2,
                     creation_time: 2,
                     day: date(2026, 12, 1),
                     kind: ente_feature_gallery::FileKind::Image,
                 },
                 Item {
+                    owner_id: 0,
                     id: 1,
                     creation_time: 1,
                     day: date(2026, 11, 30),
