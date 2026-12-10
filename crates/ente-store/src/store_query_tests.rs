@@ -15,6 +15,7 @@ fn change_with(id: i64, visibility: &str, creation_time: i64) -> FileChange {
     FileChange {
         id,
         file: Some(File {
+            owner_id: 0,
             id,
             title: "Photo".into(),
             creation_time,

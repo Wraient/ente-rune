@@ -166,6 +166,7 @@ pub(crate) fn replica_with_file(id: i64) -> Result<Store> {
         &[ente_store::FileChange {
             id,
             file: Some(File {
+                owner_id: 0,
                 id,
                 title: "photo.jpg".into(),
                 creation_time: 1,

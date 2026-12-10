@@ -40,6 +40,7 @@ fn shown(n: usize) -> (Model, Vec<GalleryEffect>) {
 
 pub(super) fn file(id: i64, micros: i64) -> ente_store::File {
     ente_store::File {
+        owner_id: 0,
         id,
         title: format!("{id}.jpg"),
         creation_time: micros,

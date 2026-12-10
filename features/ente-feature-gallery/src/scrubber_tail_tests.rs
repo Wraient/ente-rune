@@ -58,6 +58,7 @@ fn hover_at_the_tail_endpoint_previews_the_oldest_month() {
     let mut items = Vec::new();
     for i in 0..5i64 {
         items.push(crate::Item {
+            owner_id: 0,
             id: 6 - i,
             creation_time: 6 - i,
             day: date(2026, 12, 1),
@@ -65,6 +66,7 @@ fn hover_at_the_tail_endpoint_previews_the_oldest_month() {
         });
     }
     items.push(crate::Item {
+        owner_id: 0,
         id: 1,
         creation_time: 1,
         day: date(2026, 11, 30),
@@ -148,6 +150,7 @@ fn oldest_month_snap_uses_the_live_endpoint_not_the_tail_row() {
     for _ in 0..15 {
         items.push(crate::Item {
             id,
+            owner_id: 0,
             creation_time: id,
             day: date(2026, 11, 1),
             kind: crate::FileKind::Image,
@@ -156,6 +159,7 @@ fn oldest_month_snap_uses_the_live_endpoint_not_the_tail_row() {
     }
     for _ in 0..10 {
         items.push(crate::Item {
+            owner_id: 0,
             id,
             creation_time: id,
             day: date(2026, 10, 1),
@@ -164,6 +168,7 @@ fn oldest_month_snap_uses_the_live_endpoint_not_the_tail_row() {
         id -= 1;
     }
     items.push(crate::Item {
+        owner_id: 0,
         id,
         creation_time: id,
         day: date(2026, 9, 1),
@@ -225,12 +230,14 @@ fn packed_row_offset_space_names_one_month_across_drag_start() {
     let grid = Grid::for_width(1063.0);
     let items = vec![
         crate::Item {
+            owner_id: 0,
             id: 2,
             creation_time: 2,
             day: date(2026, 1, 1),
             kind: crate::FileKind::Image,
         },
         crate::Item {
+            owner_id: 0,
             id: 1,
             creation_time: 1,
             day: date(2025, 12, 31),
@@ -559,6 +566,7 @@ fn scrubber_drag_anchor_survives_the_sync_banner_being_removed() {
             .items
             .iter()
             .map(|item| ente_store::File {
+                owner_id: 0,
                 id: item.id,
                 title: String::new(),
                 creation_time: item.creation_time,
@@ -614,6 +622,7 @@ fn sync_hiding_the_rail_retires_a_held_drag() {
         .map(|i| {
             let id = 5 - i;
             crate::Item {
+                owner_id: 0,
                 id,
                 creation_time: id,
                 day: date(2026, 1, 1),

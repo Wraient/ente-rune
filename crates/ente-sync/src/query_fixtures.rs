@@ -273,6 +273,7 @@ impl World {
             &[ente_store::FileChange {
                 id,
                 file: Some(ente_store::File {
+                    owner_id: owner,
                     id,
                     title: metadata["title"].as_str().unwrap_or("Photo").into(),
                     creation_time,

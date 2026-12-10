@@ -343,6 +343,7 @@ fn seeded_replica(content: &[u8], title: &str) -> Arc<Mutex<Store>> {
                 id: 555,
                 file: Some(StoreFile {
                     id: 555,
+                    owner_id: 0,
                     title: title.into(),
                     creation_time: 1,
                     kind: "image".into(),

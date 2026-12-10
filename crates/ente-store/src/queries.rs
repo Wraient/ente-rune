@@ -144,6 +144,7 @@ fn file_row(r: &rusqlite::Row<'_>) -> Result<File> {
         width: r.get(4)?,
         height: r.get(5)?,
         visibility: r.get(6)?,
+        owner_id: 0,
     })
 }
 

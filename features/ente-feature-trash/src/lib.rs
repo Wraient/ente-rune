@@ -11,7 +11,7 @@ pub mod step;
 mod machine_tests;
 
 pub use machine::{
-    ConfirmKind, FailedOp, FileOpsEffect, FileOpsEvent, FileOpsState, PendingOp, TrashPageData, TrashViewEffect,
-    TrashViewEvent, TrashViewState,
+    ConfirmKind, FailedOp, FileOpsEffect, FileOpsEvent, FileOpsState, PendingOp, SelectionFile, TrashPageData,
+    TrashViewEffect, TrashViewEvent, TrashViewState,
 };
 pub use step::{step_file_ops, step_trash_view};

@@ -4,14 +4,21 @@
 use ente_sync::{LibraryVisibility, MutateFailure, MutateRefusal, MutateReply, TrashItem};
 
 use crate::machine::{
-    ConfirmKind, FailedOp, FileOpsEffect, FileOpsEvent, FileOpsState, PendingOp, TrashPageData, TrashViewEffect,
-    TrashViewEvent, TrashViewState,
+    ConfirmKind, FailedOp, FileOpsEffect, FileOpsEvent, FileOpsState, PendingOp, SelectionFile, TrashPageData,
+    TrashViewEffect, TrashViewEvent, TrashViewState,
 };
 use crate::step::{step_file_ops, step_trash_view};
+
+const ME: i64 = 7;
+
+fn sel(id: i64, owner_id: i64) -> SelectionFile {
+    SelectionFile { id, owner_id }
+}
 
 fn item(id: i64) -> TrashItem {
     TrashItem {
         id,
+        owner_id: ME,
         title: format!("photo-{id}.jpg"),
         kind: ente_sync::FileKind::Image,
         creation_time: Some(1_000_000),
@@ -26,7 +33,13 @@ fn item(id: i64) -> TrashItem {
 #[test]
 fn move_to_trash_confirms_then_emits_with_minted_attempt() {
     let mut state = FileOpsState::default();
-    let effects = step_file_ops(&mut state, FileOpsEvent::MoveToTrashRequested { files: vec![1, 2] });
+    let effects = step_file_ops(
+        &mut state,
+        FileOpsEvent::MoveToTrashRequested {
+            files: vec![sel(1, ME), sel(2, ME)],
+            user_id: ME,
+        },
+    );
     assert!(effects.is_empty());
     assert_eq!(
         state,
@@ -65,17 +78,46 @@ fn move_to_trash_confirms_then_emits_with_minted_attempt() {
 fn confirmation_dismiss_loses_nothing_and_empty_requests_are_noops() {
     let mut state = FileOpsState::default();
     for event in [
-        FileOpsEvent::MoveToTrashRequested { files: vec![] },
-        FileOpsEvent::DeletePermanentlyRequested { files: vec![] },
-        FileOpsEvent::RestoreRequested { files: vec![] },
-        FileOpsEvent::ArchiveFilesRequested { files: vec![] },
-        FileOpsEvent::UnarchiveFilesRequested { files: vec![] },
+        FileOpsEvent::MoveToTrashRequested {
+            files: vec![],
+            user_id: ME,
+        },
+        FileOpsEvent::DeletePermanentlyRequested {
+            files: vec![],
+            user_id: ME,
+        },
+        FileOpsEvent::RestoreRequested {
+            files: vec![],
+            user_id: ME,
+        },
+        FileOpsEvent::ArchiveFilesRequested {
+            files: vec![],
+            user_id: ME,
+        },
+        FileOpsEvent::UnarchiveFilesRequested {
+            files: vec![],
+            user_id: ME,
+        },
     ] {
         assert!(step_file_ops(&mut state, event).is_empty());
         assert_eq!(state, FileOpsState::default());
     }
 
-    step_file_ops(&mut state, FileOpsEvent::DeletePermanentlyRequested { files: vec![9] });
+    step_file_ops(
+        &mut state,
+        FileOpsEvent::DeletePermanentlyRequested {
+            files: vec![sel(9, ME)],
+            user_id: ME,
+        },
+    );
+    assert_eq!(
+        state,
+        FileOpsState::Confirming {
+            kind: ConfirmKind::DeletePermanently,
+            files: vec![9],
+            next_attempt: 1
+        }
+    );
     let effects = step_file_ops(&mut state, FileOpsEvent::ConfirmDismissed);
     assert!(effects.is_empty());
     assert_eq!(state, FileOpsState::Idle { next_attempt: 1 });
@@ -84,7 +126,13 @@ fn confirmation_dismiss_loses_nothing_and_empty_requests_are_noops() {
 #[test]
 fn archive_files_skips_confirmation_and_restore_chooses_destination() {
     let mut state = FileOpsState::default();
-    let effects = step_file_ops(&mut state, FileOpsEvent::ArchiveFilesRequested { files: vec![3] });
+    let effects = step_file_ops(
+        &mut state,
+        FileOpsEvent::ArchiveFilesRequested {
+            files: vec![sel(3, ME)],
+            user_id: ME,
+        },
+    );
     assert_eq!(
         effects,
         vec![FileOpsEffect::SetFileVisibility {
@@ -95,7 +143,13 @@ fn archive_files_skips_confirmation_and_restore_chooses_destination() {
     );
 
     let mut state = FileOpsState::default();
-    step_file_ops(&mut state, FileOpsEvent::RestoreRequested { files: vec![4] });
+    step_file_ops(
+        &mut state,
+        FileOpsEvent::RestoreRequested {
+            files: vec![sel(4, ME)],
+            user_id: ME,
+        },
+    );
     assert_eq!(
         state,
         FileOpsState::ChoosingDestination {
@@ -114,7 +168,13 @@ fn archive_files_skips_confirmation_and_restore_chooses_destination() {
     );
 
     let mut state = FileOpsState::default();
-    step_file_ops(&mut state, FileOpsEvent::RestoreRequested { files: vec![4] });
+    step_file_ops(
+        &mut state,
+        FileOpsEvent::RestoreRequested {
+            files: vec![sel(4, ME)],
+            user_id: ME,
+        },
+    );
     assert!(step_file_ops(&mut state, FileOpsEvent::DestinationCancelled).is_empty());
     assert_eq!(state, FileOpsState::Idle { next_attempt: 1 });
 }
@@ -261,15 +321,41 @@ fn trash_view_empty_flow_confirms_reloads_and_retries() {
         other => panic!("expected Failed, got {other:?}"),
     }
 
+    // Retry reloads instead of resending: emptying needs a fresh confirmation
+    // covering anything trashed since the failed attempt.
     let effects = step_trash_view(&mut state, TrashViewEvent::RetryRequested);
-    assert_eq!(effects, vec![TrashViewEffect::EmptyTrash { attempt: 4 }]);
+    assert_eq!(effects, vec![TrashViewEffect::LoadTrashPage { attempt: 4, offset: 0 }]);
+    assert!(matches!(state, TrashViewState::Loading { attempt: 4, .. }));
+}
 
-    let effects = step_trash_view(
+#[test]
+fn trash_view_load_requested_during_load_more_restarts_the_chain() {
+    let mut state = TrashViewState::Ready {
+        page: TrashPageData {
+            items: vec![item(2)],
+            total: 2,
+            next_offset: Some(1),
+            next_attempt: 3,
+        },
+    };
+    let effects = step_trash_view(&mut state, TrashViewEvent::LoadMoreRequested);
+    assert_eq!(effects, vec![TrashViewEffect::LoadTrashPage { attempt: 3, offset: 1 }]);
+
+    // A sync invalidates the offset chain: LoadRequested restarts at page one
+    // and the in-flight continuation answer becomes stale.
+    let effects = step_trash_view(&mut state, TrashViewEvent::LoadRequested);
+    assert_eq!(effects, vec![TrashViewEffect::LoadTrashPage { attempt: 4, offset: 0 }]);
+    assert!(matches!(state, TrashViewState::Loading { attempt: 4, .. }));
+    step_trash_view(
         &mut state,
-        TrashViewEvent::EngineReply(MutateReply::TrashEmptied { attempt: 4 }),
+        TrashViewEvent::PageLoaded {
+            attempt: 3,
+            items: vec![item(1)],
+            total: 1,
+            next_offset: None,
+        },
     );
-    assert_eq!(effects, vec![TrashViewEffect::LoadTrashPage { attempt: 5, offset: 0 }]);
-    assert!(matches!(state, TrashViewState::Loading { attempt: 5, .. }));
+    assert!(matches!(state, TrashViewState::Loading { attempt: 4, .. }));
 }
 
 #[test]
@@ -305,12 +391,12 @@ fn trash_view_empty_request_on_empty_trash_is_noop_and_first_load_failure_retrie
 fn trash_view_load_requested_over_default_state_emits_first_page() {
     let mut state = TrashViewState::default();
     let effects = step_trash_view(&mut state, TrashViewEvent::LoadRequested);
-    assert_eq!(effects, vec![TrashViewEffect::LoadTrashPage { attempt: 1, offset: 0 }]);
+    assert_eq!(effects, vec![TrashViewEffect::LoadTrashPage { attempt: 2, offset: 0 }]);
     assert_eq!(
         state,
         TrashViewState::Loading {
-            attempt: 1,
-            next_attempt: 2
+            attempt: 2,
+            next_attempt: 3
         }
     );
 }
@@ -331,6 +417,117 @@ fn trash_view_empty_trash_keys_on_total_not_loaded_items() {
     assert!(matches!(state, TrashViewState::ConfirmingEmpty { .. }));
 }
 
+#[test]
+fn mixed_owner_selection_sends_only_owned_files() {
+    let mixed = || vec![sel(1, ME), sel(2, 99), sel(3, ME)];
+
+    // Move to trash: confirmation carries owned ids only.
+    let mut state = FileOpsState::default();
+    step_file_ops(
+        &mut state,
+        FileOpsEvent::MoveToTrashRequested {
+            files: mixed(),
+            user_id: ME,
+        },
+    );
+    assert_eq!(
+        state,
+        FileOpsState::Confirming {
+            kind: ConfirmKind::MoveToTrash,
+            files: vec![1, 3],
+            next_attempt: 1
+        }
+    );
+    let effects = step_file_ops(&mut state, FileOpsEvent::ConfirmAccepted);
+    assert_eq!(
+        effects,
+        vec![FileOpsEffect::MoveToTrash {
+            attempt: 1,
+            files: vec![1, 3]
+        }]
+    );
+
+    // Archive acts at once on owned ids only.
+    let mut state = FileOpsState::default();
+    let effects = step_file_ops(
+        &mut state,
+        FileOpsEvent::ArchiveFilesRequested {
+            files: mixed(),
+            user_id: ME,
+        },
+    );
+    assert_eq!(
+        effects,
+        vec![FileOpsEffect::SetFileVisibility {
+            attempt: 1,
+            files: vec![1, 3],
+            visibility: LibraryVisibility::Archived
+        }]
+    );
+
+    // A selection with no owned files is a no-op in every flow.
+    let mut state = FileOpsState::default();
+    for event in [
+        FileOpsEvent::MoveToTrashRequested {
+            files: vec![sel(2, 99)],
+            user_id: ME,
+        },
+        FileOpsEvent::ArchiveFilesRequested {
+            files: vec![sel(2, 99)],
+            user_id: ME,
+        },
+        FileOpsEvent::UnarchiveFilesRequested {
+            files: vec![sel(2, 99)],
+            user_id: ME,
+        },
+    ] {
+        assert!(step_file_ops(&mut state, event).is_empty());
+        assert_eq!(state, FileOpsState::default());
+    }
+}
+
+#[test]
+fn unarchive_files_emits_visible_for_owned_files() {
+    let mut state = FileOpsState::default();
+    let effects = step_file_ops(
+        &mut state,
+        FileOpsEvent::UnarchiveFilesRequested {
+            files: vec![sel(5, ME)],
+            user_id: ME,
+        },
+    );
+    assert_eq!(
+        effects,
+        vec![FileOpsEffect::SetFileVisibility {
+            attempt: 1,
+            files: vec![5],
+            visibility: LibraryVisibility::Visible
+        }]
+    );
+    step_file_ops(
+        &mut state,
+        FileOpsEvent::EngineReply(MutateReply::FileVisibilitySet { attempt: 1 }),
+    );
+    assert_eq!(state, FileOpsState::Idle { next_attempt: 2 });
+}
+
+#[test]
+fn trash_view_refresh_during_empty_confirmation_reloads() {
+    let mut state = TrashViewState::Ready {
+        page: TrashPageData {
+            items: vec![item(1)],
+            total: 1,
+            next_offset: None,
+            next_attempt: 3,
+        },
+    };
+    step_trash_view(&mut state, TrashViewEvent::EmptyTrashRequested);
+    assert!(matches!(state, TrashViewState::ConfirmingEmpty { .. }));
+    let effects = step_trash_view(&mut state, TrashViewEvent::LoadRequested);
+    assert_eq!(effects, vec![TrashViewEffect::LoadTrashPage { attempt: 3, offset: 0 }]);
+    assert!(matches!(state, TrashViewState::Loading { attempt: 3, .. }));
+}
+
 #[ignore = "slice T1: engine answers MoveToTrash against a mock server"]
 #[test]
 fn engine_move_to_trash_round_trip() {}
@@ -338,6 +535,10 @@ fn engine_move_to_trash_round_trip() {}
 #[ignore = "slice T2: trash screen and confirmation dialog scenes"]
 #[test]
 fn trash_view_renders_named_scenes() {}
+
+#[ignore = "slice T2: Archive screen selection offers Unarchive via FileOps"]
+#[test]
+fn archive_screen_unarchive_selection() {}
 
 #[ignore = "slice T4: shell selection-to-trash agent journey"]
 #[test]

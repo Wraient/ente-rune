@@ -55,6 +55,7 @@ fn width_gate_suppression_uses_the_mount_machine() {
         .map(|i| {
             let id = 5 - i;
             crate::Item {
+                owner_id: 0,
                 id,
                 creation_time: id,
                 day: date(2026, 1, 1),
@@ -100,6 +101,7 @@ fn offset_space_hover_uses_the_marker_maximum() {
     let mut items = Vec::new();
     for i in 0..5i64 {
         items.push(crate::Item {
+            owner_id: 0,
             id: 6 - i,
             creation_time: 6 - i,
             day: date(2026, 12, 1),
@@ -107,6 +109,7 @@ fn offset_space_hover_uses_the_marker_maximum() {
         });
     }
     items.push(crate::Item {
+        owner_id: 0,
         id: 1,
         creation_time: 1,
         day: date(2026, 11, 30),

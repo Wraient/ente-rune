@@ -91,6 +91,7 @@ fn real_engine(
                 &[ente_store::FileChange {
                     id: cover,
                     file: Some(ente_store::File {
+                        owner_id: 0,
                         id: cover,
                         title: format!("{cover}.jpg"),
                         creation_time: 2,

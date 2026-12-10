@@ -361,6 +361,7 @@ async fn install_failure_through_fetch_child() -> Result<()> {
         &[ente_store::FileChange {
             id: 9,
             file: Some(ente_store::File {
+                owner_id: 0,
                 id: 9,
                 title: "fixture".into(),
                 creation_time: 1,

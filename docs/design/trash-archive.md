@@ -43,10 +43,17 @@ permanently deleted from your Ente account.` / `Delete`. Empty trash —
 account.` / `Empty trash`.
 
 Only owned files are dispatched (`use-selected-file-operations.ts:204`
-filters `selectedOwnCount` and notes unowned files afterwards). Parity
-decision: the host hands the machine an already owner-filtered selection;
-the unowned-files note dialog is host UI in the wiring slice, not machine
-state.
+filters `selectedOwnCount` and notes unowned files afterwards). The machine
+enforces this: requests carry `SelectionFile { id, owner_id }` plus the
+signed-in `user_id`, and only owned ids reach Confirming/Pending/effects
+(pinned by `mixed_owner_selection_sends_only_owned_files`). The types carry
+the owner now: `TrashItem.owner_id` is populated in this PR (from the trash
+entry), store `File.owner_id` and gallery `Item.owner_id` are fields whose
+population lands with their producers — T1 adds the store column/migration
+and replica upsert, the gallery mapping already reads the field, and the
+fixture library carries 0. The unowned-files note dialog stays host UI in
+T4, which can compare the selection it sent against the machine's filtered
+ids.
 
 ## Ownership decision
 
@@ -56,17 +63,27 @@ state.
   through the same selection operation path as trash
   (`utils/file/index.ts:104-136` `performFileOp`), sharing the pending /
   failed lifecycle; splitting it into the gallery would duplicate it.
-- Album archive/unarchive belongs to `ente-feature-albums` (slice T3):
-  official puts it in the album header (`CollectionHeader.tsx:427`), and
-  the albums feature already owns the `archived` flag, the Archived
-  section, and the owned/shared distinction that selects the magic-metadata
-  route. Its machine events land in T3; the engine contract it needs is
-  already in this PR.
-- The Archive pseudo screen (individually archived files) is a read-only
+- Album archive/unarchive belongs to `ente-feature-albums`, split because
+  the reachable screen does not exist yet: today the albums loader drops
+  every archived summary (`loader.rs:204`) and there is no Archived section,
+  so an archived album would vanish with no way back. T3a keeps archived
+  albums in the loader and lists them in an Archived section, where
+  Electron shows them in its `archive-albums` mode
+  (`AlbumsSection.tsx:141-145`, `AlbumsNavigation.tsx:52`); only then does
+  T3b add archive/unarchive actions (official header actions,
+  `CollectionHeader.tsx:427-441,558`), so users can always find an album
+  again before they can archive it. The engine contract is already in this
+  PR.
+- The Archive pseudo screen (individually archived files) is a selectable
   paged grid over the existing `Query::Archive`; slice T2 ships its screen
   machine with its view (designs-are-code), needing no new contract here.
-  The Trash screen machine is in this PR because Empty trash gives it a
-  mutation lifecycle later slices must build against now.
+  Its selection offers Unarchive — the only entry point, since archived
+  files are hidden from All (official offers Unarchive in the archive
+  pseudo-collection, `SelectedFileOptions.tsx:127,288-291`) — dispatched as
+  `FileOpsEvent::UnarchiveFilesRequested` through the machine in this PR
+  (stub: `archive_screen_unarchive_selection`, T2). The Trash screen
+  machine is in this PR because Empty trash gives it a mutation lifecycle
+  later slices must build against now.
 
 ## Engine contract
 
@@ -80,7 +97,12 @@ like official; a failure stops later batches while earlier ones stay
 committed, and the next sync reconciles. The UI machine never holds keys:
 restore re-wrapping and magic-metadata version merges happen in T1 from
 replica envelopes. `Command::Mutate` / `Event::Mutate` reuse the existing
-placeholder seam in `mutate.rs` / `runner.rs`.
+placeholder seam in `mutate.rs` / `runner.rs`. `Event::Mutate` sits in the
+event queue's non-evictable terminal set (`events.rs`), so a full queue can
+never drop the reply a Pending/Emptying machine is waiting on. The shell
+serializes mutations across both machines (one in flight at a time) and
+routes each reply to the machine that issued it, since attempt counters are
+per-machine.
 
 ## UI machines
 
@@ -101,18 +123,23 @@ the exact operation for a fresh-attempt `Retry` or `FailureDismissed` to
 Trash view (`TrashViewState`): `Loading`, `Ready`, `LoadingMore`,
 `ConfirmingEmpty`, `Emptying`, `Failed` (retrying first load, load-more from
 its stored offset, or the empty mutation). Page answers carry the load
-attempt; stale pages change nothing. A successful empty reloads page one
+attempt; stale pages change nothing. `LoadRequested` during `LoadingMore`
+restarts the chain at page one (the host sends it on replica sync, so pages
+never mix snapshots). A failed empty retries by reloading page one, never by
+resending: emptying again needs a fresh confirmation covering anything
+trashed since. A successful empty reloads page one
 (official navigates away from the emptied trash; reloading shows the empty
 state in place — a deliberate, no-worse difference recorded here).
 
 ## Slices (each branches from main after this PR; ≤1,000 counted lines)
 
-| Slice | Owner area | Scope |
+| Slice | Files owned | Scope |
 |---|---|---|
-| T1 | `crates/ente-sync` (`mutate.rs`, runner arm) | Real mutations behind a mock server: the six endpoints above, batching, restore key re-wrap, magic-metadata version merges, cursor-read empty, one terminal reply each; sync-after-mutation reconcile |
-| T2 | `features/ente-feature-trash` (view) | Trash screen (paged `Query::Trash`, days-left overlay, Empty trash), confirmation dialogs with official copy, Archive pseudo screen machine + view, named scenes |
-| T3 | `features/ente-feature-albums` | Album archive/unarchive machine events and header/menu actions over `SetCollectionVisibility` |
-| T4 | `apps/desktop` | Selection-bar/context actions dispatching `FileOpsEvent` (owner-filtered), sidebar Trash/Archive navigation, `trash_link.rs` effect draining and `Event::Mutate` mapping, agent-drive select→trash→restore journey |
+| T1 | `crates/ente-sync/src/mutate.rs`, `crates/ente-sync/src/mutate_tests.rs` (new), `crates/ente-sync/src/runner.rs` (arm only), `crates/ente-store/src/migration_006.sql` (new), `crates/ente-store/src/lib.rs`, `queries.rs` | Real mutations behind a mock server: the six endpoints above, batching, restore key re-wrap, magic-metadata version merges, cursor-read empty, one terminal reply each; sync-after-mutation reconcile; `owner_id` column/migration backfilled from stored envelopes (memberships/trash `remote_json`) so unchanged-cursor rows keep owners; retries skip already-committed ids; admission bounds undrained mutation replies; `TrashList` carries the trash cursor and `EmptyTrash` posts the confirmed cutoff so execution deletes only what was confirmed |
+| T2 | `features/ente-feature-trash/src/view.rs` (new), `view_tests.rs` (new), `fixture.rs` (new), `Cargo.toml` (UI deps) | Trash screen (paged `Query::Trash`, days-left overlay, Empty trash), confirmation dialogs with official copy, selectable Archive screen offering Unarchive |
+| T3a | `features/ente-feature-albums/src/loader.rs`, `sections.rs`, `loader_tests.rs`, `sections_tests.rs` | Keep archived albums in the loader; Archived albums listing (`archive-albums` mode) |
+| T3b | `features/ente-feature-albums/src/machine.rs`, `view.rs`, `machine_tests.rs`, `view_tests.rs` | Album archive/unarchive actions over `SetCollectionVisibility` |
+| T4 | `apps/desktop/src/trash_link.rs` (new), `apps/desktop/src/lib.rs`, `apps/desktop/Cargo.toml`, `tests/visual/baselines/` | Selection actions, screen composition and scene registration, effect draining, agent journey. Sidebar Trash/Archive entries belong to the pending gallery navigation slice (`features/ente-feature-gallery` sidebar files); T4 only consumes its open-screen intents and edits no gallery file |
 
 ## Untested here
 

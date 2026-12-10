@@ -33,6 +33,7 @@ fn dense(height: f32, width: f32, scale: f32, items: usize) -> (Model, Range<usi
     let day = calendar.today();
     let items: Vec<Item> = (1..=items as i64)
         .map(|id| Item {
+            owner_id: 0,
             id,
             creation_time: id,
             day,

@@ -474,36 +474,42 @@ mod tests {
         // row below December: different offsets, newest first.
         let items = vec![
             Item {
+                owner_id: 0,
                 id: 6,
                 creation_time: 6,
                 day: date(2026, 12, 1),
                 kind: crate::FileKind::Image,
             },
             Item {
+                owner_id: 0,
                 id: 5,
                 creation_time: 5,
                 day: date(2026, 12, 1),
                 kind: crate::FileKind::Image,
             },
             Item {
+                owner_id: 0,
                 id: 4,
                 creation_time: 4,
                 day: date(2026, 12, 1),
                 kind: crate::FileKind::Image,
             },
             Item {
+                owner_id: 0,
                 id: 3,
                 creation_time: 3,
                 day: date(2026, 12, 1),
                 kind: crate::FileKind::Image,
             },
             Item {
+                owner_id: 0,
                 id: 2,
                 creation_time: 2,
                 day: date(2026, 12, 1),
                 kind: crate::FileKind::Image,
             },
             Item {
+                owner_id: 0,
                 id: 1,
                 creation_time: 1,
                 day: date(2026, 11, 30),

@@ -172,6 +172,7 @@ fn seeded_replica(albums: &[(Value, Key)], file_id: i64) -> Result<Store> {
         &[ente_store::FileChange {
             id: file_id,
             file: Some(File {
+                owner_id: 0,
                 id: file_id,
                 title: "photo.jpg".into(),
                 creation_time: 1,

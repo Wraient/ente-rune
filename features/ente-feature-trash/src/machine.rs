@@ -1,31 +1,36 @@
-//! Types for the file-operations and trash-view machines ([`crate::step`]).
-//! Official flow at rev `82415edd`: Move to trash asks first
-//! (`dialog-attributes.tsx:5`), Delete permanently asks first
-//! (`use-file-context-actions.ts:76`), Restore opens the collection selector
-//! with no confirmation (`use-file-context-actions.ts:90`), Archive/Unarchive
-//! files act at once (`utils/file/index.ts:104`), Empty trash asks first and
-//! its button shows only for a non-empty trash
-//! (`CollectionHeader.tsx:354,935`). Only owned files are ever handed in
-//! (`use-selected-file-operations.ts:204`). Foreign or stale engine replies
-//! change nothing.
+//! File-operations and trash-view machine types ([`crate::step`]); official flow at
+//! rev `82415edd`: Move/Delete permanently ask first
+//! (`dialog-attributes.tsx:5`, `use-file-context-actions.ts:76`), Restore
+//! opens the selector (`use-file-context-actions.ts:90`), Archive/Unarchive act at
+//! once (`utils/file/index.ts:104`), Empty trash asks (`CollectionHeader.tsx:354,935`).
 
 use ente_sync::{LibraryVisibility, MutateReply, TrashItem};
 
-/// Next attempt to mint, plus its successor; `None` at exhaustion (attempt 0
-/// is never minted).
+/// Next attempt plus successor; `None` at exhaustion (0 is never minted).
 pub(crate) fn mint(next: u64) -> Option<(u64, u64)> {
     Some((next, next.checked_add(1)?))
 }
 
-/// The two operations behind a confirmation dialog.
+/// One selected file: id plus replica-recorded owner, so the machine keeps
+/// only the signed-in user's files (`use-selected-file-operations.ts:204`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectionFile {
+    pub id: i64,
+    pub owner_id: i64,
+}
+
+/// The owned ids of a selection, in selection order.
+pub(crate) fn owned_ids(files: &[SelectionFile], user_id: i64) -> Vec<i64> {
+    files.iter().filter(|f| f.owner_id == user_id).map(|f| f.id).collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfirmKind {
     MoveToTrash,
     DeletePermanently,
 }
 
-/// One operation awaiting its engine answer. Variants carry only the data
-/// valid for that operation.
+/// One operation awaiting its engine answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PendingOp {
     MoveToTrash {
@@ -44,14 +49,13 @@ pub enum PendingOp {
     },
 }
 
-/// Selection operations over files: trash, permanent delete, restore and
-/// file archive. Album archive lives in `ente-feature-albums` (T3).
+/// Selection operations over files; album archive lives in T3.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileOpsState {
     Idle {
         next_attempt: u64,
     },
-    /// A confirmation dialog is open; dismissing loses nothing.
+    /// Confirmation dialog open; dismissing loses nothing.
     Confirming {
         kind: ConfirmKind,
         files: Vec<i64>,
@@ -62,7 +66,7 @@ pub enum FileOpsState {
         files: Vec<i64>,
         next_attempt: u64,
     },
-    /// The engine holds the live attempt; only its reply applies.
+    /// Engine holds the live attempt; only its reply applies.
     Pending {
         attempt: u64,
         op: PendingOp,
@@ -83,11 +87,11 @@ impl Default for FileOpsState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileOpsEvent {
-    MoveToTrashRequested { files: Vec<i64> },
-    DeletePermanentlyRequested { files: Vec<i64> },
-    RestoreRequested { files: Vec<i64> },
-    ArchiveFilesRequested { files: Vec<i64> },
-    UnarchiveFilesRequested { files: Vec<i64> },
+    MoveToTrashRequested { files: Vec<SelectionFile>, user_id: i64 },
+    DeletePermanentlyRequested { files: Vec<SelectionFile>, user_id: i64 },
+    RestoreRequested { files: Vec<SelectionFile>, user_id: i64 },
+    ArchiveFilesRequested { files: Vec<SelectionFile>, user_id: i64 },
+    UnarchiveFilesRequested { files: Vec<SelectionFile>, user_id: i64 },
     DestinationChosen { collection: i64 },
     DestinationCancelled,
     ConfirmAccepted,
@@ -142,9 +146,7 @@ pub(crate) fn effect_for(attempt: u64, op: &PendingOp) -> FileOpsEffect {
     }
 }
 
-/// How a reply answers the pending operation: its own success, its failure,
-/// or not ours at all (foreign attempt, or a success kind that does not match
-/// the operation).
+/// How a reply answers the pending operation: success, failure, or not ours.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReplyClass {
     Succeeded,
@@ -152,28 +154,24 @@ pub(crate) enum ReplyClass {
 }
 
 pub(crate) fn classify(reply: MutateReply, attempt: u64, op: &PendingOp) -> Option<ReplyClass> {
+    if reply.attempt() != attempt {
+        return None;
+    }
     use MutateReply as R;
     match reply {
-        R::MovedToTrash { attempt: a } if a == attempt && matches!(op, PendingOp::MoveToTrash { .. }) => {
+        R::Failed { .. } | R::Refused { .. } => Some(ReplyClass::Failed),
+        R::MovedToTrash { .. } if matches!(op, PendingOp::MoveToTrash { .. }) => Some(ReplyClass::Succeeded),
+        R::DeletedPermanently { .. } if matches!(op, PendingOp::DeletePermanently { .. }) => {
             Some(ReplyClass::Succeeded)
         }
-        R::DeletedPermanently { attempt: a } if a == attempt && matches!(op, PendingOp::DeletePermanently { .. }) => {
-            Some(ReplyClass::Succeeded)
-        }
-        R::Restored { attempt: a, .. } if a == attempt && matches!(op, PendingOp::Restore { .. }) => {
-            Some(ReplyClass::Succeeded)
-        }
-        R::FileVisibilitySet { attempt: a } if a == attempt && matches!(op, PendingOp::SetFileVisibility { .. }) => {
-            Some(ReplyClass::Succeeded)
-        }
-        R::TrashEmptied { .. } | R::CollectionVisibilitySet { .. } => None,
-        R::Failed { attempt: a, .. } | R::Refused { attempt: a, .. } if a == attempt => Some(ReplyClass::Failed),
+        R::Restored { .. } if matches!(op, PendingOp::Restore { .. }) => Some(ReplyClass::Succeeded),
+        R::FileVisibilitySet { .. } if matches!(op, PendingOp::SetFileVisibility { .. }) => Some(ReplyClass::Succeeded),
         R::MovedToTrash { .. }
         | R::DeletedPermanently { .. }
         | R::Restored { .. }
         | R::FileVisibilitySet { .. }
-        | R::Failed { .. }
-        | R::Refused { .. } => None,
+        | R::TrashEmptied { .. }
+        | R::CollectionVisibilitySet { .. } => None,
     }
 }
 
@@ -185,9 +183,7 @@ pub enum FailedOp {
     EmptyTrash,
 }
 
-/// One loaded page set plus typing for the next attempt. Carried unchanged
-/// through the confirm/empty/failure states so dismissing restores `Ready`
-/// exactly.
+/// Loaded pages plus next-attempt typing, carried through confirm/empty/failure.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrashPageData {
     pub items: Vec<TrashItem>,
@@ -196,10 +192,8 @@ pub struct TrashPageData {
     pub next_attempt: u64,
 }
 
-/// The Trash screen: paged trash rows plus Empty trash. Page answers arrive
-/// from the host loader running `Query::Trash`; mutations answer through the
-/// engine. Each tile's days-left label formats its `delete_by` relative to
-/// now (official `FileList.tsx:1215,1278`).
+/// Trash screen over `Query::Trash` pages. Days-left labels format each
+/// item's `delete_by` relative to now (`FileList.tsx:1215,1278`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum TrashViewState {
     Loading {
@@ -214,7 +208,6 @@ pub enum TrashViewState {
         offset: usize,
         attempt: u64,
     },
-    /// The Empty trash confirmation is open; dismissing restores `Ready`.
     ConfirmingEmpty {
         page: TrashPageData,
     },

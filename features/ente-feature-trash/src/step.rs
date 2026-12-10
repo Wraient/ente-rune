@@ -5,7 +5,7 @@ use ente_sync::{LibraryVisibility, MutateReply};
 
 use crate::machine::{
     ConfirmKind, FailedOp, FileOpsEffect, FileOpsEvent, FileOpsState, PendingOp, ReplyClass, TrashPageData,
-    TrashViewEffect, TrashViewEvent, TrashViewState, classify, effect_for, mint,
+    TrashViewEffect, TrashViewEvent, TrashViewState, classify, effect_for, mint, owned_ids,
 };
 
 fn pending_op(kind: ConfirmKind, files: Vec<i64>) -> PendingOp {
@@ -15,8 +15,44 @@ fn pending_op(kind: ConfirmKind, files: Vec<i64>) -> PendingOp {
     }
 }
 
-/// Enters `Pending` with the operation's effect, or restores via `restore`
-/// when no attempt can be minted.
+/// Idle confirmation request: empty selection stays idle.
+fn idle_confirm(
+    state: &mut FileOpsState,
+    idle: FileOpsState,
+    kind: ConfirmKind,
+    files: Vec<i64>,
+    next_attempt: u64,
+) -> Vec<FileOpsEffect> {
+    *state = if files.is_empty() {
+        idle
+    } else {
+        FileOpsState::Confirming {
+            kind,
+            files,
+            next_attempt,
+        }
+    };
+    vec![]
+}
+
+/// Idle visibility request: empty stays idle, else pending at once.
+fn idle_visibility(
+    state: &mut FileOpsState,
+    idle: FileOpsState,
+    next_attempt: u64,
+    files: Vec<i64>,
+    visibility: LibraryVisibility,
+) -> Vec<FileOpsEffect> {
+    if files.is_empty() {
+        *state = idle;
+        vec![]
+    } else {
+        let op = PendingOp::SetFileVisibility { files, visibility };
+        start_pending(state, next_attempt, op, || FileOpsState::Idle { next_attempt })
+    }
+}
+
+/// Enters `Pending` with its effect, or restores when no attempt can be minted.
 fn start_pending(
     state: &mut FileOpsState,
     next_attempt: u64,
@@ -48,31 +84,16 @@ pub fn step_file_ops(state: &mut FileOpsState, event: FileOpsEvent) -> Vec<FileO
     let old = std::mem::take(state);
     match old {
         s @ S::Idle { next_attempt } => match event {
-            E::MoveToTrashRequested { files } => {
-                *state = if files.is_empty() {
-                    s
-                } else {
-                    S::Confirming {
-                        kind: ConfirmKind::MoveToTrash,
-                        files,
-                        next_attempt,
-                    }
-                };
-                vec![]
+            E::MoveToTrashRequested { files, user_id } => {
+                let files = owned_ids(&files, user_id);
+                idle_confirm(state, s, ConfirmKind::MoveToTrash, files, next_attempt)
             }
-            E::DeletePermanentlyRequested { files } => {
-                *state = if files.is_empty() {
-                    s
-                } else {
-                    S::Confirming {
-                        kind: ConfirmKind::DeletePermanently,
-                        files,
-                        next_attempt,
-                    }
-                };
-                vec![]
+            E::DeletePermanentlyRequested { files, user_id } => {
+                let files = owned_ids(&files, user_id);
+                idle_confirm(state, s, ConfirmKind::DeletePermanently, files, next_attempt)
             }
-            E::RestoreRequested { files } => {
+            E::RestoreRequested { files, user_id } => {
+                let files = owned_ids(&files, user_id);
                 *state = if files.is_empty() {
                     s
                 } else {
@@ -80,29 +101,13 @@ pub fn step_file_ops(state: &mut FileOpsState, event: FileOpsEvent) -> Vec<FileO
                 };
                 vec![]
             }
-            E::ArchiveFilesRequested { files } => {
-                if files.is_empty() {
-                    *state = s;
-                    vec![]
-                } else {
-                    let op = PendingOp::SetFileVisibility {
-                        files,
-                        visibility: LibraryVisibility::Archived,
-                    };
-                    start_pending(state, next_attempt, op, || S::Idle { next_attempt })
-                }
+            E::ArchiveFilesRequested { files, user_id } => {
+                let files = owned_ids(&files, user_id);
+                idle_visibility(state, s, next_attempt, files, LibraryVisibility::Archived)
             }
-            E::UnarchiveFilesRequested { files } => {
-                if files.is_empty() {
-                    *state = s;
-                    vec![]
-                } else {
-                    let op = PendingOp::SetFileVisibility {
-                        files,
-                        visibility: LibraryVisibility::Visible,
-                    };
-                    start_pending(state, next_attempt, op, || S::Idle { next_attempt })
-                }
+            E::UnarchiveFilesRequested { files, user_id } => {
+                let files = owned_ids(&files, user_id);
+                idle_visibility(state, s, next_attempt, files, LibraryVisibility::Visible)
             }
             E::DestinationChosen { .. }
             | E::DestinationCancelled
@@ -244,8 +249,7 @@ pub fn step_file_ops(state: &mut FileOpsState, event: FileOpsEvent) -> Vec<FileO
     }
 }
 
-/// Enters `Loading` for `offset` with its load effect, or restores via
-/// `restore` when no attempt can be minted.
+/// Enters `Loading` for `offset`, or restores when no attempt can be minted.
 fn start_load(
     state: &mut TrashViewState,
     next_attempt: u64,
@@ -262,6 +266,45 @@ fn start_load(
         }
         None => {
             *state = restore();
+            vec![]
+        }
+    }
+}
+
+/// Enters `LoadingMore` for `offset`, or restores via `restore`.
+fn start_loading_more(
+    state: &mut TrashViewState,
+    mut page: TrashPageData,
+    offset: usize,
+    restore: impl FnOnce(TrashPageData) -> TrashViewState,
+) -> Vec<TrashViewEffect> {
+    match mint(page.next_attempt) {
+        Some((attempt, after)) => {
+            page.next_attempt = after;
+            *state = TrashViewState::LoadingMore { page, offset, attempt };
+            vec![TrashViewEffect::LoadTrashPage { attempt, offset }]
+        }
+        None => {
+            *state = restore(page);
+            vec![]
+        }
+    }
+}
+
+/// Enters `Emptying`, or restores via `restore`.
+fn start_emptying(
+    state: &mut TrashViewState,
+    mut page: TrashPageData,
+    restore: impl FnOnce(TrashPageData) -> TrashViewState,
+) -> Vec<TrashViewEffect> {
+    match mint(page.next_attempt) {
+        Some((attempt, after)) => {
+            page.next_attempt = after;
+            *state = TrashViewState::Emptying { attempt, page };
+            vec![TrashViewEffect::EmptyTrash { attempt }]
+        }
+        None => {
+            *state = restore(page);
             vec![]
         }
     }
@@ -321,13 +364,8 @@ pub fn step_trash_view(state: &mut TrashViewState, event: TrashViewEvent) -> Vec
                 *state = S::Loading { attempt, next_attempt };
                 vec![]
             }
-            // The host sends this once when the screen opens (including over
-            // the default state); re-issuing the live attempt's page is safe
-            // because the first answer wins and later ones are stale.
-            E::LoadRequested => {
-                *state = S::Loading { attempt, next_attempt };
-                vec![TrashViewEffect::LoadTrashPage { attempt, offset: 0 }]
-            }
+            // Mint afresh: a refresh supersedes the in-flight first page.
+            E::LoadRequested => start_load(state, next_attempt, 0, || S::Loading { attempt, next_attempt }),
         },
         S::Ready { page } => match event {
             E::LoadRequested => {
@@ -335,27 +373,14 @@ pub fn step_trash_view(state: &mut TrashViewState, event: TrashViewEvent) -> Vec
                 start_load(state, next, 0, || S::Ready { page })
             }
             E::LoadMoreRequested => match page.next_offset {
-                Some(offset) => match mint(page.next_attempt) {
-                    Some((attempt, after)) => {
-                        let mut page = page;
-                        page.next_attempt = after;
-                        *state = S::LoadingMore { page, offset, attempt };
-                        vec![TrashViewEffect::LoadTrashPage { attempt, offset }]
-                    }
-                    None => {
-                        *state = S::Ready { page };
-                        vec![]
-                    }
-                },
+                Some(offset) => start_loading_more(state, page, offset, |page| S::Ready { page }),
                 None => {
                     *state = S::Ready { page };
                     vec![]
                 }
             },
             E::EmptyTrashRequested => {
-                // `total`, not the loaded items: a page can hold no readable
-                // items while unreadable rows remain (official gates the
-                // button on the trash count, `CollectionHeader.tsx:935`).
+                // Gate on `total` (`CollectionHeader.tsx:935`), not loaded items.
                 *state = if page.total == 0 {
                     S::Ready { page }
                 } else {
@@ -402,8 +427,11 @@ pub fn step_trash_view(state: &mut TrashViewState, event: TrashViewEvent) -> Vec
                 };
                 vec![]
             }
-            E::LoadRequested
-            | E::LoadMoreRequested
+            E::LoadRequested => {
+                let next = page.next_attempt;
+                start_load(state, next, 0, || S::LoadingMore { page, offset, attempt })
+            }
+            E::LoadMoreRequested
             | E::EmptyTrashRequested
             | E::EmptyConfirmed
             | E::EmptyDismissed
@@ -414,24 +442,16 @@ pub fn step_trash_view(state: &mut TrashViewState, event: TrashViewEvent) -> Vec
             }
         },
         S::ConfirmingEmpty { page } => match event {
-            E::EmptyConfirmed => match mint(page.next_attempt) {
-                Some((attempt, after)) => {
-                    let mut page = page;
-                    page.next_attempt = after;
-                    *state = S::Emptying { attempt, page };
-                    vec![TrashViewEffect::EmptyTrash { attempt }]
-                }
-                None => {
-                    *state = S::ConfirmingEmpty { page };
-                    vec![]
-                }
-            },
+            E::EmptyConfirmed => start_emptying(state, page, |page| S::ConfirmingEmpty { page }),
             E::EmptyDismissed => {
                 *state = S::Ready { page };
                 vec![]
             }
-            E::LoadRequested
-            | E::LoadMoreRequested
+            E::LoadRequested => {
+                let next = page.next_attempt;
+                start_load(state, next, 0, || S::ConfirmingEmpty { page })
+            }
+            E::LoadMoreRequested
             | E::PageLoaded { .. }
             | E::PageFailed { .. }
             | E::EmptyTrashRequested
@@ -496,35 +516,17 @@ pub fn step_trash_view(state: &mut TrashViewState, event: TrashViewEvent) -> Vec
                     start_load(state, next, 0, || S::Failed { page, failed })
                 }
                 FailedOp::LoadMore => match page.next_offset {
-                    Some(offset) => match mint(page.next_attempt) {
-                        Some((attempt, after)) => {
-                            let mut page = page;
-                            page.next_attempt = after;
-                            *state = S::LoadingMore { page, offset, attempt };
-                            vec![TrashViewEffect::LoadTrashPage { attempt, offset }]
-                        }
-                        None => {
-                            *state = S::Failed { page, failed };
-                            vec![]
-                        }
-                    },
+                    Some(offset) => start_loading_more(state, page, offset, |page| S::Failed { page, failed }),
                     None => {
                         *state = S::Failed { page, failed };
                         vec![]
                     }
                 },
-                FailedOp::EmptyTrash => match mint(page.next_attempt) {
-                    Some((attempt, after)) => {
-                        let mut page = page;
-                        page.next_attempt = after;
-                        *state = S::Emptying { attempt, page };
-                        vec![TrashViewEffect::EmptyTrash { attempt }]
-                    }
-                    None => {
-                        *state = S::Failed { page, failed };
-                        vec![]
-                    }
-                },
+                // Reload instead of resending: emptying needs fresh confirmation.
+                FailedOp::EmptyTrash => {
+                    let next = page.next_attempt;
+                    start_load(state, next, 0, || S::Failed { page, failed })
+                }
             },
             E::LoadRequested => {
                 let next = page.next_attempt;

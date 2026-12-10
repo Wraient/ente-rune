@@ -260,6 +260,7 @@ mod tests {
     fn files(n: i64) -> Vec<ente_store::File> {
         (1..=n)
             .map(|id| ente_store::File {
+                owner_id: 0,
                 id,
                 title: format!("{id}.jpg"),
                 creation_time: 1_764_590_400_000_000 - id * 1_000,

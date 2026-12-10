@@ -243,6 +243,8 @@ pub struct FileDetails {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrashItem {
     pub id: i64,
+    /// Remote `ownerID` of the trashed file, for owner-filtered selections.
+    pub owner_id: i64,
     pub title: String,
     pub kind: FileKind,
     pub creation_time: Option<i64>,
@@ -632,6 +634,7 @@ fn trash_item(row: TrashRow, session: &Client) -> Result<TrashItem, QueryFailure
     cap_text(&mut title, MAX_TEXT_BYTES);
     Ok(TrashItem {
         id: row.file_id,
+        owner_id: entry.file.owner_id,
         title,
         kind: file_kind(&original),
         creation_time: file_creation(&public, &original),

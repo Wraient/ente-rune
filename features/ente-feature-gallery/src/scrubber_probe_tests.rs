@@ -540,12 +540,14 @@ fn year_preview_clears_when_the_pointer_returns_to_the_rail() {
     // Two single-photo months that pack into one date row (1+1 fits five columns).
     let items = vec![
         crate::Item {
+            owner_id: 0,
             id: 2,
             creation_time: 2,
             day: date(2026, 1, 15),
             kind: crate::FileKind::Image,
         },
         crate::Item {
+            owner_id: 0,
             id: 1,
             creation_time: 1,
             day: date(2025, 12, 20),

@@ -1,23 +1,13 @@
 //! Write commands for library mutations: trash, permanent delete, restore and
 //! visibility (archive). One terminal [`MutateReply`] per admitted request,
-//! echoing the caller-minted attempt; only the reply carrying the live attempt
-//! applies.
-//!
-//! This is the contract only (interface PR, `docs/design/trash-archive.md`):
-//! the runner answers every request with [`MutateReply::Refused`] `Closed`
-//! until slice T1 lands the real store/network work, and no product code sends
-//! one yet, so nothing can hang.
-//!
-//! Official endpoints at rev `82415edd`: `POST /files/trash`
-//! (`collection.ts:783`), `POST /trash/delete` (`collection.ts:801`),
-//! `POST /trash/empty` (`trash.ts:139`), `POST /collections/restore-files`
-//! (`collection.ts:415`), `PUT /files/magic-metadata` (`file.ts:86`) and
-//! `PUT /collections/magic-metadata` / `…/sharee-magic-metadata`
-//! (`collection.ts:1067,1119`). Requests carry file ids only; the engine
-//! resolves each file's collection and keys from the replica.
+//! echoing the caller-minted attempt; only that reply applies. Contract only
+//! (`docs/design/trash-archive.md`): the runner answers `Refused { Closed }`
+//! until slice T1, and no product code sends one yet.
+//! Official endpoints at rev `82415edd`: `POST /files/trash` (`collection.ts:783`),
+//! `POST /trash/delete` (`:801`), `POST /trash/empty` (`trash.ts:139`), `POST /collections/restore-files`
+//! (`collection.ts:415`), `PUT` magic-metadata (`file.ts:86`, `collection.ts:1067,1119`). File ids only.
 
-/// Archive visibility a mutation can set. `Hidden` is deliberately absent:
-/// this contract covers trash and archive only (`docs/design/trash-archive.md`).
+/// Visibility a mutation can set; `Hidden` is deliberately absent (out of scope).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LibraryVisibility {
     Visible,
@@ -34,9 +24,8 @@ pub enum MutateRequest {
     MoveToTrash { attempt: u64, files: Vec<i64> },
     /// Files in trash are permanently deleted (`/trash/delete`).
     DeletePermanently { attempt: u64, files: Vec<i64> },
-    /// The whole trash is permanently deleted (`/trash/empty`). No timestamp
-    /// rides along: the engine reads its own trash cursor, the value the
-    /// official client posts as `lastUpdatedAt` (`trash.ts:140`).
+    /// Whole trash permanently deleted (`/trash/empty`). Engine reads its
+    /// own trash cursor instead of a posted `lastUpdatedAt` (`trash.ts:140`).
     EmptyTrash { attempt: u64 },
     /// Trashed files return to `collection` (`/collections/restore-files`); the
     /// engine re-wraps each file key under that collection's key.
@@ -51,8 +40,7 @@ pub enum MutateRequest {
         files: Vec<i64>,
         visibility: LibraryVisibility,
     },
-    /// Set archived/visible on one album (`/collections/magic-metadata`, or the
-    /// sharee route when the album is not owned).
+    /// Set archived/visible on one album (owned or sharee magic-metadata route).
     SetCollectionVisibility {
         attempt: u64,
         collection: i64,
@@ -73,8 +61,7 @@ impl MutateRequest {
     }
 }
 
-/// Why an admitted mutation failed. The class is all the UI acts on; raw
-/// transport/server text stays in the engine.
+/// Why a mutation failed; raw transport/server text stays in the engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MutateFailure {
     /// Worth retrying unchanged (network, 5xx, throttling).
