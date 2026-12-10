@@ -1,8 +1,10 @@
 //! Transition tests for both machines (pure, no I/O) plus named stubs for the
 //! wiring slices that own the journeys.
 
+use ente_store::File as StoreFile;
 use ente_sync::{LibraryVisibility, MutateFailure, MutateRefusal, MutateReply, TrashItem};
 
+use crate::archive::{ArchiveViewEffect, ArchiveViewEvent, ArchiveViewState, step_archive_view};
 use crate::machine::{
     ConfirmKind, FailedOp, FileOpsEffect, FileOpsEvent, FileOpsState, PendingOp, SelectionFile, TrashPageData,
     TrashViewEffect, TrashViewEvent, TrashViewState,
@@ -543,17 +545,192 @@ fn trash_view_refresh_during_empty_confirmation_reloads() {
     assert!(matches!(state, TrashViewState::Loading { attempt: 3, .. }));
 }
 
+fn archive_file(id: i64) -> StoreFile {
+    StoreFile {
+        id,
+        owner_id: ME,
+        title: format!("photo-{id}.jpg"),
+        creation_time: 1_000_000,
+        kind: "image".into(),
+        width: Some(10),
+        height: Some(10),
+        visibility: "archived".into(),
+    }
+}
+
+#[test]
+fn trash_view_empty_page_with_continuation_auto_loads_the_next_page() {
+    // The producer skips unreadable rows (`crates/ente-sync/src/query.rs:608`), so a
+    // page can return empty with a continuation while `total` stays positive: the
+    // step keeps paging instead of settling in Ready on the empty state.
+    let mut state = TrashViewState::default();
+    let effects = step_trash_view(
+        &mut state,
+        TrashViewEvent::PageLoaded {
+            attempt: 1,
+            trash_cursor: 100,
+            items: vec![],
+            total: 9,
+            next_offset: Some(40),
+        },
+    );
+    assert_eq!(effects, vec![TrashViewEffect::LoadTrashPage { attempt: 2, offset: 40 }]);
+    assert_eq!(
+        state,
+        TrashViewState::LoadingMore {
+            page: TrashPageData {
+                trash_cursor: 100,
+                items: vec![],
+                total: 9,
+                next_offset: Some(40),
+                next_attempt: 3,
+            },
+            offset: 40,
+            attempt: 2,
+        }
+    );
+    // A second empty page advances again, carrying the minted attempt.
+    let effects = step_trash_view(
+        &mut state,
+        TrashViewEvent::PageLoaded {
+            attempt: 2,
+            trash_cursor: 100,
+            items: vec![],
+            total: 9,
+            next_offset: Some(80),
+        },
+    );
+    assert_eq!(effects, vec![TrashViewEffect::LoadTrashPage { attempt: 3, offset: 80 }]);
+    // Readable items land in Ready.
+    let effects = step_trash_view(
+        &mut state,
+        TrashViewEvent::PageLoaded {
+            attempt: 3,
+            trash_cursor: 100,
+            items: vec![item(1)],
+            total: 9,
+            next_offset: None,
+        },
+    );
+    assert!(effects.is_empty());
+    assert!(matches!(state, TrashViewState::Ready { .. }));
+}
+
+#[test]
+fn trash_view_cursor_change_between_pages_restarts_from_page_one() {
+    // Page one was read under cursor 100; a sync moves the cursor to 200 before the
+    // continuation lands. Appending would widen the Empty trash cutoff to 200 and
+    // delete files trashed after page one that the user never saw
+    // (`docs/design/trash-archive.md:102-104`), so the chain restarts at page one.
+    let mut state = TrashViewState::Ready {
+        page: TrashPageData {
+            trash_cursor: 100,
+            items: vec![item(1)],
+            total: 2,
+            next_offset: Some(1),
+            next_attempt: 3,
+        },
+    };
+    let effects = step_trash_view(&mut state, TrashViewEvent::LoadMoreRequested);
+    assert_eq!(effects, vec![TrashViewEffect::LoadTrashPage { attempt: 3, offset: 1 }]);
+    let effects = step_trash_view(
+        &mut state,
+        TrashViewEvent::PageLoaded {
+            attempt: 3,
+            trash_cursor: 200,
+            items: vec![item(2)],
+            total: 3,
+            next_offset: None,
+        },
+    );
+    assert_eq!(
+        effects,
+        vec![TrashViewEffect::LoadTrashPage { attempt: 4, offset: 0 }],
+        "a moved cursor discards the continuation and reloads page one"
+    );
+    assert!(matches!(state, TrashViewState::Loading { attempt: 4, .. }));
+    let effects = step_trash_view(
+        &mut state,
+        TrashViewEvent::PageLoaded {
+            attempt: 4,
+            trash_cursor: 100,
+            items: vec![item(1)],
+            total: 2,
+            next_offset: None,
+        },
+    );
+    assert!(effects.is_empty());
+    step_trash_view(&mut state, TrashViewEvent::EmptyTrashRequested);
+    let effects = step_trash_view(&mut state, TrashViewEvent::EmptyConfirmed);
+    assert_eq!(
+        effects,
+        vec![TrashViewEffect::EmptyTrash {
+            attempt: 5,
+            last_updated_at: 100
+        }],
+        "Empty trash still posts the cursor the confirmed page was read under"
+    );
+}
+
+#[test]
+fn trash_view_empty_continuation_without_progress_settles_instead_of_spinning() {
+    // A continuation at the offset just loaded (0 on the first page) cannot advance:
+    // settle in Ready with no second load, rather than paging forever.
+    let mut state = TrashViewState::default();
+    let effects = step_trash_view(
+        &mut state,
+        TrashViewEvent::PageLoaded {
+            attempt: 1,
+            trash_cursor: 100,
+            items: vec![],
+            total: 9,
+            next_offset: Some(0),
+        },
+    );
+    assert!(effects.is_empty());
+    assert!(matches!(state, TrashViewState::Ready { .. }));
+}
+
+#[test]
+fn archive_view_empty_page_with_continuation_auto_loads_the_next_page() {
+    let mut state = ArchiveViewState::default();
+    let effects = step_archive_view(
+        &mut state,
+        ArchiveViewEvent::PageLoaded {
+            attempt: 1,
+            items: vec![],
+            total: 9,
+            next_offset: Some(40),
+        },
+    );
+    assert_eq!(
+        effects,
+        vec![ArchiveViewEffect::LoadArchivePage { attempt: 2, offset: 40 }]
+    );
+    assert!(matches!(
+        state,
+        ArchiveViewState::LoadingMore {
+            offset: 40,
+            attempt: 2,
+            ..
+        }
+    ));
+    let effects = step_archive_view(
+        &mut state,
+        ArchiveViewEvent::PageLoaded {
+            attempt: 2,
+            items: vec![archive_file(1)],
+            total: 9,
+            next_offset: None,
+        },
+    );
+    assert!(effects.is_empty());
+    assert!(matches!(state, ArchiveViewState::Ready { .. }));
+}
+
 #[ignore = "slice T1: engine answers MoveToTrash against a mock server"]
 #[test]
 fn engine_move_to_trash_round_trip() {}
-
-#[ignore = "slice T2: trash screen and confirmation dialog scenes"]
-#[test]
-fn trash_view_renders_named_scenes() {}
-
-#[ignore = "slice T2: Archive screen selection offers Unarchive via FileOps"]
-#[test]
-fn archive_screen_unarchive_selection() {}
 
 #[ignore = "slice T4: shell selection-to-trash agent journey"]
 #[test]

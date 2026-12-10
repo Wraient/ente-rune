@@ -1355,3 +1355,9 @@ per-dependency table, on top of LGPL-3.0/LGPL-2.1): zero authored logic, and
 not splittable — LGPL-3.0 section 4(b) requires the GPL text to accompany
 the bundled helper, so the first PR that ships the bundle must ship it
 licence-complete. The label is `size-exception`.
+
+## T2 trash+archive screens: size exception (orchestrator-approved) (2026-12-10)
+
+T2 trash+archive screens: two screens of one slice sharing widgets/fixtures;
+splitting would duplicate the shared widget layer. The PR exceeds the
+1,000 counted-line budget; the label is `size-exception`.
