@@ -430,6 +430,26 @@ pub fn spec() -> AppSpec<State> {
             // gallery scenes and their baselines keep their pixels.
             s.gallery = Gallery::fixture_mixed(s.gallery.model.items.len().max(600));
         }),
+        ("gallery-selection-none", |s| {
+            s.section = Section::Photos;
+            if s.gallery.model.items.is_empty() {
+                s.gallery = Gallery::fixture(600);
+            }
+        }),
+        ("gallery-selecting", |s| {
+            s.section = Section::Photos;
+            if s.gallery.model.items.is_empty() {
+                s.gallery = Gallery::fixture(600);
+            }
+            s.gallery.scene_select_first(3);
+        }),
+        ("gallery-selection-day", |s| {
+            s.section = Section::Photos;
+            if s.gallery.model.items.is_empty() {
+                s.gallery = Gallery::fixture(600);
+            }
+            s.gallery.scene_select_first_day();
+        }),
         ("albums", |s| {
             s.section = Section::Albums;
             s.albums = Albums::fixture_mixed();

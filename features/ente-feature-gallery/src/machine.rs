@@ -14,7 +14,6 @@ use std::ops::Range;
 
 use ente_media::{Decoded, Job};
 use ente_sync::Event as EngineEvent;
-#[cfg(test)]
 use ente_sync::auth::AuthState;
 use rune::Pixels;
 
@@ -24,6 +23,7 @@ mod engine;
 use crate::Item;
 use crate::dates::Calendar;
 use crate::layout::{self, Grid, Row, ScrollDir};
+use crate::selection::{SelectionEffect, SelectionEvent, SelectionState};
 pub use crate::tiles::{Activity, Source, Tile, TileState, Tiles};
 
 /// Numbers for benches and real-data checks.
@@ -194,6 +194,12 @@ pub struct Model {
     pub jump: JumpState,
     /// Latest poll clock timestamp in seconds, passed into `Tiles::step`.
     pub now: f64,
+    /// Multi-selection over `items` (selection.rs); `None` until a checkbox press.
+    pub selection: SelectionState,
+    /// Signed-in user id from `AuthChanged`, for the selection count's "yours".
+    pub user_id: Option<i64>,
+    /// Host-bound selection intents (`MoveToTrash`/`Archive`) not yet taken.
+    pub selection_intents: Vec<SelectionEffect>,
 }
 
 #[derive(Debug)]
@@ -298,6 +304,9 @@ impl Model {
             tombstones: RemovedItems::new(),
             jump: JumpState::Idle,
             now: 0.0,
+            selection: SelectionState::None,
+            user_id: None,
+            selection_intents: Vec::new(),
         }
     }
 
@@ -360,7 +369,29 @@ pub fn step(m: &mut Model, event: GalleryEvent) -> Vec<GalleryEffect> {
             m.visible = Some(range);
             refresh_viewport(m, &mut fx);
         }
-        GalleryEvent::Engine(event) => engine::handle_engine(m, event, &mut fx),
+        GalleryEvent::Engine(event) => {
+            // The signed-in user drives the selection count label; the timeline
+            // arms below can replace `items`, so the selection reconciles after.
+            let items_may_change = matches!(
+                event,
+                EngineEvent::AuthChanged(_)
+                    | EngineEvent::Timeline(_)
+                    | EngineEvent::FilesRemoved { .. }
+                    | EngineEvent::FilesRestored { .. }
+            );
+            if let EngineEvent::AuthChanged(AuthState::SignedIn { user_id, .. }) = &event {
+                m.user_id = Some(*user_id);
+            } else if let EngineEvent::AuthChanged(AuthState::SignedOut) = &event {
+                m.user_id = None;
+            }
+            engine::handle_engine(m, event, &mut fx);
+            if items_may_change {
+                let fx_sel = crate::selection::step(&mut m.selection, SelectionEvent::ItemsChanged, &m.items);
+                if fx_sel.iter().any(|e| matches!(e, SelectionEffect::Rebuild)) {
+                    fx.push(GalleryEffect::Rebuild);
+                }
+            }
+        }
         GalleryEvent::Decoded(Decoded {
             id,
             generation,

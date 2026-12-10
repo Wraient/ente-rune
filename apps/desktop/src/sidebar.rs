@@ -154,6 +154,16 @@ impl SidebarState {
 pub struct Sidebar {
     pub state: SidebarState,
     offset: Live<[f32; 2]>,
+    /// Navigation intents staged by entry presses, drained by the shell (T4).
+    intents: Vec<SidebarIntent>,
+}
+
+/// Where a sidebar entry asks the shell to go. The Trash and Archive screens
+/// land in T2/T4; until then these intents are staged here, unhandled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidebarIntent {
+    GoToTrash,
+    GoToArchive,
 }
 
 impl Default for Sidebar {
@@ -161,11 +171,17 @@ impl Default for Sidebar {
         Self {
             state: SidebarState::default(),
             offset: Live::new([-PANEL_WIDTH, 0.0]),
+            intents: Vec::new(),
         }
     }
 }
 
 impl Sidebar {
+    /// Navigation intents staged since the last call.
+    pub fn take_intents(&mut self) -> Vec<SidebarIntent> {
+        std::mem::take(&mut self.intents)
+    }
+
     /// Publish this frame's panel offset: closed rests one panel width left (under the rail);
     /// open rests at 0. Reduced motion keeps the content at its leading edge and fades it
     /// instead (`NavigationSlide.tsx:56-63`), so a closing panel fades out where it is.
@@ -183,9 +199,17 @@ impl Sidebar {
 /// arrives before the first `ModeChanged` still lands in the right presentation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidebarEvent {
-    Toggle { mode: Mode },
+    Toggle {
+        mode: Mode,
+    },
     Dismiss,
-    ModeChanged { mode: Mode },
+    ModeChanged {
+        mode: Mode,
+    },
+    /// The panel's Trash entry (`section_trash`, AlbumsNavigation.tsx:176).
+    NavigateTrash,
+    /// The panel's Archive entry (`section_archive`, AlbumsNavigation.tsx:171).
+    NavigateArchive,
 }
 
 /// The total transition table. No wildcard arms: every state × event pair is written out.
@@ -205,6 +229,7 @@ pub fn step(state: &mut SidebarState, event: SidebarEvent) {
                 };
             }
             SidebarEvent::Dismiss => {}
+            SidebarEvent::NavigateTrash | SidebarEvent::NavigateArchive => {}
             SidebarEvent::ModeChanged { mode: Mode::Wide } => {}
             SidebarEvent::ModeChanged { mode: Mode::Narrow } => {
                 *state = SidebarState::Narrow {
@@ -239,6 +264,14 @@ pub fn step(state: &mut SidebarState, event: SidebarEvent) {
                 }
             }
             SidebarEvent::ModeChanged { mode: Mode::Narrow } => {}
+            SidebarEvent::NavigateTrash | SidebarEvent::NavigateArchive => {
+                if drawer_open {
+                    *state = SidebarState::Narrow {
+                        drawer_open: false,
+                        panel_open,
+                    };
+                }
+            }
             SidebarEvent::ModeChanged { mode: Mode::Wide } => {
                 *state = SidebarState::Wide { panel_open };
             }
@@ -251,6 +284,11 @@ pub fn step(state: &mut SidebarState, event: SidebarEvent) {
 /// Modal owns them for the official Drawer (`NavigationPrimitives.tsx:182-205`).
 pub(crate) fn dispatch(s: &mut State, event: SidebarEvent) {
     step(&mut s.sidebar.state, event);
+    match event {
+        SidebarEvent::NavigateTrash => s.sidebar.intents.push(SidebarIntent::GoToTrash),
+        SidebarEvent::NavigateArchive => s.sidebar.intents.push(SidebarIntent::GoToArchive),
+        SidebarEvent::Toggle { .. } | SidebarEvent::Dismiss | SidebarEvent::ModeChanged { .. } => {}
+    }
 }
 
 /// The top bar's width crosses a presentation boundary: close a drawer left open, as
@@ -377,6 +415,46 @@ fn panel_body(s: &State, p: &Palette, narrow: bool) -> El {
                 .color(p.text_faint)
                 .wrap(),
         )
+        .children(shortcuts(s, p))
+}
+
+/// Archive and Trash shortcuts for the Albums navigation (official order,
+/// AlbumsNavigation.tsx:171,176: archiveItems before trash). Screens land in
+/// T2/T4; presses stage navigation intents on the sidebar for the shell.
+fn shortcuts(s: &State, p: &Palette) -> Option<El> {
+    match s.section {
+        Section::Photos | Section::Albums => Some(
+            col()
+                .key("sidebar-shortcuts")
+                .w_full()
+                .gap(4.0)
+                .child(nav_entry(
+                    p,
+                    "sidebar-archive",
+                    "Archive",
+                    SidebarEvent::NavigateArchive,
+                ))
+                .child(nav_entry(p, "sidebar-trash", "Trash", SidebarEvent::NavigateTrash)),
+        ),
+        Section::Search | Section::Feed | Section::Links | Section::Map | Section::Settings => None,
+    }
+}
+
+/// One sidebar shortcut row: full-width press row in the panel's text style.
+fn nav_entry(p: &Palette, key: &'static str, label: &'static str, event: SidebarEvent) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .w_full()
+        .h(40.0)
+        .px(8.0)
+        .items_center()
+        .radius(radius::BUTTON)
+        .hover_fill(p.fill_faint_hover)
+        .on_press(move |s: &mut State| dispatch(s, event))
+        .child(text(label).font(type_::SMALL_LINE).color(p.text))
 }
 
 /// The drawer's close button: 38 × 38, radius 12, MUI `Close` at 20 (`NavigationPrimitives.tsx:120-124`).
@@ -395,4 +473,40 @@ fn close_button(p: &Palette) -> El {
         .hover_fill(p.rail_button_hover)
         .on_press(|s: &mut State| dispatch(s, SidebarEvent::Dismiss))
         .child(icon(&CLOSE, 20.0).color(p.text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigate_events_stage_intents_and_close_the_narrow_drawer() {
+        let mut s = State::default();
+        dispatch(&mut s, SidebarEvent::NavigateTrash);
+        dispatch(&mut s, SidebarEvent::NavigateArchive);
+        assert_eq!(
+            s.sidebar.take_intents(),
+            [SidebarIntent::GoToTrash, SidebarIntent::GoToArchive]
+        );
+        assert!(s.sidebar.take_intents().is_empty(), "intents drain once");
+
+        // Wide panel: navigation leaves visibility untouched.
+        let mut wide = SidebarState::Wide { panel_open: true };
+        step(&mut wide, SidebarEvent::NavigateTrash);
+        assert_eq!(wide, SidebarState::Wide { panel_open: true });
+
+        // Narrow: choosing a destination closes the modal drawer, panel_open kept.
+        let mut narrow = SidebarState::Narrow {
+            drawer_open: true,
+            panel_open: true,
+        };
+        step(&mut narrow, SidebarEvent::NavigateArchive);
+        assert_eq!(
+            narrow,
+            SidebarState::Narrow {
+                drawer_open: false,
+                panel_open: true,
+            }
+        );
+    }
 }
