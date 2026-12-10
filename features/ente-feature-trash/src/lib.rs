@@ -1,6 +1,5 @@
-//! Trash and file-archive flows over the engine mutate contract. [`machine`]
-//! holds the types for both state machines, [`step`] their pure transitions;
-//! views and shell wiring land in slices T2/T4 (`docs/design/trash-archive.md`).
+//! Trash/archive flows over the mutate contract: [`machine`] types, [`step`] transitions.
+//! Views/wiring land in G1/T2/T4 (`docs/design/trash-archive.md`).
 
 #![forbid(unsafe_code)]
 

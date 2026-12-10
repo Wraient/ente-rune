@@ -15,20 +15,16 @@ pub enum LibraryVisibility {
 }
 
 /// One library mutation. `attempt` is caller-minted and echoed verbatim by the
-/// reply. The engine batches large file lists internally (official batch size
-/// 1,000, `file.ts:19`); a failure stops later batches while earlier ones stay
-/// committed, and the following trash/collection sync reconciles.
+/// reply. Engine batches at 1,000 (`file.ts:19`); a failure stops later batches.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MutateRequest {
     /// Files leave every album for the trash (`/files/trash`).
     MoveToTrash { attempt: u64, files: Vec<i64> },
     /// Files in trash are permanently deleted (`/trash/delete`).
     DeletePermanently { attempt: u64, files: Vec<i64> },
-    /// Whole trash permanently deleted (`/trash/empty`). Engine reads its
-    /// own trash cursor instead of a posted `lastUpdatedAt` (`trash.ts:140`).
-    EmptyTrash { attempt: u64 },
-    /// Trashed files return to `collection` (`/collections/restore-files`); the
-    /// engine re-wraps each file key under that collection's key.
+    /// Trash permanently deleted up to the confirmed cutoff (`/trash/empty`).
+    EmptyTrash { attempt: u64, last_updated_at: i64 },
+    /// Trashed files return to `collection` (`/collections/restore-files`); keys re-wrapped.
     Restore {
         attempt: u64,
         collection: i64,
@@ -53,7 +49,7 @@ impl MutateRequest {
         match self {
             Self::MoveToTrash { attempt, .. }
             | Self::DeletePermanently { attempt, .. }
-            | Self::EmptyTrash { attempt }
+            | Self::EmptyTrash { attempt, .. }
             | Self::Restore { attempt, .. }
             | Self::SetFileVisibility { attempt, .. }
             | Self::SetCollectionVisibility { attempt, .. } => *attempt,
@@ -61,7 +57,7 @@ impl MutateRequest {
     }
 }
 
-/// Why a mutation failed; raw transport/server text stays in the engine.
+/// Why a mutation failed (raw server text stays in the engine).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MutateFailure {
     /// Worth retrying unchanged (network, 5xx, throttling).

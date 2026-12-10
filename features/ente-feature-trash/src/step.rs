@@ -35,7 +35,6 @@ fn idle_confirm(
     vec![]
 }
 
-/// Idle visibility request: empty stays idle, else pending at once.
 fn idle_visibility(
     state: &mut FileOpsState,
     idle: FileOpsState,
@@ -249,7 +248,16 @@ pub fn step_file_ops(state: &mut FileOpsState, event: FileOpsEvent) -> Vec<FileO
     }
 }
 
-/// Enters `Loading` for `offset`, or restores when no attempt can be minted.
+fn empty_page(trash_cursor: i64, next_attempt: u64) -> TrashPageData {
+    TrashPageData {
+        trash_cursor,
+        items: vec![],
+        total: 0,
+        next_offset: None,
+        next_attempt,
+    }
+}
+
 fn start_load(
     state: &mut TrashViewState,
     next_attempt: u64,
@@ -271,7 +279,6 @@ fn start_load(
     }
 }
 
-/// Enters `LoadingMore` for `offset`, or restores via `restore`.
 fn start_loading_more(
     state: &mut TrashViewState,
     mut page: TrashPageData,
@@ -291,7 +298,6 @@ fn start_loading_more(
     }
 }
 
-/// Enters `Emptying`, or restores via `restore`.
 fn start_emptying(
     state: &mut TrashViewState,
     mut page: TrashPageData,
@@ -300,8 +306,12 @@ fn start_emptying(
     match mint(page.next_attempt) {
         Some((attempt, after)) => {
             page.next_attempt = after;
+            let effect = TrashViewEffect::EmptyTrash {
+                attempt,
+                last_updated_at: page.trash_cursor,
+            };
             *state = TrashViewState::Emptying { attempt, page };
-            vec![TrashViewEffect::EmptyTrash { attempt }]
+            vec![effect]
         }
         None => {
             *state = restore(page);
@@ -310,7 +320,6 @@ fn start_emptying(
     }
 }
 
-/// Every pair named; unhandled pairs change nothing.
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub fn step_trash_view(state: &mut TrashViewState, event: TrashViewEvent) -> Vec<TrashViewEffect> {
     use TrashViewEvent as E;
@@ -320,6 +329,7 @@ pub fn step_trash_view(state: &mut TrashViewState, event: TrashViewEvent) -> Vec
         S::Loading { attempt, next_attempt } => match event {
             E::PageLoaded {
                 attempt: a,
+                trash_cursor,
                 items,
                 total,
                 next_offset,
@@ -327,6 +337,7 @@ pub fn step_trash_view(state: &mut TrashViewState, event: TrashViewEvent) -> Vec
                 *state = if a == attempt {
                     S::Ready {
                         page: TrashPageData {
+                            trash_cursor,
                             items,
                             total,
                             next_offset,
@@ -340,12 +351,7 @@ pub fn step_trash_view(state: &mut TrashViewState, event: TrashViewEvent) -> Vec
             }
             E::PageFailed { attempt: a } => {
                 *state = if a == attempt {
-                    let page = TrashPageData {
-                        items: vec![],
-                        total: 0,
-                        next_offset: None,
-                        next_attempt,
-                    };
+                    let page = empty_page(0, next_attempt);
                     S::Failed {
                         page,
                         failed: FailedOp::LoadFirstPage,
@@ -401,12 +407,14 @@ pub fn step_trash_view(state: &mut TrashViewState, event: TrashViewEvent) -> Vec
         S::LoadingMore { page, offset, attempt } => match event {
             E::PageLoaded {
                 attempt: a,
+                trash_cursor,
                 items: more,
                 total,
                 next_offset,
             } => {
                 if a == attempt {
                     let mut page = page;
+                    page.trash_cursor = trash_cursor;
                     page.items.extend(more);
                     page.total = total;
                     page.next_offset = next_offset;
@@ -474,12 +482,7 @@ pub fn step_trash_view(state: &mut TrashViewState, event: TrashViewEvent) -> Vec
                     }]
                 }
                 None => {
-                    let page = TrashPageData {
-                        items: vec![],
-                        total: 0,
-                        next_offset: None,
-                        next_attempt: page.next_attempt,
-                    };
+                    let page = empty_page(page.trash_cursor, page.next_attempt);
                     *state = S::Ready { page };
                     vec![]
                 }

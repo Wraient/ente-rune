@@ -242,6 +242,7 @@ fn trash_view_pages_append_only_for_the_live_attempt() {
         step_trash_view(
             &mut state,
             TrashViewEvent::PageLoaded {
+                trash_cursor: 100,
                 attempt: 9,
                 items: vec![item(1)],
                 total: 1,
@@ -255,6 +256,7 @@ fn trash_view_pages_append_only_for_the_live_attempt() {
     step_trash_view(
         &mut state,
         TrashViewEvent::PageLoaded {
+            trash_cursor: 100,
             attempt: 1,
             items: vec![item(1)],
             total: 2,
@@ -269,6 +271,7 @@ fn trash_view_pages_append_only_for_the_live_attempt() {
     step_trash_view(
         &mut state,
         TrashViewEvent::PageLoaded {
+            trash_cursor: 100,
             attempt: 2,
             items: vec![item(2)],
             total: 2,
@@ -288,6 +291,7 @@ fn trash_view_pages_append_only_for_the_live_attempt() {
 fn trash_view_empty_flow_confirms_reloads_and_retries() {
     let mut state = TrashViewState::Ready {
         page: TrashPageData {
+            trash_cursor: 100,
             items: vec![item(1)],
             total: 1,
             next_offset: None,
@@ -303,7 +307,13 @@ fn trash_view_empty_flow_confirms_reloads_and_retries() {
 
     step_trash_view(&mut state, TrashViewEvent::EmptyTrashRequested);
     let effects = step_trash_view(&mut state, TrashViewEvent::EmptyConfirmed);
-    assert_eq!(effects, vec![TrashViewEffect::EmptyTrash { attempt: 3 }]);
+    assert_eq!(
+        effects,
+        vec![TrashViewEffect::EmptyTrash {
+            attempt: 3,
+            last_updated_at: 100
+        }]
+    );
 
     // A failure keeps the list and offers a fresh-attempt retry.
     step_trash_view(
@@ -332,6 +342,7 @@ fn trash_view_empty_flow_confirms_reloads_and_retries() {
 fn trash_view_load_requested_during_load_more_restarts_the_chain() {
     let mut state = TrashViewState::Ready {
         page: TrashPageData {
+            trash_cursor: 100,
             items: vec![item(2)],
             total: 2,
             next_offset: Some(1),
@@ -349,6 +360,7 @@ fn trash_view_load_requested_during_load_more_restarts_the_chain() {
     step_trash_view(
         &mut state,
         TrashViewEvent::PageLoaded {
+            trash_cursor: 100,
             attempt: 3,
             items: vec![item(1)],
             total: 1,
@@ -362,6 +374,7 @@ fn trash_view_load_requested_during_load_more_restarts_the_chain() {
 fn trash_view_empty_request_on_empty_trash_is_noop_and_first_load_failure_retries() {
     let mut state = TrashViewState::Ready {
         page: TrashPageData {
+            trash_cursor: 100,
             items: vec![],
             total: 0,
             next_offset: None,
@@ -407,6 +420,7 @@ fn trash_view_empty_trash_keys_on_total_not_loaded_items() {
     // rows dominated the scan); Empty trash must still be offered.
     let mut state = TrashViewState::Ready {
         page: TrashPageData {
+            trash_cursor: 100,
             items: vec![],
             total: 4,
             next_offset: Some(2),
@@ -515,6 +529,7 @@ fn unarchive_files_emits_visible_for_owned_files() {
 fn trash_view_refresh_during_empty_confirmation_reloads() {
     let mut state = TrashViewState::Ready {
         page: TrashPageData {
+            trash_cursor: 100,
             items: vec![item(1)],
             total: 1,
             next_offset: None,

@@ -1,8 +1,6 @@
-//! File-operations and trash-view machine types ([`crate::step`]); official flow at
-//! rev `82415edd`: Move/Delete permanently ask first
-//! (`dialog-attributes.tsx:5`, `use-file-context-actions.ts:76`), Restore
-//! opens the selector (`use-file-context-actions.ts:90`), Archive/Unarchive act at
-//! once (`utils/file/index.ts:104`), Empty trash asks (`CollectionHeader.tsx:354,935`).
+//! File-operations and trash-view types ([`crate::step`]); official flow at rev `82415edd`:
+//! Move/Delete permanently ask first
+//! (`dialog-attributes.tsx:5`, `use-file-context-actions.ts:76`); Restore opens the selector (`use-file-context-actions.ts:90`); Archive/Unarchive act at once (`utils/file/index.ts:104`); Empty trash asks (`CollectionHeader.tsx:354,935`).
 
 use ente_sync::{LibraryVisibility, MutateReply, TrashItem};
 
@@ -11,8 +9,7 @@ pub(crate) fn mint(next: u64) -> Option<(u64, u64)> {
     Some((next, next.checked_add(1)?))
 }
 
-/// One selected file: id plus replica-recorded owner, so the machine keeps
-/// only the signed-in user's files (`use-selected-file-operations.ts:204`).
+/// One selected file: id plus owner, so only the signed-in user's files dispatch (`use-selected-file-operations.ts:204`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SelectionFile {
     pub id: i64,
@@ -186,14 +183,15 @@ pub enum FailedOp {
 /// Loaded pages plus next-attempt typing, carried through confirm/empty/failure.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrashPageData {
+    /// Trash cursor the pages were read under; Empty trash posts it as cutoff.
+    pub trash_cursor: i64,
     pub items: Vec<TrashItem>,
     pub total: u64,
     pub next_offset: Option<usize>,
     pub next_attempt: u64,
 }
 
-/// Trash screen over `Query::Trash` pages. Days-left labels format each
-/// item's `delete_by` relative to now (`FileList.tsx:1215,1278`).
+/// Trash screen over `Query::Trash` pages; labels format `delete_by` relative to now (`FileList.tsx:1215,1278`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum TrashViewState {
     Loading {
@@ -236,6 +234,7 @@ pub enum TrashViewEvent {
     LoadMoreRequested,
     PageLoaded {
         attempt: u64,
+        trash_cursor: i64,
         items: Vec<TrashItem>,
         total: u64,
         next_offset: Option<usize>,
@@ -253,5 +252,5 @@ pub enum TrashViewEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrashViewEffect {
     LoadTrashPage { attempt: u64, offset: usize },
-    EmptyTrash { attempt: u64 },
+    EmptyTrash { attempt: u64, last_updated_at: i64 },
 }
