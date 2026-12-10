@@ -107,13 +107,12 @@ fn pump_create_collection_then_upload_to_created() {
     let puts = mock.puts();
     assert_eq!(puts.len(), 2, "file and thumbnail PUTs");
     for put in &puts {
-        // The mock lowercases the whole head (values included), so compare
-        // case-insensitively: presence + digest bytes are what is pinned.
+        // The mock records the header value verbatim, so base64 is pinned
+        // exactly (its alphabet is case-sensitive).
         let expected = content_md5_base64(&put.body);
-        assert!(
-            put.content_md5
-                .as_deref()
-                .is_some_and(|header| header.eq_ignore_ascii_case(&expected)),
+        assert_eq!(
+            put.content_md5.as_deref(),
+            Some(expected.as_str()),
             "PUT {} Content-MD5 header matches its body",
             put.path
         );
