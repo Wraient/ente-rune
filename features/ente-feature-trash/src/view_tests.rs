@@ -46,6 +46,16 @@ fn days_left_uses_the_official_relative_units() {
         "in 24 hours"
     );
     assert_eq!(days_left_label(NOW_MICROS - 1_000_000, NOW_MICROS), "1 second ago");
+    // Official rounds (`Math.round`), it does not floor: 29.5 days reads `in 30 days`,
+    // and 36 hours reads `in 2 days` (1.5 rounds up).
+    assert_eq!(
+        days_left_label(NOW_MICROS + 29 * DAY + 12 * 60 * 60 * 1_000_000, NOW_MICROS),
+        "in 30 days"
+    );
+    assert_eq!(
+        days_left_label(NOW_MICROS + 36 * 60 * 60 * 1_000_000, NOW_MICROS),
+        "in 2 days"
+    );
 }
 
 #[test]
@@ -60,20 +70,37 @@ fn grid_metrics_stay_positive_and_widen_with_width() {
 
 #[test]
 fn trash_screen_drives_the_real_load_more_chain() {
-    let mut screen = fixture::trash_scene("trash-loading-more");
+    // Drive the chain here instead of through the fixture so the stale reply replays a
+    // genuinely issued older attempt, not a made-up one: the first page's attempt must be
+    // ignored once the continuation is in flight.
+    let mut screen = TrashScreen::new(USER_ID, NOW_MICROS);
+    screen.resized(1170.0);
+    let first = match screen.update_view(TrashViewEvent::LoadRequested).as_slice() {
+        [crate::machine::TrashViewEffect::LoadTrashPage { attempt, .. }] => *attempt,
+        other => panic!("first load must emit one page load, got {other:?}"),
+    };
+    let items = || vec![fixture_item(1), fixture_item(2)];
+    screen.update_view(TrashViewEvent::PageLoaded {
+        attempt: first,
+        trash_cursor: 4242,
+        items: items(),
+        total: 4,
+        next_offset: Some(2),
+    });
+    assert!(matches!(screen.view, crate::machine::TrashViewState::Ready { .. }));
+    let more = match screen.update_view(TrashViewEvent::LoadMoreRequested).as_slice() {
+        [crate::machine::TrashViewEffect::LoadTrashPage { attempt, .. }] => *attempt,
+        other => panic!("load more must emit one page load, got {other:?}"),
+    };
     assert!(matches!(
         screen.view,
         crate::machine::TrashViewState::LoadingMore { .. }
     ));
     let version = screen.rows_version;
-    // The continuation answers with its own live attempt; anything older changes nothing.
-    let attempt = match screen.outbox_view.as_slice() {
-        [crate::machine::TrashViewEffect::LoadTrashPage { attempt, .. }] => *attempt,
-        other => panic!("loading more must hold one page load, got {other:?}"),
-    };
     let before = screen.view.items().len();
+    // The genuinely-issued first-page attempt arrives late: it changes nothing.
     screen.update_view(TrashViewEvent::PageLoaded {
-        attempt: attempt + 100,
+        attempt: first,
         trash_cursor: 1,
         items: vec![],
         total: 99,
@@ -83,17 +110,38 @@ fn trash_screen_drives_the_real_load_more_chain() {
         screen.view,
         crate::machine::TrashViewState::LoadingMore { .. }
     ));
+    assert_eq!(screen.view.items().len(), before);
     assert_eq!(screen.rows_version, version, "a stale page must not touch the rows");
     screen.update_view(TrashViewEvent::PageLoaded {
-        attempt,
+        attempt: more,
         trash_cursor: 4242,
         items: vec![fixture_item(100)],
-        total: 7,
+        total: 4,
         next_offset: None,
     });
     assert!(matches!(screen.view, crate::machine::TrashViewState::Ready { .. }));
     assert_eq!(screen.view.items().len(), before + 1);
     assert!(screen.rows_version > version, "an appended page rebuilds the rows");
+}
+
+#[test]
+fn thumbs_drop_ids_that_leave_the_list() {
+    let mut screen = fixture::trash_scene("trash");
+    assert!(!screen.view.items().is_empty());
+    assert!(screen.thumb_count() > 0, "fixtures bind thumbs per tile");
+    // A refresh that drops every id prunes every thumb with it.
+    let attempt = match screen.update_view(TrashViewEvent::LoadRequested).as_slice() {
+        [crate::machine::TrashViewEffect::LoadTrashPage { attempt, .. }] => *attempt,
+        other => panic!("refresh must emit one page load, got {other:?}"),
+    };
+    screen.update_view(TrashViewEvent::PageLoaded {
+        attempt,
+        trash_cursor: 4242,
+        items: vec![],
+        total: 0,
+        next_offset: None,
+    });
+    assert_eq!(screen.thumb_count(), 0, "unlisted ids lose their thumbs");
 }
 
 #[test]
@@ -293,6 +341,12 @@ fn every_trash_scene_renders_its_chrome() {
             "trash-failed" | "trash-empty-failed" => {
                 assert!(rt.find("trash-error").is_some(), "{name} offers the retry");
                 assert!(rt.find("trash-retry").is_some(), "{name} offers the retry button");
+                if *name == "trash-failed" {
+                    assert!(
+                        rt.find("trash-empty-state").is_none(),
+                        "a failed first load is an error, not an empty library"
+                    );
+                }
             }
             "trash-empty" => {
                 assert!(rt.find("trash-empty-state").is_some(), "{name} shows the empty state");
@@ -310,15 +364,16 @@ fn every_trash_scene_renders_its_chrome() {
 fn trash_days_labels_come_from_delete_by() {
     let rt = trash_rt("trash");
     let body = texts(&rt).join("\n");
-    // Scene ids carry `NOW + id days`: tile 12 reads `in 12 days`.
+    // Scene ids carry `NOW + id days`: tile 12 reads `in 12 days`, tile 1 `in 24 hours`.
     assert!(
         body.contains("in 12 days"),
         "tile 12 labels its delete_by, got:\n{body}"
     );
     assert!(
-        !body.contains("in 1 days"),
-        "tile 1 reads in 24 hours like official strict units"
+        body.contains("in 24 hours"),
+        "tile 1 labels its delete_by, got:\n{body}"
     );
+    assert!(!body.contains("in 1 days"), "units never read as bare counts");
 }
 
 fn archive_texts(rt: &rune::Runtime<ArchiveHarness>) -> Vec<String> {
@@ -370,6 +425,10 @@ fn every_archive_scene_renders_its_chrome() {
             "archive-failed" => {
                 assert!(rt.find("archive-error").is_some(), "{name} offers the retry");
                 assert!(rt.find("archive-retry").is_some(), "{name} offers the retry button");
+                assert!(
+                    rt.find("archive-empty-state").is_none(),
+                    "a failed first load is an error, not an empty library"
+                );
             }
             "archive-empty" => {
                 assert!(rt.find("archive-empty-state").is_some(), "{name} shows the empty state");
@@ -487,14 +546,63 @@ fn archive_unarchive_selection_sends_owned_only() {
 }
 
 #[test]
+fn restore_selector_lists_many_destinations() {
+    fn init() -> TrashHarness {
+        let mut screen = fixture::trash_scene("trash-restore");
+        screen.destinations = (1..=80)
+            .map(|id| crate::view::Destination {
+                id,
+                name: format!("Album {id}"),
+            })
+            .collect();
+        TrashHarness { screen }
+    }
+    let spec = AppSpec::new("Trash Destinations Test", space::WINDOW, init, |h, cx| {
+        let p = Palette::for_dark(cx.system_dark());
+        trash_view(
+            &h.screen,
+            &p,
+            |h: &TrashHarness| &h.screen,
+            |h: &mut TrashHarness| &mut h.screen,
+        )
+    });
+    let mut rt = App::new(spec).headless_runtime(
+        space::WINDOW,
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(2.0 / 60.0);
+    let found: Vec<i64> = (1..=80)
+        .filter(|id| rt.find(&format!("ops-dest-{id}")).is_some())
+        .collect();
+    assert_eq!(found.len(), 80, "every album stays reachable in the restore selector");
+    assert!(
+        rt.find("ops-dest-80").is_some(),
+        "every album stays reachable in the restore selector"
+    );
+}
+
+#[test]
 fn scroll_anchor_survives_empty_trash_dialog() {
-    // Sixty tiles need a real scroll; a remount on dialog open would snap back to the top (#163).
-    let ids: Vec<i64> = (1..=60).collect();
+    // Sixty tiles need a real scroll; a remount on dialog open would snap back to the top.
+    const IDS: [i64; 60] = {
+        let mut ids = [0; 60];
+        let mut i = 0;
+        while i < 60 {
+            ids[i] = (i + 1) as i64;
+            i += 1;
+        }
+        ids
+    };
     let spec = AppSpec::new(
         "Trash Scroll Test",
         space::WINDOW,
         || TrashHarness {
-            screen: fixture::trash_scene("trash"),
+            screen: fixture::trash_ready(&IDS),
         },
         |h, cx| {
             let p = Palette::for_dark(cx.system_dark());
@@ -516,7 +624,6 @@ fn scroll_anchor_survives_empty_trash_dialog() {
     // Deterministic scrolling: disable wheel-glide easing so no momentum state survives
     // the scroll to disturb later commits (a stuck glide re-resolves the offset on commit).
     rt.set_wheel_glide(false);
-    rt.state.screen = fixture::trash_ready(&ids);
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
     rt.frame(2.0 / 60.0);

@@ -1,32 +1,19 @@
 //! Trash and Archive screens over the merged [`crate::machine`] state machines and the
-//! [`crate::archive`] screen machine.
-//!
-//! Official behaviour at rev `82415edd`: the trashed-file grid carries a per-tile relative
-//! `deleteBy` overlay (`web/apps/photos/src/components/FileList.tsx:1215,1278`, formatted by
-//! `formattedDateRelative` in `web/packages/base/i18n-date.ts:65`); the Empty trash button shows
-//! only when trash is non-empty and is disabled while a selection is active
-//! (`web/apps/photos/src/components/collections/CollectionHeader.tsx:935,784`); confirming it
-//! asks `Empty trash?` / `These files will be permanently deleted from your Ente account.` /
-//! `Empty trash` (`CollectionHeader.tsx:354-364`, `translation.json:692-694`); a trash selection
-//! offers exactly Restore and Delete permanently (`web/apps/photos/src/utils/file-actions.ts:104`),
-//! where Restore opens the album selector with no dialog (`SelectedFileOptions.tsx:129-133`,
-//! title `Restore to album`, `translation.json:667`) and Delete permanently asks
-//! `Delete immediately?` / `Selected files will be permanently deleted from your Ente account.`
-//! / `Delete` (`SelectedFileOptions.tsx:136-144`, `translation.json:221-222,225`); an archive
-//! selection offers Unarchive (`file-actions.ts:168-170`, label `translation.json:677`); empty
-//! lists show the duck `Nothing to see here` state (`FileList.tsx:373-385`,
-//! `AlbumEmptyState.tsx:9-119`, `translation.json:70`). Move to trash asks first
-//! (`trash_items_title/message`, `translation.json:215-218`) with `Move to trash`
-//! (`translation.json:687`); the shared confirmation widget covers that kind too.
-//!
-//! Both screens share [`Screen<V>`], generic over the paging machine. Selection is data, not
-//! modes: the host clears it when the file-ops machine returns to `Idle` on success
-//! (`docs/design/trash-archive.md` §UI machines).
+//! [`crate::archive`] screen machine. Official behaviour at rev `82415edd`: per-tile relative
+//! `deleteBy` overlays (`FileList.tsx:1215,1278`, `i18n-date.ts:65`); the Empty trash button
+//! shows only when trash is non-empty (`CollectionHeader.tsx:935`) and asks `Empty trash?` /
+//! `These files will be permanently deleted…` / `Empty trash` (`CollectionHeader.tsx:354-364`);
+//! a trash selection offers Restore (album selector, no dialog:
+//! `SelectedFileOptions.tsx:129-133`) or Delete permanently (`Delete immediately?` /
+//! `…permanently deleted…` / `Delete`); an archive selection offers Unarchive; empty lists show
+//! the duck `Nothing to see here` state (`AlbumEmptyState.tsx:9-119`). Full copy cites at each
+//! use. Both screens share [`Screen<V>`]; selection is data, not modes: the host clears it when
+//! the file-ops machine returns to `Idle` on success (`docs/design/trash-archive.md` §UI machines).
 
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use ente_sync::{FileKind as SyncFileKind, TrashItem};
@@ -64,9 +51,9 @@ pub fn tile_row(tile: f32) -> f32 {
 }
 
 /// Tile overlay label for a trashed file's `delete_by` (epoch microseconds), formatted like
-/// `formattedDateRelative` (`i18n-date.ts:65`): the largest unit the elapsed time exceeds, so a
-/// file deleted 29 days out reads `in 29 days`. `now_micros` is the viewer's own clock, matching
-/// `Date.now()` in the official overlay.
+/// `formattedDateRelative` (`i18n-date.ts:65`): the largest unit the elapsed time strictly
+/// exceeds, rounded like official `Math.round(elapsed / size)`, so 29.6 days out reads
+/// `in 30 days` and exactly 24 hours reads `in 24 hours`. `now_micros` is the viewer's clock.
 pub fn days_left_label(delete_by: i64, now_micros: i64) -> String {
     const UNITS: &[(&str, &str, i64)] = &[
         ("year", "years", 365 * 24 * 60 * 60 * 1000),
@@ -80,7 +67,8 @@ pub fn days_left_label(delete_by: i64, now_micros: i64) -> String {
     let magnitude = elapsed_ms.unsigned_abs();
     for (one, many, size) in UNITS {
         if magnitude > *size as u64 {
-            let n = magnitude / *size as u64;
+            // Official rounds half up (`Math.round`): (magnitude + size/2) / size.
+            let n = (magnitude + (*size as u64) / 2) / *size as u64;
             let unit = if n == 1 { one } else { many };
             return if elapsed_ms >= 0 {
                 format!("in {n} {unit}")
@@ -91,7 +79,7 @@ pub fn days_left_label(delete_by: i64, now_micros: i64) -> String {
     }
     // Below one second official still divides by 1000 (`i18n-date.ts:65` falls through to
     // `format(elapsed / 1000, "second")`), so an exact second reads `in 1 second`, not `in 1000…`.
-    let n = magnitude / 1000;
+    let n = (magnitude + 500) / 1000;
     let unit = if n == 1 { "second" } else { "seconds" };
     if elapsed_ms >= 0 {
         format!("in {n} {unit}")
@@ -100,9 +88,7 @@ pub fn days_left_label(delete_by: i64, now_micros: i64) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Shared screen plumbing: one struct generic over the paging machine.
-// ---------------------------------------------------------------------------
 
 /// What a grid tile shows for one item: identity, the selection owner, the accessible name, an
 /// optional kind badge (`FileList.tsx:1246-1253`) and an optional bottom overlay.
@@ -164,6 +150,19 @@ pub trait PageView: 'static {
     fn busy_status(&self) -> Option<&'static str>;
 }
 
+impl TrashViewState {
+    fn page(&self) -> Option<&crate::machine::TrashPageData> {
+        match self {
+            Self::Loading { .. } => None,
+            Self::Ready { page }
+            | Self::LoadingMore { page, .. }
+            | Self::ConfirmingEmpty { page }
+            | Self::Emptying { page, .. }
+            | Self::Failed { page, .. } => Some(page),
+        }
+    }
+}
+
 impl PageView for TrashViewState {
     type Item = TrashItem;
     type Event = TrashViewEvent;
@@ -173,34 +172,14 @@ impl PageView for TrashViewState {
         step_trash_view(state, event)
     }
     fn items(&self) -> &[Self::Item] {
-        match self {
-            Self::Loading { .. } => &[],
-            Self::Ready { page }
-            | Self::LoadingMore { page, .. }
-            | Self::ConfirmingEmpty { page }
-            | Self::Emptying { page, .. }
-            | Self::Failed { page, .. } => &page.items,
-        }
+        self.page().map_or(&[], |p| &p.items)
     }
     fn total(&self) -> u64 {
-        match self {
-            Self::Loading { .. } => 0,
-            Self::Ready { page }
-            | Self::LoadingMore { page, .. }
-            | Self::ConfirmingEmpty { page }
-            | Self::Emptying { page, .. }
-            | Self::Failed { page, .. } => page.total,
-        }
+        self.page().map_or(0, |p| p.total)
     }
     fn page_print(&self) -> (usize, u64, Option<usize>) {
-        match self {
-            Self::Loading { .. } => (0, 0, None),
-            Self::Ready { page }
-            | Self::LoadingMore { page, .. }
-            | Self::ConfirmingEmpty { page }
-            | Self::Emptying { page, .. }
-            | Self::Failed { page, .. } => (page.items.len(), page.total, page.next_offset),
-        }
+        self.page()
+            .map_or((0, 0, None), |p| (p.items.len(), p.total, p.next_offset))
     }
     fn first_loading(&self) -> bool {
         matches!(self, Self::Loading { .. })
@@ -280,9 +259,8 @@ pub type TrashScreen = Screen<TrashViewState>;
 pub type ArchiveScreen = Screen<ArchiveViewState>;
 
 // ---------------------------------------------------------------------------
-// Views. One stable outer column and one stable viewport key per screen, so
-// dialogs and selection never remount the list (#159/#163); only mounted rows
-// are built (`virtual_rows`, like the gallery).
+// Views: one stable outer column and viewport key per screen, so dialogs and selection
+// never remount the list (#159/#163); only mounted rows are built (`virtual_rows`).
 // ---------------------------------------------------------------------------
 
 pub const VIEWPORT_TRASH: &str = "trash-viewport";
@@ -490,7 +468,17 @@ fn viewport<S: 'static, V: PageView>(
     } else if s.view.first_loading() {
         skeleton_grid(prefix, s.columns(), s.tile(), p)
     } else if s.view.items().is_empty() {
-        empty_state(prefix, p)
+        // A failed first load is an error, not an empty library: the banner above names the
+        // retry, and the duck would claim nothing is stored.
+        if s.view.error().is_some() {
+            col()
+                .key(format!("{prefix}-failed-empty"))
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+        } else {
+            empty_state(prefix, p)
+        }
     } else {
         grid_rows(s, prefix, p, lens, lens_mut)
     };
@@ -669,7 +657,9 @@ impl<V: PageView> Screen<V> {
     }
 
     /// Drives the real page step; the row-cache version follows page changes only, so dialogs
-    /// and selection never remount the list (#159/#163).
+    /// and selection never remount the list (#159/#163). Thumbnails that no longer belong to
+    /// the listed items are dropped here, so the map holds at most one fixed-size entry per
+    /// listed item (the host re-binds thumbs after each page it answers).
     pub fn update_view(&mut self, event: V::Event) -> Vec<V::Effect> {
         let effects = V::update(&mut self.view, event);
         let (len, total, next) = self.view.page_print();
@@ -678,6 +668,7 @@ impl<V: PageView> Screen<V> {
             self.rows_print = print;
             self.rows_version += 1;
         }
+        self.prune_thumbs();
         effects
     }
 
@@ -704,11 +695,9 @@ impl<V: PageView> Screen<V> {
 
     /// Header status, if any: an op in flight, else the page's own busy state.
     fn status(&self) -> Option<&'static str> {
-        if self.ops_busy() {
-            Some("Working…")
-        } else {
-            self.view.busy_status()
-        }
+        self.ops_busy()
+            .then_some("Working…")
+            .or_else(|| self.view.busy_status())
     }
 
     pub fn toggle_selection(&mut self, file: SelectionFile) {
@@ -783,6 +772,19 @@ impl<V: PageView> Screen<V> {
 
     pub fn set_thumb(&mut self, id: i64, pixels: Pixels) {
         self.thumbs.insert(id, pixels);
+    }
+
+    /// How many thumbnail handles the screen currently holds (at most one per listed item).
+    pub fn thumb_count(&self) -> usize {
+        self.thumbs.len()
+    }
+
+    /// Drops thumbnails whose items left the list (restore, delete, unarchive, refresh), so
+    /// the map stays bounded by the listed items. Runs at the end of every [`Self::update_view`];
+    /// hosts that bind thumbs themselves call it after pruning item lists too.
+    pub fn prune_thumbs(&mut self) {
+        let live: HashSet<i64> = self.view.items().iter().map(V::Item::tile_id).collect();
+        self.thumbs.retain(|id, _| live.contains(id));
     }
 
     fn thumb(&self, id: i64) -> Option<&Pixels> {

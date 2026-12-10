@@ -137,6 +137,7 @@ fn load_archive(screen: &mut ArchiveScreen, items: Vec<StoreFile>, next_offset: 
     attempt
 }
 
+/// Sixty tiles need a real scroll; a remount on dialog open would snap back to the top (#163).
 pub(crate) fn trash_ready(ids: &[i64]) -> TrashScreen {
     let mut screen = TrashScreen::new(USER_ID, NOW_MICROS);
     screen.destinations = vec![
@@ -153,10 +154,11 @@ pub(crate) fn trash_ready(ids: &[i64]) -> TrashScreen {
         .iter()
         .map(|id| trash_item(*id, USER_ID, NOW_MICROS + *id * DAY_MICROS))
         .collect();
+    load_trash(&mut screen, items.clone(), None);
+    // Thumbs bind after the page lands: `update_view` drops thumbs whose items left the list.
     for item in &items {
         screen.set_thumb(item.id, thumb_pixels(item.id));
     }
-    load_trash(&mut screen, items, None);
     // The headless frame measures the real window; fix the grid for pure unit tests too.
     screen.resized(1170.0);
     screen
@@ -169,10 +171,11 @@ fn archive_ready(ids: &[i64]) -> ArchiveScreen {
         name: "Camera".into(),
     }];
     let items: Vec<StoreFile> = ids.iter().map(|id| archive_item(*id, USER_ID)).collect();
+    load_archive(&mut screen, items.clone(), None);
+    // Thumbs bind after the page lands: `update_view` drops thumbs whose items left the list.
     for item in &items {
         screen.set_thumb(item.id, thumb_pixels(item.id));
     }
-    load_archive(&mut screen, items, None);
     screen.resized(1170.0);
     screen
 }
@@ -266,10 +269,10 @@ pub fn trash_scene(name: &str) -> TrashScreen {
                 .iter()
                 .map(|id| trash_item(*id, USER_ID, NOW_MICROS + *id * DAY_MICROS))
                 .collect();
+            load_trash(&mut screen, items.clone(), Some(6));
             for item in &items {
                 screen.set_thumb(item.id, thumb_pixels(item.id));
             }
-            load_trash(&mut screen, items, Some(6));
             screen.push_view(TrashViewEvent::LoadMoreRequested);
             screen
         }

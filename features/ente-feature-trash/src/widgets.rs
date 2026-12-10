@@ -9,7 +9,7 @@
 
 use ente_ui::icons;
 use ente_ui::tokens::{Palette, radius, space, type_};
-use rune::{Color, El, Tx, col, el, icon, row, text};
+use rune::{Color, El, ScrollSpec, Tx, col, el, icon, row, text};
 
 use crate::machine::{ConfirmKind, FileOpsEvent, FileOpsState, SelectionFile};
 use crate::view::{Destination, PageView, Screen};
@@ -246,12 +246,15 @@ pub(crate) fn ops_dialog<S: 'static, V: crate::view::PageView>(
             ))
         }
         FileOpsState::ChoosingDestination { .. } => Some(destination_dialog(destinations, p, push)),
+        // Official file-op failures route to the generic error (`onGenericError` catch in
+        // `use-selected-file-operations.ts:234,292`): `generic_error` / `generic_error_retry`
+        // (`translation.json:32-33`), dismiss `Cancel` (`:338`), retry `Try again` (`:1134`).
         FileOpsState::Failed { .. } => Some(panel(
             "ops",
             "failed",
             "Something went wrong",
-            "The change didn't finish.",
-            "Dismiss",
+            "Something went wrong, please try again",
+            "Cancel",
             FileOpsEvent::FailureDismissed,
             "ops-failed-confirm".to_owned(),
             "Try again",
@@ -273,7 +276,7 @@ fn destination_dialog<S: 'static>(
 ) -> El {
     let push_modal = push.clone();
     let push_cancel = push.clone();
-    let mut list = col().w_full().gap(8.0);
+    let mut list = col().key("ops-destinations-list").w_full().gap(8.0);
     for destination in destinations {
         let id = destination.id;
         let push_dest = push.clone();
@@ -286,6 +289,9 @@ fn destination_dialog<S: 'static>(
             move |s: &mut S| push_dest(s, FileOpsEvent::DestinationChosen { collection: id }),
         ));
     }
+    // The list scrolls inside a bounded box so every album stays reachable no matter how
+    // many the account holds; Cancel stays pinned below it.
+    let list = list.max_h(360.0).scroll(ScrollSpec { stick_bottom: false });
     el().key("ops-destinations")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(Color::BLACK.alpha(0.5))

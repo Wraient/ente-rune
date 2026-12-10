@@ -547,14 +547,6 @@ fn trash_view_refresh_during_empty_confirmation_reloads() {
 #[test]
 fn engine_move_to_trash_round_trip() {}
 
-#[ignore = "slice T2: trash screen and confirmation dialog scenes"]
-#[test]
-fn trash_view_renders_named_scenes() {}
-
-#[ignore = "slice T2: Archive screen selection offers Unarchive via FileOps"]
-#[test]
-fn archive_screen_unarchive_selection() {}
-
 #[ignore = "slice T4: shell selection-to-trash agent journey"]
 #[test]
 fn shell_selection_trash_journey() {}
