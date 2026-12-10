@@ -1531,7 +1531,11 @@ dependencies = [
 name = "ente-feature-trash"
 version = "0.1.0"
 dependencies = [
+ "ente-media",
+ "ente-store",
  "ente-sync",
+ "ente-ui",
+ "rune",
 ]
 
 [[package]]

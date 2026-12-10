@@ -3,12 +3,21 @@
 
 #![forbid(unsafe_code)]
 
+pub mod archive;
+pub mod fixture;
 pub mod machine;
 pub mod step;
+pub mod view;
+mod widgets;
 
 #[cfg(test)]
 mod machine_tests;
+#[cfg(test)]
+mod view_tests;
 
+pub use archive::{
+    ArchiveFailedOp, ArchivePageData, ArchiveViewEffect, ArchiveViewEvent, ArchiveViewState, step_archive_view,
+};
 pub use machine::{
     ConfirmKind, FailedOp, FileOpsEffect, FileOpsEvent, FileOpsState, PendingOp, SelectionFile, TrashPageData,
     TrashViewEffect, TrashViewEvent, TrashViewState,
