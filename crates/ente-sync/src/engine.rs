@@ -48,10 +48,19 @@ pub(crate) struct Job {
     pub owner: crate::ThumbOwner,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SyncPhase {
     Idle,
-    Running { attempt: u64 },
+    Running {
+        attempt: u64,
+    },
+    /// A sync is running and one more was requested meanwhile (for example a
+    /// mutation's post-success reconcile): it starts when the running attempt
+    /// finishes. Further requests change nothing — one queued reconcile is
+    /// enough, and syncs never run concurrently.
+    ReconcileQueued {
+        attempt: u64,
+    },
 }
 
 /// Work owned by one signed-in session. Signing out drops it whole.
@@ -224,24 +233,40 @@ impl<S: Clone> Scheduler<S> {
                 | Ev::MediaFinished { .. }
                 | Ev::Published { .. } => Vec::new(),
             },
-            (EngineState::SignedIn(work), Ev::SyncRequested) => {
-                if work.sync != SyncPhase::Idle {
-                    return Vec::new();
+            (EngineState::SignedIn(work), Ev::SyncRequested) => match work.sync {
+                SyncPhase::Idle => {
+                    counters.sync_attempts += 1;
+                    let attempt = counters.sync_attempts;
+                    work.sync = SyncPhase::Running { attempt };
+                    vec![Fx::StartSync {
+                        attempt,
+                        session: work.session.clone(),
+                    }]
                 }
-                counters.sync_attempts += 1;
-                let attempt = counters.sync_attempts;
-                work.sync = SyncPhase::Running { attempt };
-                vec![Fx::StartSync {
-                    attempt,
-                    session: work.session.clone(),
-                }]
-            }
-            (EngineState::SignedIn(work), Ev::SyncFinished { attempt }) => {
-                if work.sync == (SyncPhase::Running { attempt }) {
+                SyncPhase::Running { attempt } => {
+                    work.sync = SyncPhase::ReconcileQueued { attempt };
+                    Vec::new()
+                }
+                SyncPhase::ReconcileQueued { .. } => Vec::new(),
+            },
+            (EngineState::SignedIn(work), Ev::SyncFinished { attempt }) => match work.sync {
+                SyncPhase::Running { attempt: running } if running == attempt => {
                     work.sync = SyncPhase::Idle;
+                    Vec::new()
                 }
-                Vec::new()
-            }
+                SyncPhase::ReconcileQueued { attempt: running } if running == attempt => {
+                    counters.sync_attempts += 1;
+                    let next = counters.sync_attempts;
+                    work.sync = SyncPhase::Running { attempt: next };
+                    vec![Fx::StartSync {
+                        attempt: next,
+                        session: work.session.clone(),
+                    }]
+                }
+                SyncPhase::Idle => Vec::new(),
+                SyncPhase::Running { .. } => Vec::new(),
+                SyncPhase::ReconcileQueued { .. } => Vec::new(),
+            },
             (
                 EngineState::SignedIn(work),
                 Ev::Thumbnails {

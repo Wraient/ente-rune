@@ -61,7 +61,7 @@ fn signed_out_requests_report_login_required_and_start_nothing() {
 }
 
 #[test]
-fn sync_is_not_reentrant_and_stale_finish_is_ignored() {
+fn sync_requested_while_running_queues_one_reconcile_that_starts_on_finish() {
     let mut engine = signed_in();
     assert_eq!(
         engine.step(Ev::SyncRequested),
@@ -70,14 +70,26 @@ fn sync_is_not_reentrant_and_stale_finish_is_ignored() {
             session: "session"
         }]
     );
-    assert!(engine.step(Ev::SyncRequested).is_empty(), "second sync while running");
-    // A finish answering another attempt leaves the running sync in place.
+    // A request while running queues one reconcile: no reentrancy, no effects yet,
+    // and a second queued request changes nothing.
+    assert!(engine.step(Ev::SyncRequested).is_empty(), "queued, not reentrant");
+    assert!(engine.step(Ev::SyncRequested).is_empty(), "second queued request");
+    // A finish answering another attempt is stale: the queue survives it.
     engine.step(Ev::SyncFinished { attempt: 7 });
     assert!(engine.step(Ev::SyncRequested).is_empty());
-    engine.step(Ev::SyncFinished { attempt: 1 });
+    // Finishing the running attempt starts the queued reconcile at once.
+    assert_eq!(
+        engine.step(Ev::SyncFinished { attempt: 1 }),
+        vec![Fx::StartSync {
+            attempt: 2,
+            session: "session"
+        }]
+    );
+    // Nothing else was queued: finishing goes idle, and the next request starts fresh.
+    engine.step(Ev::SyncFinished { attempt: 2 });
     assert!(matches!(
         engine.step(Ev::SyncRequested)[..],
-        [Fx::StartSync { attempt: 2, .. }]
+        [Fx::StartSync { attempt: 3, .. }]
     ));
 }
 

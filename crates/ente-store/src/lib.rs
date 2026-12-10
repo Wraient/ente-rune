@@ -40,6 +40,7 @@ const MIGRATION_2: &str = include_str!("migration_002.sql");
 const MIGRATION_3: &str = include_str!("migration_003.sql");
 const MIGRATION_4: &str = include_str!("migration_004.sql");
 const MIGRATION_5: &str = include_str!("migration_005.sql");
+const MIGRATION_6: &str = include_str!("migration_006.sql");
 
 /// The one rule for what the user may see: a visible file in at least one visible album.
 /// Fail closed on skipped updates: a file with an undecryptable update, or an album with one,
@@ -68,7 +69,7 @@ pub struct Collection {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct File {
     pub id: i64,
-    /// Remote `ownerID` (column/population in T1); rows read 0 until then.
+    /// Remote `ownerID` from the file envelope (migration 006 backfills older rows).
     pub owner_id: i64,
     pub title: String,
     pub creation_time: i64,
@@ -120,13 +121,20 @@ impl Store {
         connection.create_collation(file_name_order::FILE_NAME_COLLATION, file_name_order::compare)?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
-            0..=4 => {
-                let pending = [MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4, MIGRATION_5];
+            0..=5 => {
+                let pending = [
+                    MIGRATION_1,
+                    MIGRATION_2,
+                    MIGRATION_3,
+                    MIGRATION_4,
+                    MIGRATION_5,
+                    MIGRATION_6,
+                ];
                 for migration in &pending[usize::try_from(version).unwrap_or_default()..] {
                     connection.execute_batch(migration)?;
                 }
             }
-            5 => (),
+            6 => (),
             _ => return Err(rusqlite::Error::InvalidQuery),
         }
         Ok(Self(connection))
@@ -246,11 +254,20 @@ impl Store {
             )?;
             if let Some(f) = &change.file {
                 tx.execute(
-                    "INSERT INTO files(id,title,creation_time,kind,width,height,visibility)
-                    VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,
+                    "INSERT INTO files(id,title,creation_time,kind,width,height,visibility,owner_id)
+                    VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,
                     creation_time=excluded.creation_time,kind=excluded.kind,width=excluded.width,
-                    height=excluded.height,visibility=excluded.visibility",
-                    params![f.id, f.title, f.creation_time, f.kind, f.width, f.height, f.visibility],
+                    height=excluded.height,visibility=excluded.visibility,owner_id=excluded.owner_id",
+                    params![
+                        f.id,
+                        f.title,
+                        f.creation_time,
+                        f.kind,
+                        f.width,
+                        f.height,
+                        f.visibility,
+                        f.owner_id
+                    ],
                 )?;
                 tx.execute(
                     "INSERT OR REPLACE INTO memberships VALUES(?,?,?)",
@@ -324,14 +341,14 @@ impl Store {
     pub fn timeline(&self, limit: usize, offset: usize) -> Result<Vec<File>> {
         self.0
             .prepare(&format!(
-                "SELECT f.id,f.title,f.creation_time,f.kind,f.width,f.height,f.visibility
+                "SELECT f.id,f.title,f.creation_time,f.kind,f.width,f.height,f.visibility,f.owner_id
             FROM files f WHERE {VISIBLE_FILE}
             ORDER BY creation_time DESC,id DESC LIMIT ? OFFSET ?"
             ))?
             .query_map(params![limit as i64, offset as i64], |r| {
                 Ok(File {
                     id: r.get(0)?,
-                    owner_id: 0,
+                    owner_id: r.get(7)?,
                     title: r.get(1)?,
                     creation_time: r.get(2)?,
                     kind: r.get(3)?,
@@ -481,7 +498,10 @@ mod tests {
         db.apply_files(1, &[change(5)], &[], 2)?;
         // A file row without memberships is outside this page's changes; an empty
         // incremental page must not scan or delete unrelated rows.
-        db.0.execute("INSERT INTO files VALUES(9,'x',0,'image',NULL,NULL,'visible')", [])?;
+        db.0.execute(
+            "INSERT INTO files(id,title,creation_time,kind,width,height,visibility) VALUES(9,'x',0,'image',NULL,NULL,'visible')",
+            [],
+        )?;
         db.apply_files(1, &[], &[], 3)?;
         db.apply_collections(&[], &[], 4)?;
         assert_eq!(db.counts()?.files, 2);
@@ -556,7 +576,7 @@ mod tests {
         connection.execute_batch(MIGRATION_1)?;
         let db = Store::from_connection(connection)?;
         let version: i64 = db.0.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         let plan: String = db.0.query_row(
             "EXPLAIN QUERY PLAN SELECT file_id FROM memberships WHERE collection_id=1",
             [],
@@ -580,7 +600,7 @@ mod tests {
         }
         let mut db = Store::open(&path)?;
         let version: i64 = db.0.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         assert_eq!(db.counts()?.collections, 1);
         assert_eq!(db.owner()?, None);
         db.set_owner("https://api.ente.io#7")?;

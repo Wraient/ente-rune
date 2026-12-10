@@ -140,7 +140,7 @@ fn fixture_migration_backfills_trash_key_columns() -> Result<()> {
     )?;
     let db = Store::from_connection(connection)?;
     let version: i64 = db.0.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     let (file, collection) = db.file_envelope(33)?.expect("backfilled trash key path");
     assert!(file.contains(r#""id":33"#));
     assert!(collection.contains(r#""id":1"#));

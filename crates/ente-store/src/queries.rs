@@ -62,7 +62,7 @@ const ALL_FILE: &str = "f.visibility='visible'
 
 /// Titles are cut to 512 characters (at most 2 KiB) in SQL, so a huge stored title is never
 /// copied out; `ente-sync` then caps it to 512 bytes.
-const FILE_COLUMNS: &str = "f.id,substr(f.title,1,512),f.creation_time,f.kind,f.width,f.height,f.visibility";
+const FILE_COLUMNS: &str = "f.id,substr(f.title,1,512),f.creation_time,f.kind,f.width,f.height,f.visibility,f.owner_id";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AlbumStats {
@@ -90,6 +90,8 @@ pub struct PseudoStats {
 pub struct TrashRow {
     pub file_id: i64,
     pub collection_id: i64,
+    /// Remote `ownerID` extracted from the stored file envelope; 0 when absent or malformed.
+    pub owner_id: i64,
     pub file_json: Option<String>,
     pub collection_json: Option<String>,
     pub remote_json: String,
@@ -144,7 +146,7 @@ fn file_row(r: &rusqlite::Row<'_>) -> Result<File> {
         width: r.get(4)?,
         height: r.get(5)?,
         visibility: r.get(6)?,
-        owner_id: 0,
+        owner_id: r.get(7)?,
     })
 }
 
@@ -299,9 +301,14 @@ impl Store {
             "SELECT file_id,collection_id,
                     CASE WHEN length(CAST(file_json AS BLOB))<=?3 THEN file_json END,
                     CASE WHEN length(CAST(collection_json AS BLOB))<=?3 THEN collection_json END,
-                    CASE WHEN length(CAST(remote_json AS BLOB))<=?3 THEN remote_json ELSE '' END
+                    CASE WHEN length(CAST(remote_json AS BLOB))<=?3 THEN remote_json ELSE '' END,
+                    owner_id
              FROM (
                 SELECT t.file_id,t.collection_id,t.file_json,t.collection_json,t.remote_json,
+                       COALESCE(CAST(CASE WHEN json_valid(t.file_json)
+                           THEN CASE WHEN json_type(t.file_json,'$.ownerID')='integer'
+                               THEN json_extract(t.file_json,'$.ownerID') END
+                           END AS INTEGER),0) AS owner_id,
                        ROW_NUMBER() OVER (
                            PARTITION BY t.file_id
                            ORDER BY (t.file_json IS NOT NULL AND t.collection_json IS NOT NULL) DESC,
@@ -323,6 +330,7 @@ impl Store {
                 file_json: r.get(2)?,
                 collection_json: r.get(3)?,
                 remote_json: r.get(4)?,
+                owner_id: r.get(5)?,
             })
         })?;
         let size = |row: &TrashRow| {
@@ -459,6 +467,33 @@ impl Store {
             )
             .optional()
     }
+
+    /// Every collection holding this file, for resolving the one owned collection a
+    /// move-to-trash item names per file (`collection.ts:786`).
+    pub fn file_collections(&self, file_id: i64) -> Result<Vec<i64>> {
+        let mut statement = self
+            .0
+            .prepare("SELECT collection_id FROM memberships WHERE file_id=? ORDER BY collection_id")?;
+        let rows = statement.query_map([file_id], |r| r.get::<_, i64>(0))?;
+        rows.collect()
+    }
+
+    /// A trashed file's key path only (its file and source-collection envelopes), newest
+    /// deletion first. Unlike [`Store::file_envelope`] this never falls back to a
+    /// membership, so restore re-wraps from the envelope the file was trashed under.
+    pub fn trash_key_envelope(&self, file_id: i64) -> Result<Option<(String, String)>> {
+        self.0
+            .query_row(
+                "SELECT file_json,collection_json FROM trash
+                 WHERE file_id=?1 AND file_json IS NOT NULL AND collection_json IS NOT NULL
+                 ORDER BY COALESCE(CASE WHEN json_valid(remote_json)
+                     THEN json_extract(remote_json,'$.deleteBy') END,0) DESC,collection_id
+                 LIMIT 1",
+                [file_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+    }
 }
 
 #[cfg(test)]
@@ -468,3 +503,122 @@ mod tests;
 #[cfg(test)]
 #[path = "store_trash_tests.rs"]
 mod trash_tests;
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+
+    fn owned_file(id: i64, owner_id: i64, visibility: &str) -> FileChange {
+        FileChange {
+            id,
+            file: Some(File {
+                id,
+                owner_id,
+                title: "Photo".into(),
+                creation_time: id,
+                kind: "image".into(),
+                width: None,
+                height: None,
+                visibility: visibility.into(),
+            }),
+            remote_json: format!(r#"{{"id":{id},"ownerID":{owner_id}}}"#),
+        }
+    }
+
+    #[test]
+    fn apply_files_persists_owner_to_timeline_and_album_reads() -> Result<()> {
+        let mut db = Store::memory()?;
+        db.apply_collections(
+            &[(
+                1,
+                Some(Collection {
+                    id: 1,
+                    name: "Album".into(),
+                    kind: "album".into(),
+                    visibility: "visible".into(),
+                    remote_json: "{}".into(),
+                }),
+            )],
+            &[],
+            1,
+        )?;
+        db.apply_files(
+            1,
+            &[owned_file(11, 42, "visible"), owned_file(12, 7, "archived")],
+            &[],
+            2,
+        )?;
+        let owner = |files: Vec<File>, id: i64| files.into_iter().find(|f| f.id == id).map(|f| f.owner_id);
+        assert_eq!(owner(db.timeline(10, 0)?, 11), Some(42));
+        assert_eq!(owner(db.album_timeline(1, false, false, 10, 0)?, 11), Some(42));
+        assert_eq!(owner(db.archive(10, 0)?, 12), Some(7));
+        // A later update replaces the owner, never keeps the first one.
+        db.apply_files(1, &[owned_file(11, 9, "visible")], &[], 3)?;
+        assert_eq!(db.timeline(10, 0)?[0].owner_id, 9);
+        Ok(())
+    }
+
+    #[test]
+    fn migration_006_backfills_owner_from_membership_envelopes() -> Result<()> {
+        let connection = Connection::open_in_memory()?;
+        for migration in [MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4, MIGRATION_5] {
+            connection.execute_batch(migration)?;
+        }
+        connection.execute_batch(
+            "INSERT INTO collections VALUES(1,'Album','album','visible','{}');
+             INSERT INTO collections VALUES(2,'Album','album','visible','{}');
+             INSERT INTO files VALUES(11,'x',1,'image',NULL,NULL,'visible');
+             INSERT INTO files VALUES(12,'y',2,'image',NULL,NULL,'visible');
+             INSERT INTO files VALUES(13,'z',3,'image',NULL,NULL,'visible');
+             INSERT INTO memberships VALUES(11,1,'{\"id\":11,\"ownerID\":42}');
+             INSERT INTO memberships VALUES(12,1,'{');
+             INSERT INTO memberships VALUES(12,2,'{\"id\":12,\"ownerID\":43}');
+             INSERT INTO memberships VALUES(13,1,'{}');",
+        )?;
+        let db = Store::from_connection(connection)?;
+        let version: i64 = db.0.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(version, 6);
+        let owners: Vec<(i64, i64)> = db.timeline(10, 0)?.into_iter().map(|f| (f.id, f.owner_id)).collect();
+        // The malformed first membership (12, collection 1) does not shadow the
+        // valid owner in collection 2; the ownerless envelope (13) stays unknown.
+        assert_eq!(owners, [(13, 0), (12, 43), (11, 42)]);
+        Ok(())
+    }
+
+    #[test]
+    fn trash_rows_carry_owner_from_the_file_envelope() -> Result<()> {
+        let mut db = Store::memory()?;
+        db.apply_trash(
+            &[TrashChange {
+                id: 33,
+                collection_id: 1,
+                removed: false,
+                remote_json: r#"{"file":{"id":33},"deleteBy":99}"#.into(),
+                file_json: Some(r#"{"id":33,"ownerID":42}"#.into()),
+                collection_json: Some("{}".into()),
+            }],
+            1,
+        )?;
+        let rows = db.trash(10, 0)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].owner_id, 42);
+        // A non-integer ownerID is malformed, never cast into an invented owner
+        // (the same integer-only rule as migration 006).
+        db.apply_trash(
+            &[TrashChange {
+                id: 34,
+                collection_id: 1,
+                removed: false,
+                remote_json: r#"{"file":{"id":34},"deleteBy":98}"#.into(),
+                file_json: Some(r#"{"id":34,"ownerID":"42"}"#.into()),
+                collection_json: Some("{}".into()),
+            }],
+            2,
+        )?;
+        let owners: Vec<(i64, i64)> = db.trash(10, 0)?.into_iter().map(|r| (r.file_id, r.owner_id)).collect();
+        assert_eq!(owners, [(33, 42), (34, 0)]);
+        assert_eq!(db.file_collections(33)?, Vec::<i64>::new());
+        assert!(db.trash_key_envelope(33)?.is_some());
+        Ok(())
+    }
+}
