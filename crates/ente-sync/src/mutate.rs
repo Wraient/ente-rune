@@ -157,7 +157,7 @@ async fn request(session: &Client, put: bool, path: &str, body: &Value) -> Resul
         session.api.post(path)
     };
     let classify = |error: ente_core::http::Error| {
-        if error.is_retryable() {
+        if error.is_retryable() || error.is_connect() || error.is_timeout() {
             MutateFailure::Transient
         } else {
             MutateFailure::Permanent
@@ -316,7 +316,7 @@ async fn run(
                         let restored = lock(store)
                             .file_collections(*id)
                             .map_err(|_| MutateFailure::Permanent)?;
-                        if restored.is_empty() {
+                        if !restored.contains(collection) {
                             return permanent();
                         }
                         continue;

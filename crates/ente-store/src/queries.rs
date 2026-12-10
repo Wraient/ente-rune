@@ -306,7 +306,9 @@ impl Store {
              FROM (
                 SELECT t.file_id,t.collection_id,t.file_json,t.collection_json,t.remote_json,
                        COALESCE(CAST(CASE WHEN json_valid(t.file_json)
-                           THEN json_extract(t.file_json,'$.ownerID') END AS INTEGER),0) AS owner_id,
+                           THEN CASE WHEN json_type(t.file_json,'$.ownerID')='integer'
+                               THEN json_extract(t.file_json,'$.ownerID') END
+                           END AS INTEGER),0) AS owner_id,
                        ROW_NUMBER() OVER (
                            PARTITION BY t.file_id
                            ORDER BY (t.file_json IS NOT NULL AND t.collection_json IS NOT NULL) DESC,
@@ -466,8 +468,9 @@ impl Store {
             .optional()
     }
 
-    /// Every collection holding this file, for resolving a move-to-trash batch: official
-    /// sends one `{fileID, collectionID}` item per membership (`collection.ts:783`).
+    /// Every collection holding this file, for resolving a move-to-trash batch: one
+    /// `{fileID, collectionID}` item per (file, collection) pair, as web's
+    /// per-collection file objects do (`collection.ts:786`).
     pub fn file_collections(&self, file_id: i64) -> Result<Vec<i64>> {
         let mut statement = self
             .0
@@ -564,19 +567,22 @@ mod owner_tests {
         }
         connection.execute_batch(
             "INSERT INTO collections VALUES(1,'Album','album','visible','{}');
+             INSERT INTO collections VALUES(2,'Album','album','visible','{}');
              INSERT INTO files VALUES(11,'x',1,'image',NULL,NULL,'visible');
              INSERT INTO files VALUES(12,'y',2,'image',NULL,NULL,'visible');
              INSERT INTO files VALUES(13,'z',3,'image',NULL,NULL,'visible');
              INSERT INTO memberships VALUES(11,1,'{\"id\":11,\"ownerID\":42}');
              INSERT INTO memberships VALUES(12,1,'{');
+             INSERT INTO memberships VALUES(12,2,'{\"id\":12,\"ownerID\":43}');
              INSERT INTO memberships VALUES(13,1,'{}');",
         )?;
         let db = Store::from_connection(connection)?;
         let version: i64 = db.0.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         assert_eq!(version, 6);
         let owners: Vec<(i64, i64)> = db.timeline(10, 0)?.into_iter().map(|f| (f.id, f.owner_id)).collect();
-        // Malformed (12) and ownerless (13) envelopes stay unknown (0).
-        assert_eq!(owners, [(13, 0), (12, 0), (11, 42)]);
+        // The malformed first membership (12, collection 1) does not shadow the
+        // valid owner in collection 2; the ownerless envelope (13) stays unknown.
+        assert_eq!(owners, [(13, 0), (12, 43), (11, 42)]);
         Ok(())
     }
 
@@ -597,6 +603,21 @@ mod owner_tests {
         let rows = db.trash(10, 0)?;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].owner_id, 42);
+        // A non-integer ownerID is malformed, never cast into an invented owner
+        // (the same integer-only rule as migration 006).
+        db.apply_trash(
+            &[TrashChange {
+                id: 34,
+                collection_id: 1,
+                removed: false,
+                remote_json: r#"{"file":{"id":34},"deleteBy":98}"#.into(),
+                file_json: Some(r#"{"id":34,"ownerID":"42"}"#.into()),
+                collection_json: Some("{}".into()),
+            }],
+            2,
+        )?;
+        let owners: Vec<(i64, i64)> = db.trash(10, 0)?.into_iter().map(|r| (r.file_id, r.owner_id)).collect();
+        assert_eq!(owners, [(33, 42), (34, 0)]);
         assert_eq!(db.file_collections(33)?, Vec::<i64>::new());
         assert!(db.trash_key_envelope(33)?.is_some());
         Ok(())
