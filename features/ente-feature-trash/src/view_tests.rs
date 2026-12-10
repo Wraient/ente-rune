@@ -313,6 +313,10 @@ fn every_trash_scene_renders_its_chrome() {
             }
             "trash-selected" => {
                 assert!(rt.find("trash-selected").is_some(), "{name} shows the selection bar");
+                assert!(
+                    rt.find("trash-tile-9").is_some(),
+                    "{name} shows the other-owned selected tile, not just its count"
+                );
                 assert!(rt.find("trash-restore").is_some(), "{name} offers Restore");
                 assert!(rt.find("trash-delete").is_some(), "{name} offers Delete permanently");
                 assert!(
@@ -409,6 +413,10 @@ fn every_archive_scene_renders_its_chrome() {
             }
             "archive-selected" => {
                 assert!(rt.find("archive-selected").is_some(), "{name} shows the selection bar");
+                assert!(
+                    rt.find("archive-tile-9").is_some(),
+                    "{name} shows the other-owned selected tile, not just its count"
+                );
                 assert!(rt.find("archive-unarchive").is_some(), "{name} offers Unarchive");
                 let body = archive_texts(&rt).join("\n");
                 assert!(

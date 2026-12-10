@@ -139,6 +139,13 @@ fn load_archive(screen: &mut ArchiveScreen, items: Vec<StoreFile>, next_offset: 
 
 /// Sixty tiles need a real scroll; a remount on dialog open would snap back to the top (#163).
 pub(crate) fn trash_ready(ids: &[i64]) -> TrashScreen {
+    let specs: Vec<(i64, i64)> = ids.iter().map(|id| (*id, USER_ID)).collect();
+    trash_ready_owned(&specs)
+}
+
+/// As [`trash_ready`], with per-item owners for the mixed-owner selection scenes: the
+/// other-owned tile must be in the page, or the bar counts a selected file with no tile.
+fn trash_ready_owned(specs: &[(i64, i64)]) -> TrashScreen {
     let mut screen = TrashScreen::new(USER_ID, NOW_MICROS);
     screen.destinations = vec![
         crate::view::Destination {
@@ -150,9 +157,9 @@ pub(crate) fn trash_ready(ids: &[i64]) -> TrashScreen {
             name: "Family".into(),
         },
     ];
-    let items: Vec<TrashItem> = ids
+    let items: Vec<TrashItem> = specs
         .iter()
-        .map(|id| trash_item(*id, USER_ID, NOW_MICROS + *id * DAY_MICROS))
+        .map(|(id, owner)| trash_item(*id, *owner, NOW_MICROS + *id * DAY_MICROS))
         .collect();
     load_trash(&mut screen, items.clone(), None);
     // Thumbs bind after the page lands: `update_view` drops thumbs whose items left the list.
@@ -165,12 +172,21 @@ pub(crate) fn trash_ready(ids: &[i64]) -> TrashScreen {
 }
 
 fn archive_ready(ids: &[i64]) -> ArchiveScreen {
+    let specs: Vec<(i64, i64)> = ids.iter().map(|id| (*id, USER_ID)).collect();
+    archive_ready_owned(&specs)
+}
+
+/// As [`archive_ready`], with per-item owners for the mixed-owner selection scene.
+fn archive_ready_owned(specs: &[(i64, i64)]) -> ArchiveScreen {
     let mut screen = ArchiveScreen::new(USER_ID, NOW_MICROS);
     screen.destinations = vec![crate::view::Destination {
         id: 21,
         name: "Camera".into(),
     }];
-    let items: Vec<StoreFile> = ids.iter().map(|id| archive_item(*id, USER_ID)).collect();
+    let items: Vec<StoreFile> = specs
+        .iter()
+        .map(|(id, owner)| archive_item(*id, *owner))
+        .collect();
     load_archive(&mut screen, items.clone(), None);
     // Thumbs bind after the page lands: `update_view` drops thumbs whose items left the list.
     for item in &items {
@@ -195,7 +211,15 @@ pub fn trash_scene(name: &str) -> TrashScreen {
     match name {
         "trash" => trash_ready(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
         "trash-selected" => {
-            let mut screen = trash_ready(&[1, 2, 3, 4, 5, 6]);
+            let mut screen = trash_ready_owned(&[
+                (1, USER_ID),
+                (2, USER_ID),
+                (3, USER_ID),
+                (4, USER_ID),
+                (5, USER_ID),
+                (6, USER_ID),
+                (9, OTHER_ID),
+            ]);
             // Mixed owners: the machine dispatches owned ids only; the bar shows both counts.
             select(&mut screen, &[1, 2], USER_ID);
             select(&mut screen, &[9], OTHER_ID);
@@ -297,7 +321,13 @@ pub fn archive_scene(name: &str) -> ArchiveScreen {
     match name {
         "archive" => archive_ready(&[1, 2, 3, 4, 5, 6, 7, 8]),
         "archive-selected" => {
-            let mut screen = archive_ready(&[1, 2, 3, 4]);
+            let mut screen = archive_ready_owned(&[
+                (1, USER_ID),
+                (2, USER_ID),
+                (3, USER_ID),
+                (4, USER_ID),
+                (9, OTHER_ID),
+            ]);
             for id in [1, 3] {
                 screen.toggle_selection(SelectionFile { id, owner_id: USER_ID });
             }
