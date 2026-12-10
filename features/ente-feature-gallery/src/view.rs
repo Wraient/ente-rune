@@ -11,13 +11,14 @@ use std::borrow::Cow;
 
 use ente_ui::icons;
 use ente_ui::tokens::{Palette, Width, radius, space, type_};
-use rune::{Color, El, GrowthSpec, Icon, ScrollSpec, Shadow, col, el, icon, row, text};
+use rune::{Color, El, GrowthSpec, Icon, Key, KeyEvent, ScrollSpec, Shadow, col, el, icon, row, text};
 
 use crate::dates::memories;
 use crate::layout::{GAP, GROUP_SPACER, Row};
 use crate::machine::{GalleryEvent, LayoutState};
 use crate::scrubber::Overlays;
 use crate::scrubber_view;
+use crate::selection::{DaySelection, SelectionEvent};
 use crate::{FileKind, Gallery, Item, Screen};
 
 /// The scroll viewport's key; its width drives the grid.
@@ -37,17 +38,24 @@ pub fn view<S: 'static>(
         // One outer column for both states: a degraded-sync banner appearing mid-drag must
         // insert a sibling above the grid, not replace the root and remount the list (which
         // drops the held drag and resets the scroll offset; #67).
-        Screen::Grid => col()
-            .grow(1.0)
-            .min_h(0.0)
-            .w_full()
-            .child(grid(g, p, lens, lens_mut, overlays)),
-        Screen::Degraded(why) => col()
-            .grow(1.0)
-            .min_h(0.0)
-            .w_full()
-            .child(sync_warning(p, &why, lens_mut))
-            .child(grid(g, p, lens, lens_mut, overlays)),
+        Screen::Grid => {
+            let mut root = col().grow(1.0).min_h(0.0).w_full();
+            if g.model.selection.is_selecting() {
+                root = root.child(selection_bar(g, p, lens_mut));
+            }
+            root.child(grid(g, p, lens, lens_mut, overlays))
+        }
+        Screen::Degraded(why) => {
+            let mut root = col()
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .child(sync_warning(p, &why, lens_mut));
+            if g.model.selection.is_selecting() {
+                root = root.child(selection_bar(g, p, lens_mut));
+            }
+            root.child(grid(g, p, lens, lens_mut, overlays))
+        }
         // Signed-out placeholder until login UI lands (docs/parity/ledger.md).
         Screen::Empty => welcome(p, width),
         Screen::SignedOut => message(p, "Sign in to see your photos"),
@@ -150,6 +158,20 @@ fn grid<S: 'static>(
         .grow(1.0)
         .min_h(0.0)
         .w_full()
+        // Preview so Escape clears before focus navigation or a tile's own keys
+        // see it; a modal above the gallery (viewer, dialogs) blocks preview.
+        .on_key_preview(move |s: &mut S, ev: &KeyEvent, _tx| {
+            let gallery = lens_mut(s);
+            if ev.key == Key::Escape && gallery.model.selection.is_selecting() {
+                gallery.selection_event(SelectionEvent::ClearRequested);
+                true
+            } else if ev.is_command('a') {
+                gallery.selection_event(SelectionEvent::SelectAll);
+                true
+            } else {
+                false
+            }
+        })
         .child(viewport)
         .children(scrubber_view::overlays::<S>(g, p, overlays))
 }
@@ -425,18 +447,28 @@ fn build_row<S: 'static>(g: &Gallery, p: &Palette, i: usize, lens_mut: fn(&mut S
             ),
         Row::Dates(cells) => {
             let mut r = base.items_center();
+            let selecting = g.model.selection.is_selecting();
             for (k, cell) in cells.iter().enumerate() {
                 if k > 0 {
                     r = r.child(el().w(GROUP_SPACER).h(1.0));
                 }
-                let label = g.model.calendar.label(g.model.items[cell.first].day);
-                r = r.child(
+                let day = g.model.items[cell.first].day;
+                let label = g.model.calendar.label(day);
+                let mut cell_el = row().items_center().h_full();
+                let mut text_w = grid.span_width(cell.span);
+                if selecting {
+                    let checked = g.model.selection.day_selection(&g.model.items, day) == DaySelection::All;
+                    cell_el = cell_el.child(day_checkbox(p, day, checked, lens_mut));
+                    text_w -= 28.0;
+                }
+                cell_el = cell_el.child(
                     text(label)
-                        .w(grid.span_width(cell.span))
+                        .w(text_w.max(0.0))
                         .font(type_::DATE_HEADER)
                         .color(p.text_muted)
                         .truncate(),
                 );
+                r = r.child(cell_el);
             }
             r
         }
@@ -475,12 +507,25 @@ pub fn tile_key(id: i64) -> String {
 /// are not keyboard-focusable; this one is, an intentional improvement (docs/parity/ledger.md).
 fn tile<S: 'static>(g: &Gallery, p: &Palette, item: Item, size: f32, lens_mut: fn(&mut S) -> &mut Gallery) -> El {
     let id = item.id;
+    let selected = g.model.selection.contains(id);
+    // Official handleClick (FileList.tsx:1246): while selecting, a tile press
+    // toggles (Shift ranges); otherwise it opens the viewer. The read of
+    // `is_selecting` routes the press; the mutation goes through the machine.
     let mut t = el()
         .key(tile_key(id))
         .role("button")
         .focusable(true)
         .press_on_return()
-        .on_press(move |s: &mut S| lens_mut(s).open(id))
+        .hover_group_pointer()
+        .on_press_tx(move |s: &mut S, tx| {
+            let gallery = lens_mut(s);
+            if gallery.model.selection.is_selecting() {
+                let shift = tx.mods().shift;
+                gallery.selection_event(SelectionEvent::TilePressed { id, shift });
+            } else {
+                gallery.open(id);
+            }
+        })
         .size(size, size)
         .radius(radius::TILE)
         .fill(p.fill_faint);
@@ -489,7 +534,7 @@ fn tile<S: 'static>(g: &Gallery, p: &Palette, item: Item, size: f32, lens_mut: f
     }
     // The official grid overlays only videos and live photos (FileList.tsx:1246-1253), and the
     // tile's accessible name carries the kind the decorative glyph cannot speak.
-    match item.kind {
+    t = match item.kind {
         FileKind::Video => t
             .label("Video")
             .child(file_type_badge(item.id, &icons::PLAY_CIRCLE_OUTLINE)),
@@ -498,7 +543,203 @@ fn tile<S: 'static>(g: &Gallery, p: &Palette, item: Item, size: f32, lens_mut: f
             .child(file_type_badge(item.id, &icons::ALBUM_OUTLINED)),
         FileKind::Image => t.label("Photo"),
         FileKind::Unknown => t.label("File"),
+    };
+    // SelectedOverlay (FileList.tsx:1449): a 2 pt accent border over the tile.
+    if selected {
+        t = t.child(
+            el().key(format!("tile-selected-{id}"))
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .radius(radius::TILE)
+                .border(2.0, p.accent)
+                .a11y_hidden(),
+        );
     }
+    t.child(tile_checkbox::<S>(p, id, selected, lens_mut))
+}
+
+/// The tile checkbox: official `Check` (FileList.tsx:1334-1425) — a 31 pt hit
+/// box at the top-left with a 19 pt circle inset 6 pt, invisible until the
+/// tile is hovered (opacity 0.5) or the file is selected (accent, opacity 1).
+/// `hover_group_pointer` on the tile + `group_opacity` here is the CSS
+/// `&:hover input[type=checkbox]` rule.
+fn tile_checkbox<S: 'static>(p: &Palette, id: i64, selected: bool, lens_mut: fn(&mut S) -> &mut Gallery) -> El {
+    let mut circle = el().size(19.0, 19.0).radius(9.5).center();
+    if selected {
+        circle = circle
+            .fill(p.accent)
+            .child(icon(&icons::CHECK, 12.0).color(Color::WHITE));
+    } else {
+        circle = circle.fill(Color::WHITE.alpha(0.85));
+    }
+    let mut hit = el()
+        .key(format!("tile-select-{id}"))
+        .role("checkbox")
+        .label(if selected { "Deselect photo" } else { "Select photo" })
+        .focusable(true)
+        .absolute(0.0, 0.0)
+        .size(31.0, 31.0)
+        .px(6.0)
+        .py(6.0)
+        .on_press_tx(move |s: &mut S, tx| {
+            let shift = tx.mods().shift;
+            lens_mut(s).selection_event(SelectionEvent::CheckboxPressed { id, shift });
+        })
+        .child(circle);
+    if !selected {
+        hit = hit.group_opacity(0.0, 0.5);
+    }
+    hit
+}
+
+/// The date-row select-all checkbox (FileList.tsx:749 `showGroupCheckbox`):
+/// shown only while selecting, checked when the whole day is selected.
+fn day_checkbox<S: 'static>(
+    p: &Palette,
+    day: jiff::civil::Date,
+    checked: bool,
+    lens_mut: fn(&mut S) -> &mut Gallery,
+) -> El {
+    let mut circle = el().size(16.0, 16.0).radius(8.0).center();
+    if checked {
+        circle = circle
+            .fill(p.accent)
+            .child(icon(&icons::CHECK, 10.0).color(Color::WHITE));
+    } else {
+        circle = circle.fill(Color::TRANSPARENT).border(1.5, p.text_muted);
+    }
+    el().key(format!("day-select-{day}"))
+        .role("checkbox")
+        .label(if checked {
+            "Deselect all photos this day"
+        } else {
+            "Select all photos this day"
+        })
+        .focusable(true)
+        .size(24.0, 24.0)
+        .mr(4.0)
+        .center()
+        .on_press(move |s: &mut S| {
+            lens_mut(s).selection_event(SelectionEvent::DayTogglePressed { day });
+        })
+        .child(circle)
+}
+
+/// MUI `Close` glyph, as the sidebar draws it (apps/desktop/src/sidebar.rs).
+static CLOSE: Icon = Icon {
+    name: "ente-close",
+    view: 24.0,
+    body: r#"<path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z" fill="currentColor"/>"#,
+};
+
+/// The selection action bar (`SelectedFileOptions.tsx:373-440`): close, the
+/// selection count (`selected_count` / `selected_and_yours_count`,
+/// translation.json:223-224), the All toggle, then Archive and Move to trash.
+/// Archive acts at once upstream; trash confirms in the file-ops machine (T4).
+fn selection_bar<S: 'static>(g: &Gallery, p: &Palette, lens_mut: fn(&mut S) -> &mut Gallery) -> El {
+    let state = &g.model.selection;
+    let count = state.count();
+    let label = match g.model.user_id {
+        Some(user) if state.own_count(user) != count => {
+            format!("{count} selected ({} yours)", state.own_count(user))
+        }
+        _ => format!("{count} selected"),
+    };
+    let all = state.all_selected(&g.model.items);
+    row()
+        .key("gallery-selection-bar")
+        .role("toolbar")
+        .label("Selection actions")
+        .w_full()
+        .px(space::GRID_PADDING)
+        .py(6.0)
+        .child(
+            row()
+                .w_full()
+                .h(44.0)
+                .px(8.0)
+                .gap(8.0)
+                .items_center()
+                .radius(radius::BUTTON)
+                .fill(p.paper2)
+                .child(
+                    el().key("gallery-selection-close")
+                        .role("button")
+                        .label("Close")
+                        .focusable(true)
+                        .size(32.0, 32.0)
+                        .radius(radius::BUTTON)
+                        .center()
+                        .hover_fill(p.fill_faint_hover)
+                        .on_press(move |s: &mut S| {
+                            lens_mut(s).selection_event(SelectionEvent::ClearRequested);
+                        })
+                        .child(icon(&CLOSE, 18.0).color(p.text)),
+                )
+                .child(
+                    text(label)
+                        .key("gallery-selection-count")
+                        .font(type_::SMALL)
+                        .color(p.text)
+                        .truncate(),
+                )
+                .child(bar_button(
+                    p,
+                    "gallery-selection-all",
+                    if all { "Deselect all" } else { "Select all" },
+                    p.text,
+                    lens_mut,
+                    move |g: &mut Gallery| {
+                        if all {
+                            g.selection_event(SelectionEvent::ClearRequested);
+                        } else {
+                            g.selection_event(SelectionEvent::SelectAll);
+                        }
+                    },
+                ))
+                .child(el().grow(1.0).min_w(0.0))
+                .child(bar_button(
+                    p,
+                    "gallery-selection-archive",
+                    "Archive",
+                    p.text,
+                    lens_mut,
+                    |g: &mut Gallery| {
+                        g.selection_event(SelectionEvent::ActionArchive);
+                    },
+                ))
+                .child(bar_button(
+                    p,
+                    "gallery-selection-trash",
+                    "Move to trash",
+                    p.danger,
+                    lens_mut,
+                    |g: &mut Gallery| {
+                        g.selection_event(SelectionEvent::ActionMoveToTrash);
+                    },
+                )),
+        )
+}
+
+/// One text action in the selection bar.
+fn bar_button<S: 'static>(
+    p: &Palette,
+    key: &'static str,
+    label: &'static str,
+    color: Color,
+    lens_mut: fn(&mut S) -> &mut Gallery,
+    act: impl Fn(&mut Gallery) + 'static,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .h(32.0)
+        .px(10.0)
+        .radius(radius::BUTTON)
+        .center()
+        .hover_fill(p.fill_faint_hover)
+        .on_press(move |s: &mut S| act(lens_mut(s)))
+        .child(text(label).font(type_::SMALL).color(color))
 }
 
 /// The official `FileTypeIndicatorOverlay` and its white glyph (FileList.tsx:1246-1253,

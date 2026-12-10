@@ -15,6 +15,7 @@ pub mod layout;
 pub mod machine;
 pub mod scrubber;
 pub mod scrubber_view;
+pub mod selection;
 pub mod services;
 pub mod tile_events;
 pub mod tiles;
@@ -188,6 +189,45 @@ impl Gallery {
     /// Scenes: open scrolled to `fraction` of the rows once they are laid out.
     pub fn jump_to(&mut self, fraction: f32) {
         self.model.jump = JumpState::Pending(fraction.clamp(0.0, 1.0));
+    }
+
+    /// Runs one selection event through its machine and collects host intents.
+    /// True when the view must run again.
+    pub fn selection_event(&mut self, event: selection::SelectionEvent) -> bool {
+        let fx = selection::step(&mut self.model.selection, event, &self.model.items);
+        let mut rebuild = false;
+        for effect in fx {
+            match effect {
+                selection::SelectionEffect::Rebuild => rebuild = true,
+                intent => self.model.selection_intents.push(intent),
+            }
+        }
+        rebuild
+    }
+
+    /// Selection intents staged since the last call (MoveToTrash / Archive).
+    pub fn take_selection_intents(&mut self) -> Vec<selection::SelectionEffect> {
+        std::mem::take(&mut self.model.selection_intents)
+    }
+
+    /// Scenes: select the first `n` timeline items through the real press path.
+    pub fn scene_select_first(&mut self, n: usize) {
+        let ids: Vec<i64> = self.model.items.iter().take(n).map(|item| item.id).collect();
+        for (k, id) in ids.into_iter().enumerate() {
+            let event = if k == 0 {
+                selection::SelectionEvent::CheckboxPressed { id, shift: false }
+            } else {
+                selection::SelectionEvent::TilePressed { id, shift: false }
+            };
+            self.selection_event(event);
+        }
+    }
+
+    /// Scenes: select every item of the first timeline day.
+    pub fn scene_select_first_day(&mut self) {
+        if let Some(day) = self.model.items.first().map(|item| item.day) {
+            self.selection_event(selection::SelectionEvent::DayTogglePressed { day });
+        }
     }
 
     /// Scenes & tests: show a cached fixture library in its sync-degraded state.
