@@ -519,7 +519,6 @@ fn hex_bytes(text: &str) -> Vec<u8> {
 }
 
 struct MockBodies {
-    /// Fixture key attributes, served at session-validity for the Hidden gate.
     key_attributes: serde_json::Value,
     verify: String,
     totp: String,
