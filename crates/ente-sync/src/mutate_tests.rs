@@ -15,19 +15,19 @@ use std::{
     time::Duration,
 };
 #[derive(Clone, Debug)]
-struct Recorded {
-    method: String,
-    path: String,
-    body: Value,
+pub(super) struct Recorded {
+    pub(super) method: String,
+    pub(super) path: String,
+    pub(super) body: Value,
 }
-struct MockServer {
-    origin: String,
-    requests: Arc<Mutex<Vec<Recorded>>>,
-    stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<Result<()>>>,
+pub(super) struct MockServer {
+    pub(super) origin: String,
+    pub(super) requests: Arc<Mutex<Vec<Recorded>>>,
+    pub(super) stop: Arc<AtomicBool>,
+    pub(super) thread: Option<std::thread::JoinHandle<Result<()>>>,
 }
 impl MockServer {
-    fn start(statuses: Vec<u16>) -> Result<Self> {
+    pub(super) fn start(statuses: Vec<u16>) -> Result<Self> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let origin = format!("http://{}", listener.local_addr()?);
@@ -69,7 +69,7 @@ impl MockServer {
             thread: Some(thread),
         })
     }
-    fn recorded(&self) -> Vec<Recorded> {
+    pub(super) fn recorded(&self) -> Vec<Recorded> {
         lock(&self.requests).clone()
     }
 }
@@ -133,9 +133,14 @@ fn respond(statuses: &Mutex<VecDeque<u16>>, request: &Recorded) -> (u16, String)
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .pop_front()
         .unwrap_or(200);
-    (status, "{}".into())
+    let body = if request.method == "POST" && request.path == "/collections" {
+        json!({"collection": {"id": 44}}).to_string()
+    } else {
+        "{}".into()
+    };
+    (status, body)
 }
-fn sealed_magic(value: &Value, key: &Key, version: i64) -> Result<Value> {
+pub(super) fn sealed_magic(value: &Value, key: &Key, version: i64) -> Result<Value> {
     let blob = blob::encrypt(serde_json::to_string(value)?.as_bytes(), key)?;
     Ok(json!({
         "version": version,
@@ -144,7 +149,7 @@ fn sealed_magic(value: &Value, key: &Key, version: i64) -> Result<Value> {
         "header": b64::encode(blob.decryption_header.as_bytes()),
     }))
 }
-fn open_magic(value: &Value, key: &Key) -> Result<Value> {
+pub(super) fn open_magic(value: &Value, key: &Key) -> Result<Value> {
     let plaintext = blob::decrypt(
         &b64::decode(value["data"].as_str().expect("magic data"))?,
         &Header::try_from_slice(&b64::decode(value["header"].as_str().expect("magic header"))?)?,
@@ -152,25 +157,25 @@ fn open_magic(value: &Value, key: &Key) -> Result<Value> {
     )?;
     Ok(serde_json::from_slice(&plaintext)?)
 }
-struct World {
-    master: Key,
-    secret: SecretKey,
-    source_key: Key,
-    target_key: Key,
-    sharee_key: Key,
-    file_key: Key,
-    magic_file_key: Key,
-    collection1: String,
-    collection2: String,
-    collection3: String,
-    file33: String,
-    file35: String,
-    file34: String,
-    file36: String,
-    file37: String,
-    file38: String,
+pub(super) struct World {
+    pub(super) master: Key,
+    pub(super) secret: SecretKey,
+    pub(super) source_key: Key,
+    pub(super) target_key: Key,
+    pub(super) sharee_key: Key,
+    pub(super) file_key: Key,
+    pub(super) magic_file_key: Key,
+    pub(super) collection1: String,
+    pub(super) collection2: String,
+    pub(super) collection3: String,
+    pub(super) file33: String,
+    pub(super) file35: String,
+    pub(super) file34: String,
+    pub(super) file36: String,
+    pub(super) file37: String,
+    pub(super) file38: String,
 }
-fn collection_json(
+pub(super) fn collection_json(
     id: i64,
     owner: i64,
     key: &Key,
@@ -195,7 +200,7 @@ fn collection_json(
     }
     Ok(value.to_string())
 }
-fn file_json(
+pub(super) fn file_json(
     id: i64,
     collection_id: i64,
     owner: i64,
@@ -218,7 +223,7 @@ fn file_json(
     }
     Ok(value.to_string())
 }
-fn world() -> Result<World> {
+pub(super) fn world() -> Result<World> {
     let master = Key::generate();
     let secret = SecretKey::try_from_slice(&[4; 32])?;
     let source_key = Key::generate();
@@ -266,7 +271,7 @@ fn store_collection(id: i64, remote_json: &str) -> ente_store::Collection {
         remote_json: remote_json.into(),
     }
 }
-fn store_file(id: i64, owner_id: i64) -> ente_store::File {
+pub(super) fn store_file(id: i64, owner_id: i64) -> ente_store::File {
     ente_store::File {
         id,
         owner_id,
@@ -278,7 +283,7 @@ fn store_file(id: i64, owner_id: i64) -> ente_store::File {
         visibility: "visible".into(),
     }
 }
-fn file_change(id: i64, file: Option<ente_store::File>, remote: String) -> ente_store::FileChange {
+pub(super) fn file_change(id: i64, file: Option<ente_store::File>, remote: String) -> ente_store::FileChange {
     ente_store::FileChange {
         id,
         file,
@@ -295,7 +300,7 @@ fn trash_change(id: i64, remote_json: String, file_json: String, collection_json
         collection_json: Some(collection_json),
     }
 }
-fn seeded_store(world: &World) -> Result<Store> {
+pub(super) fn seeded_store(world: &World) -> Result<Store> {
     let mut store = Store::memory()?;
     let collections: Vec<(i64, Option<ente_store::Collection>)> = [
         (1, &world.collection1),
@@ -337,7 +342,7 @@ fn seeded_store(world: &World) -> Result<Store> {
     )?;
     Ok(store)
 }
-fn runner_with(dir: &std::path::Path, origin: &str, world: &World, store: Store) -> Result<Runner> {
+pub(super) fn runner_with(dir: &std::path::Path, origin: &str, world: &World, store: Store) -> Result<Runner> {
     let mut runner = super::tests::signed_in_runner(dir)?;
     runner.store = Arc::new(Mutex::new(store));
     let client = Arc::new(Client {
@@ -362,7 +367,7 @@ fn setup(statuses: Vec<u16>) -> Result<(tempfile::TempDir, World, MockServer, Ru
     let runner = runner_with(dir.path(), &mock.origin, &world, seeded_store(&world)?)?;
     Ok((dir, world, mock, runner))
 }
-async fn run_mutation(runner: &mut Runner, request: MutateRequest) -> Result<MutateReply> {
+pub(super) async fn run_mutation(runner: &mut Runner, request: MutateRequest) -> Result<MutateReply> {
     runner.command(Command::Mutate(request)).await?;
     let mut replies = Vec::new();
     lock(&runner.events.queue).retain(|event| {
@@ -374,11 +379,11 @@ async fn run_mutation(runner: &mut Runner, request: MutateRequest) -> Result<Mut
     assert_eq!(replies.len(), 1, "exactly one terminal reply per request");
     Ok(replies[0])
 }
-async fn finish_sync(runner: &mut Runner) -> Result<Vec<Event>> {
+pub(super) async fn finish_sync(runner: &mut Runner) -> Result<Vec<Event>> {
     while let Some(_done) = tokio::time::timeout(Duration::from_secs(15), runner.sync.join_next_with_id()).await? {}
     Ok(lock(&runner.events.queue).drain(..).collect())
 }
-fn only_request(mock: &MockServer, method: &str, path: &str) -> Recorded {
+pub(super) fn only_request(mock: &MockServer, method: &str, path: &str) -> Recorded {
     let mut found = mock
         .recorded()
         .into_iter()
@@ -387,7 +392,7 @@ fn only_request(mock: &MockServer, method: &str, path: &str) -> Recorded {
     assert!(found.next().is_none(), "expected exactly one {method} {path}");
     first
 }
-fn has_sync_settled(events: &[Event]) -> bool {
+pub(super) fn has_sync_settled(events: &[Event]) -> bool {
     events
         .iter()
         .any(|e| matches!(e, Event::SyncDone(_) | Event::SyncUnchanged(_)))
@@ -458,7 +463,6 @@ async fn move_delete_and_empty_post_expected_bodies_then_sync() -> Result<()> {
         }
     );
     assert_eq!(mock.recorded().iter().filter(|r| r.path == "/files/trash").count(), 2);
-    drop(mock);
     Ok(())
 }
 #[tokio::test(flavor = "current_thread")]
@@ -489,7 +493,6 @@ async fn restore_rewraps_each_file_key_under_the_target_collection_key() -> Resu
     let opened = secretbox::decrypt(&sealed_key, &nonce, &world.target_key)?;
     assert_eq!(opened.as_slice(), world.file_key.as_bytes());
     assert!(secretbox::decrypt(&sealed_key, &nonce, &world.source_key).is_err());
-    drop(mock);
     Ok(())
 }
 #[tokio::test(flavor = "current_thread")]
@@ -514,7 +517,6 @@ async fn set_file_visibility_merges_over_existing_magic_metadata() -> Result<()>
         open_magic(magic, &world.magic_file_key)?,
         json!({"keep": {"x": 1}, "visibility": 1})
     );
-    drop(mock);
     Ok(())
 }
 #[tokio::test(flavor = "current_thread")]
@@ -555,7 +557,6 @@ async fn set_collection_visibility_uses_private_route_for_owned_and_sharee_route
         assert_eq!(sent.body["magicMetadata"]["version"], version);
         assert_eq!(open_magic(&sent.body["magicMetadata"], key)?, expected);
     }
-    drop(mock);
     Ok(())
 }
 #[tokio::test(flavor = "current_thread")]
@@ -600,7 +601,6 @@ async fn partial_batch_failure_stops_later_batches_with_one_failed_reply() -> Re
         has_sync_settled(&finish_sync(&mut runner).await?),
         "a partially committed mutation still syncs, so the retry sees batch one as applied"
     );
-    drop(mock);
     Ok(())
 }
 #[tokio::test(flavor = "current_thread")]
@@ -650,7 +650,6 @@ async fn retry_skips_files_an_earlier_committed_batch_already_applied() -> Resul
         recorded.iter().all(|r| r.method != "POST"),
         "both retries skipped without posting: {recorded:?}"
     );
-    drop(mock);
     Ok(())
 }
 #[tokio::test(flavor = "current_thread")]
@@ -767,12 +766,11 @@ async fn transient_fail_closed_and_stale_attempts_post_nothing() -> Result<()> {
         }
     );
     assert_eq!(mock.recorded().iter().filter(|r| r.method != "GET").count(), 2);
-    drop(mock);
     Ok(())
 }
 #[tokio::test(flavor = "current_thread")]
 async fn mutation_during_running_sync_queues_reconcile_sync() -> Result<()> {
-    let (_dir, _world, mock, mut runner) = setup(vec![200])?;
+    let (_dir, _world, _mock, mut runner) = setup(vec![200])?;
     runner.apply(EngineEvent::SyncRequested).await;
     let req = MutateRequest::MoveToTrash {
         attempt: 32,
@@ -793,6 +791,5 @@ async fn mutation_during_running_sync_queues_reconcile_sync() -> Result<()> {
     runner.apply(EngineEvent::SyncFinished { attempt }).await;
     assert_eq!(runner.sync_attempts.len(), 1, "queued reconcile started a second sync");
     assert!(has_sync_settled(&finish_sync(&mut runner).await?));
-    drop(mock);
     Ok(())
 }
