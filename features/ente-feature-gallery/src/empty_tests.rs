@@ -32,6 +32,7 @@ fn view_sized(g: &Gallery, cx: &mut rune::Cx<Gallery>, narrow: bool) -> rune::El
             scrubber: false,
             back_to_top: false,
         },
+        crate::selection::SelectionActions::Ready,
         if narrow { Width::Narrow } else { Width::Wide },
     )
 }

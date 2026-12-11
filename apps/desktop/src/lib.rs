@@ -92,6 +92,7 @@ use ente_feature_gallery::calendar_clock::{self, MidnightEffect, MidnightEvent, 
 use ente_feature_gallery::dates::Calendar;
 use ente_feature_gallery::machine::GalleryEvent;
 use ente_feature_gallery::scrubber::Overlays;
+use ente_feature_gallery::selection::SelectionActions;
 use ente_feature_upload::{UploadPanel, UploadUiEffect, UploadUiState};
 #[cfg(test)]
 use ente_sync::Config;
@@ -728,12 +729,23 @@ fn card(s: &State, p: &Palette, width: Width) -> El {
                 scrubber: width == Width::Wide,
                 back_to_top: width != Width::Narrow,
             };
+            // The link holds one mutation in flight and the file-ops machine ignores new
+            // requests while `Pending`; render the bar's actions disabled instead of letting a
+            // second press do nothing. Exhaustive over the file-ops machine, no wildcard.
+            let actions = match s.gallery_ops {
+                ente_feature_trash::FileOpsState::Pending { .. } => SelectionActions::Pending,
+                ente_feature_trash::FileOpsState::Idle { .. }
+                | ente_feature_trash::FileOpsState::Confirming { .. }
+                | ente_feature_trash::FileOpsState::ChoosingDestination { .. }
+                | ente_feature_trash::FileOpsState::Failed { .. } => SelectionActions::Ready,
+            };
             ente_feature_gallery::view::view(
                 &s.gallery,
                 p,
                 |s: &State| &s.gallery,
                 |s: &mut State| &mut s.gallery,
                 overlays,
+                actions,
                 width,
             )
         }

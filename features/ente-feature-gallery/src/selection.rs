@@ -47,10 +47,20 @@ pub enum SelectionState {
     Selecting {
         files: Vec<SelectionFile>,
         /// Official `rangeStartIndex`, held as a file id so a timeline reload
-        /// keeps it pointing at the same photo. Set when a file is selected by
-        /// a plain press, cleared when that press deselects it.
+        /// keeps it pointing at the same photo. Set by any selecting press;
+        /// cleared by any deselecting press.
         anchor: Option<i64>,
     },
+}
+
+/// Availability of the bar's mutation actions, projected each frame by the shell
+/// from its file-ops machine. The link keeps one mutation in flight and the
+/// file-ops machine ignores new requests while `Pending`, so the bar draws those
+/// actions disabled rather than letting a second press do nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionActions {
+    Ready,
+    Pending,
 }
 
 /// How much of one day is selected, for the date-row checkbox.
@@ -196,8 +206,9 @@ fn set_membership(files: &mut Vec<SelectionFile>, index: &HashMap<i64, usize>, i
 }
 
 /// Plain toggle with official anchor semantics (`handleSelectCreator`): a
-/// selecting press anchors on the file; a deselecting press of the anchor
-/// clears the anchor.
+/// selecting press anchors on the file; any deselecting press clears the anchor
+/// (`utils/photoFrame/index.ts:18-24` clears `rangeStartIndex` on every uncheck,
+/// not only the anchor tile's).
 fn toggle(
     files: &mut Vec<SelectionFile>,
     anchor: &mut Option<i64>,
@@ -208,7 +219,7 @@ fn toggle(
     let changed = set_membership(files, index, item, select);
     if select {
         *anchor = Some(item.id);
-    } else if *anchor == Some(item.id) {
+    } else {
         *anchor = None;
     }
     changed
