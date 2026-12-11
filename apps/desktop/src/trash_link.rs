@@ -583,6 +583,9 @@ pub(crate) fn tick(s: &mut State) -> bool {
                     files: map_selection(&files),
                     user_id: user,
                 }),
+                // H3 drains Hide into the hidden-ops machine; the gallery's file-ops link has
+                // no hide request (hide is a membership move, `collection.ts:1326-1346`).
+                SelectionEffect::Hide { .. } => None,
                 SelectionEffect::Rebuild => None,
             };
             if let Some(event) = event {

@@ -1,9 +1,14 @@
 //! Pure transitions for both machines: every state × event pair named,
 //! unhandled pairs return no effects and change nothing.
 
+use zeroize::Zeroizing;
+
 use crate::machine::{
-    AUTH_WINDOW_MICROS, HiddenGateEffect, HiddenGateEvent, HiddenGateState, HiddenOpsEffect, HiddenOpsEvent,
-    HiddenOpsState, PendingOp, ReplyClass, classify, effect_for, mint, owned_files,
+    AUTH_WINDOW_MICROS, HiddenAlbum, HiddenContent, HiddenGateEffect, HiddenGateEvent, HiddenGateState,
+    HiddenOpsEffect, HiddenOpsEvent, HiddenOpsState, HiddenOverviewData, HiddenPage, HiddenPasswordEffect,
+    HiddenPasswordEvent, HiddenPasswordHint, HiddenPasswordShown, HiddenPasswordState, HiddenViewEffect,
+    HiddenViewEvent, HiddenViewState, PageState, PendingOp, ReplyClass, classify, effect_for, mint, owned_files,
+    take_page,
 };
 
 /// Enters `Pending` with its effect, or restores when no attempt can be minted.
@@ -310,5 +315,363 @@ pub fn step_hidden_ops(state: &mut HiddenOpsState, event: HiddenOpsEvent) -> Vec
                 vec![]
             }
         },
+    }
+}
+
+/// Every state × event pair is named; unhandled pairs change nothing and emit no effects.
+#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
+pub fn step_hidden_view(state: &mut HiddenViewState, event: HiddenViewEvent) -> Vec<HiddenViewEffect> {
+    use HiddenContent as C;
+    use HiddenViewEvent as E;
+    let old = std::mem::replace(
+        &mut state.content,
+        C::Overview {
+            state: PageState::FailedFirst,
+        },
+    );
+    match (old, event) {
+        (C::Overview { state: page }, E::LoadRequested) => match mint(state.next_attempt) {
+            Some((attempt, after)) => {
+                state.next_attempt = after;
+                state.content = C::Overview {
+                    state: PageState::Loading { attempt },
+                };
+                vec![HiddenViewEffect::LoadHiddenPage { attempt, offset: 0 }]
+            }
+            None => {
+                state.content = C::Overview { state: page };
+                vec![]
+            }
+        },
+        (
+            C::Overview { state: mut page },
+            E::Loaded {
+                attempt,
+                albums,
+                items,
+                total,
+                next_offset,
+            },
+        ) => {
+            let data = HiddenOverviewData {
+                page: HiddenPage {
+                    items,
+                    total,
+                    next_offset,
+                },
+                albums: albums.iter().filter_map(HiddenAlbum::from_summary).collect(),
+            };
+            page.accept(attempt, data);
+            state.content = C::Overview { state: page };
+            vec![]
+        }
+        (C::Overview { state: page }, E::LoadMoreRequested) => {
+            if let PageState::Ready { data } = page {
+                if let Some(offset) = data.page.next_offset
+                    && let Some((attempt, after)) = mint(state.next_attempt)
+                {
+                    state.next_attempt = after;
+                    state.content = C::Overview {
+                        state: PageState::LoadingMore { data, attempt },
+                    };
+                    return vec![HiddenViewEffect::LoadHiddenPage { attempt, offset }];
+                }
+                state.content = C::Overview {
+                    state: PageState::Ready { data },
+                };
+            } else {
+                state.content = C::Overview { state: page };
+            }
+            vec![]
+        }
+        (C::Overview { state: mut page }, E::Failed { attempt }) => {
+            page.fail(attempt);
+            state.content = C::Overview { state: page };
+            vec![]
+        }
+        (C::Overview { state: page }, E::RetryRequested) => match page {
+            PageState::FailedFirst => {
+                state.content = C::Overview {
+                    state: PageState::FailedFirst,
+                };
+                let fx = step_hidden_view(state, E::LoadRequested);
+                fx
+            }
+            PageState::FailedMore { data } => {
+                if let Some(offset) = data.page.next_offset
+                    && let Some((attempt, after)) = mint(state.next_attempt)
+                {
+                    state.next_attempt = after;
+                    state.content = C::Overview {
+                        state: PageState::LoadingMore { data, attempt },
+                    };
+                    return vec![HiddenViewEffect::LoadHiddenPage { attempt, offset }];
+                }
+                state.content = C::Overview {
+                    state: PageState::FailedMore { data },
+                };
+                vec![]
+            }
+            other => {
+                state.content = C::Overview { state: other };
+                vec![]
+            }
+        },
+        (C::Overview { state: page }, E::OpenAlbum { id }) => {
+            let Some(data) = take_page(page) else {
+                state.content = C::Overview {
+                    state: PageState::FailedFirst,
+                };
+                return vec![];
+            };
+            let found = data.albums.iter().find(|album| album.id == id).cloned();
+            match (found, mint(state.next_attempt)) {
+                (Some(album), Some((attempt, after))) => {
+                    state.next_attempt = after;
+                    state.content = C::Album {
+                        overview: data,
+                        album,
+                        state: PageState::Loading { attempt },
+                    };
+                    vec![HiddenViewEffect::LoadAlbumPage {
+                        attempt,
+                        collection: id,
+                        offset: 0,
+                    }]
+                }
+                _ => {
+                    state.content = C::Overview {
+                        state: PageState::Ready { data },
+                    };
+                    vec![]
+                }
+            }
+        }
+        (
+            C::Overview { state: page },
+            E::AlbumLoaded { .. } | E::AlbumFailed { .. } | E::AlbumLoadMoreRequested | E::BackRequested,
+        ) => {
+            state.content = C::Overview { state: page };
+            vec![]
+        }
+        (
+            C::Album {
+                overview,
+                album,
+                state: page,
+            },
+            E::AlbumLoaded {
+                attempt,
+                items,
+                total,
+                next_offset,
+            },
+        ) => {
+            let mut page = page;
+            page.accept(
+                attempt,
+                HiddenPage {
+                    items,
+                    total,
+                    next_offset,
+                },
+            );
+            state.content = C::Album {
+                overview,
+                album,
+                state: page,
+            };
+            vec![]
+        }
+        (
+            C::Album {
+                overview,
+                album,
+                state: page,
+            },
+            E::AlbumLoadMoreRequested,
+        ) => {
+            let collection = album.id;
+            if let PageState::Ready { data } = page {
+                if let Some(offset) = data.next_offset
+                    && let Some((attempt, after)) = mint(state.next_attempt)
+                {
+                    state.next_attempt = after;
+                    state.content = C::Album {
+                        overview,
+                        album,
+                        state: PageState::LoadingMore { data, attempt },
+                    };
+                    return vec![HiddenViewEffect::LoadAlbumPage {
+                        attempt,
+                        collection,
+                        offset,
+                    }];
+                }
+                state.content = C::Album {
+                    overview,
+                    album,
+                    state: PageState::Ready { data },
+                };
+            } else {
+                state.content = C::Album {
+                    overview,
+                    album,
+                    state: page,
+                };
+            }
+            vec![]
+        }
+        (
+            C::Album {
+                overview,
+                album,
+                state: mut page,
+            },
+            E::AlbumFailed { attempt },
+        ) => {
+            page.fail(attempt);
+            state.content = C::Album {
+                overview,
+                album,
+                state: page,
+            };
+            vec![]
+        }
+        (
+            C::Album {
+                overview,
+                album,
+                state: page,
+            },
+            E::RetryRequested,
+        ) => match page {
+            PageState::FailedFirst => {
+                let collection = album.id;
+                match mint(state.next_attempt) {
+                    Some((attempt, after)) => {
+                        state.next_attempt = after;
+                        state.content = C::Album {
+                            overview,
+                            album,
+                            state: PageState::Loading { attempt },
+                        };
+                        vec![HiddenViewEffect::LoadAlbumPage {
+                            attempt,
+                            collection,
+                            offset: 0,
+                        }]
+                    }
+                    None => {
+                        state.content = C::Album {
+                            overview,
+                            album,
+                            state: PageState::FailedFirst,
+                        };
+                        vec![]
+                    }
+                }
+            }
+            PageState::FailedMore { data } => {
+                let collection = album.id;
+                if let Some(offset) = data.next_offset
+                    && let Some((attempt, after)) = mint(state.next_attempt)
+                {
+                    state.next_attempt = after;
+                    state.content = C::Album {
+                        overview,
+                        album,
+                        state: PageState::LoadingMore { data, attempt },
+                    };
+                    return vec![HiddenViewEffect::LoadAlbumPage {
+                        attempt,
+                        collection,
+                        offset,
+                    }];
+                }
+                state.content = C::Album {
+                    overview,
+                    album,
+                    state: PageState::FailedMore { data },
+                };
+                vec![]
+            }
+            other => {
+                state.content = C::Album {
+                    overview,
+                    album,
+                    state: other,
+                };
+                vec![]
+            }
+        },
+        (C::Album { overview, .. }, E::BackRequested) => {
+            state.content = C::Overview {
+                state: PageState::Ready { data: overview },
+            };
+            vec![]
+        }
+        (
+            C::Album {
+                overview,
+                album,
+                state: page,
+            },
+            E::LoadRequested | E::Loaded { .. } | E::LoadMoreRequested | E::Failed { .. } | E::OpenAlbum { .. },
+        ) => {
+            state.content = C::Album {
+                overview,
+                album,
+                state: page,
+            };
+            vec![]
+        }
+    }
+}
+
+#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
+pub fn step_hidden_password(state: &mut HiddenPasswordState, event: HiddenPasswordEvent) -> Vec<HiddenPasswordEffect> {
+    match event {
+        HiddenPasswordEvent::Edited => {
+            state.hint = HiddenPasswordHint::None;
+            vec![]
+        }
+        HiddenPasswordEvent::ToggleShown => {
+            state.shown = match state.shown {
+                HiddenPasswordShown::Hidden => HiddenPasswordShown::Shown,
+                HiddenPasswordShown::Shown => HiddenPasswordShown::Hidden,
+            };
+            state.edit.set_revealed(state.shown == HiddenPasswordShown::Shown);
+            vec![]
+        }
+        HiddenPasswordEvent::Submitted { attempt } => {
+            if state.edit.text.is_empty() {
+                state.hint = HiddenPasswordHint::Required;
+                return vec![];
+            }
+            let text = std::mem::take(&mut state.edit.text);
+            state.edit.replace_text(String::new());
+            state.hint = HiddenPasswordHint::None;
+            vec![HiddenPasswordEffect::VerifyPassword {
+                attempt,
+                password: Zeroizing::new(text),
+            }]
+        }
+        HiddenPasswordEvent::Answered { ok } => {
+            state.hint = if ok {
+                HiddenPasswordHint::None
+            } else {
+                HiddenPasswordHint::Incorrect
+            };
+            state.edit.clear();
+            vec![]
+        }
+        HiddenPasswordEvent::Dismissed => {
+            state.edit.clear();
+            state.shown = HiddenPasswordShown::Hidden;
+            state.edit.set_revealed(false);
+            state.hint = HiddenPasswordHint::None;
+            vec![]
+        }
     }
 }

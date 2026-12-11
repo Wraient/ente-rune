@@ -646,10 +646,8 @@ static CLOSE: Icon = Icon {
     body: r#"<path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z" fill="currentColor"/>"#,
 };
 
-/// The selection action bar (`SelectedFileOptions.tsx:373-440`): close, count
-/// (`selected_count`/`selected_and_yours_count`, translation.json:223-224), All, Archive and
-/// Move to trash. Archive acts at once upstream; trash confirms in the file-ops machine (T4).
-/// Mutation actions disable while `actions` is `Pending` (one in-flight slot).
+/// The selection action bar (`SelectedFileOptions.tsx:373-440`): close, count, All, Archive,
+/// Hide and Move to trash; mutations disable while `actions` is `Pending` (one in-flight slot).
 fn selection_bar<S: 'static>(
     g: &Gallery,
     p: &Palette,
@@ -666,82 +664,84 @@ fn selection_bar<S: 'static>(
     };
     let all = state.all_selected(&g.model.items);
     let pending = actions == SelectionActions::Pending;
-    row()
+    let mut inner = row()
         .key("gallery-selection-bar")
         .role("toolbar")
         .label("Selection actions")
         .w_full()
         .px(space::GRID_PADDING)
         .py(6.0)
+        .h(44.0)
+        .px(8.0)
+        .gap(8.0)
+        .items_center()
+        .radius(radius::BUTTON)
+        .fill(p.paper2)
         .child(
-            row()
-                .w_full()
-                .h(44.0)
-                .px(8.0)
-                .gap(8.0)
-                .items_center()
+            el().key("gallery-selection-close")
+                .role("button")
+                .label("Close")
+                .focusable(true)
+                .size(32.0, 32.0)
                 .radius(radius::BUTTON)
-                .fill(p.paper2)
-                .child(
-                    el().key("gallery-selection-close")
-                        .role("button")
-                        .label("Close")
-                        .focusable(true)
-                        .size(32.0, 32.0)
-                        .radius(radius::BUTTON)
-                        .center()
-                        .hover_fill(p.fill_faint_hover)
-                        .on_press(move |s: &mut S| {
-                            lens_mut(s).selection_event(SelectionEvent::ClearRequested);
-                        })
-                        .child(icon(&CLOSE, 18.0).color(p.text)),
-                )
-                .child(
-                    text(label)
-                        .key("gallery-selection-count")
-                        .font(type_::SMALL)
-                        .color(p.text)
-                        .truncate(),
-                )
-                .child(bar_button(
-                    p,
-                    "gallery-selection-all",
-                    if all { "Deselect all" } else { "Select all" },
-                    p.text,
-                    false,
-                    lens_mut,
-                    move |g: &mut Gallery| {
-                        if all {
-                            g.selection_event(SelectionEvent::ClearRequested);
-                        } else {
-                            g.selection_event(SelectionEvent::SelectAll);
-                        }
-                    },
-                ))
-                .child(el().grow(1.0).min_w(0.0))
-                .child(bar_button(
-                    p,
-                    "gallery-selection-archive",
-                    "Archive",
-                    if pending { p.text_faint } else { p.text },
-                    pending,
-                    lens_mut,
-                    |g: &mut Gallery| {
-                        g.selection_event(SelectionEvent::ActionArchive);
-                    },
-                ))
-                .child(bar_button(
-                    p,
-                    "gallery-selection-trash",
-                    "Move to trash",
-                    if pending { p.text_faint } else { p.danger },
-                    pending,
-                    lens_mut,
-                    |g: &mut Gallery| {
-                        g.selection_event(SelectionEvent::ActionMoveToTrash);
-                    },
-                )),
+                .center()
+                .hover_fill(p.fill_faint_hover)
+                .on_press(move |s: &mut S| {
+                    lens_mut(s).selection_event(SelectionEvent::ClearRequested);
+                })
+                .child(icon(&CLOSE, 18.0).color(p.text)),
         )
+        .child(
+            text(label)
+                .key("gallery-selection-count")
+                .font(type_::SMALL)
+                .color(p.text)
+                .truncate(),
+        )
+        .child(bar_button(
+            p,
+            "gallery-selection-all",
+            if all { "Deselect all" } else { "Select all" },
+            p.text,
+            false,
+            lens_mut,
+            move |g: &mut Gallery| {
+                if all {
+                    g.selection_event(SelectionEvent::ClearRequested);
+                } else {
+                    g.selection_event(SelectionEvent::SelectAll);
+                }
+            },
+        ))
+        .child(el().grow(1.0).min_w(0.0));
+    for (key, label, color, event) in [
+        (
+            "gallery-selection-archive",
+            "Archive",
+            p.text,
+            SelectionEvent::ActionArchive,
+        ),
+        ("gallery-selection-hide", "Hide", p.text, SelectionEvent::ActionHide),
+        (
+            "gallery-selection-trash",
+            "Move to trash",
+            p.danger,
+            SelectionEvent::ActionMoveToTrash,
+        ),
+    ] {
+        inner = inner.child(bar_button(
+            p,
+            key,
+            label,
+            if pending { p.text_faint } else { color },
+            pending,
+            lens_mut,
+            move |g: &mut Gallery| {
+                let _ = g.selection_event(event.clone());
+            },
+        ));
+    }
+    inner
 }
 
 /// One text action in the selection bar. A disabled action drops its press handler
