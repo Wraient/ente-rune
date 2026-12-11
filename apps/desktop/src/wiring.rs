@@ -35,7 +35,7 @@ pub(crate) fn ready(s: &State) -> bool {
     let section_ready = match s.section {
         Section::Photos => s.gallery.settled(),
         Section::Albums => s.albums.settled(),
-        Section::Trash | Section::Archive => crate::trash_link::section_ready(s),
+        Section::Trash | Section::Archive | Section::Hidden => crate::trash_link::section_ready(s),
         _ => true,
     };
     (fixture_loading || s.root() == Root::Viewer || s.root() == Root::Auth || section_ready)
@@ -57,7 +57,7 @@ pub(crate) fn section_settled(s: &State) -> bool {
         Root::Main => match s.section {
             Section::Photos => s.gallery.settled(),
             Section::Albums => s.albums.settled(),
-            Section::Trash | Section::Archive => crate::trash_link::section_ready(s),
+            Section::Trash | Section::Archive | Section::Hidden => crate::trash_link::section_ready(s),
             Section::Search | Section::Feed | Section::Links | Section::Map | Section::Settings => true,
         },
         Root::Auth | Root::Viewer => true,
@@ -95,6 +95,10 @@ pub(crate) fn auth_esc(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             Section::Archive if !s.archive.selection.is_empty() => {
                 s.archive.clear_selection();
+                return true;
+            }
+            Section::Hidden if !s.hidden.selection.is_empty() => {
+                s.hidden.clear_selection();
                 return true;
             }
             _ => {}
@@ -193,6 +197,7 @@ pub(crate) fn app_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     crate::upload_shell::collect_effects(s);
     changed |= crate::upload_shell::link_tick(s, now, tx);
     changed |= crate::trash_link::tick(s);
+    changed |= crate::hidden_link::tick(s);
     // The album page is a follow-up slice; consume every press in order so none queue twice.
     while let Some(id) = s.albums.take_open_album() {
         log::info!("albums: opening album {id} is a later slice");
@@ -239,6 +244,7 @@ fn run_boot(s: &mut State, event: BootEvent, tx: &mut Tx) -> bool {
                 let albums_owner = handle.query_owner();
                 s.albums.link_engine(handle.clone(), albums_owner);
                 crate::trash_link::link_engine(s, &handle);
+                crate::hidden_link::link_engine(s, &handle);
                 s.gallery.link_engine(handle);
                 changed = true;
             }
@@ -285,10 +291,14 @@ fn engine_event(s: &mut State, event: EngineEvent, now: f64, tx: &mut Tx) -> boo
         changed |= crate::upload_link::on_reply(s, reply, tx);
         return changed;
     }
-    // Trash/Archive link answers; foreign owners fall through below.
+    // Trash/Archive/Hidden link answers; foreign owners fall through below.
     match &event {
         EngineEvent::Mutate(reply) => {
             changed |= crate::trash_link::on_mutate(s, *reply);
+            return changed;
+        }
+        EngineEvent::PasswordVerified { attempt, ok } => {
+            changed |= crate::hidden_link::on_password_verified(s, *attempt, *ok);
             return changed;
         }
         EngineEvent::QueryAnswer {
@@ -301,12 +311,19 @@ fn engine_event(s: &mut State, event: EngineEvent, now: f64, tx: &mut Tx) -> boo
                 changed |= answered;
                 return changed;
             }
+            if let Some(answered) =
+                crate::hidden_link::on_query_answer(s, *owner, *ticket, *query, result.clone())
+            {
+                changed |= answered;
+                return changed;
+            }
         }
         EngineEvent::SyncDone(_) => {
             changed |= crate::trash_link::on_sync_done(s);
         }
         EngineEvent::AuthChanged(ente_sync::auth::AuthState::SignedOut) => {
             crate::trash_link::signed_out(s);
+            crate::hidden_link::signed_out(s);
         }
         _ => {}
     }

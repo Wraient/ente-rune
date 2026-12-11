@@ -164,6 +164,9 @@ pub struct Sidebar {
 pub enum SidebarIntent {
     GoToTrash,
     GoToArchive,
+    /// The panel's Hidden entry (`section_hidden`, AlbumsNavigation.tsx:165):
+    /// the shell runs it through the re-authentication gate.
+    GoToHidden,
 }
 
 impl Default for Sidebar {
@@ -210,6 +213,8 @@ pub enum SidebarEvent {
     NavigateTrash,
     /// The panel's Archive entry (`section_archive`, AlbumsNavigation.tsx:171).
     NavigateArchive,
+    /// The panel's Hidden entry (`section_hidden`, AlbumsNavigation.tsx:165).
+    NavigateHidden,
 }
 
 /// The total transition table. No wildcard arms: every state × event pair is written out.
@@ -229,7 +234,7 @@ pub fn step(state: &mut SidebarState, event: SidebarEvent) {
                 };
             }
             SidebarEvent::Dismiss => {}
-            SidebarEvent::NavigateTrash | SidebarEvent::NavigateArchive => {}
+            SidebarEvent::NavigateTrash | SidebarEvent::NavigateArchive | SidebarEvent::NavigateHidden => {}
             SidebarEvent::ModeChanged { mode: Mode::Wide } => {}
             SidebarEvent::ModeChanged { mode: Mode::Narrow } => {
                 *state = SidebarState::Narrow {
@@ -264,7 +269,7 @@ pub fn step(state: &mut SidebarState, event: SidebarEvent) {
                 }
             }
             SidebarEvent::ModeChanged { mode: Mode::Narrow } => {}
-            SidebarEvent::NavigateTrash | SidebarEvent::NavigateArchive => {
+            SidebarEvent::NavigateTrash | SidebarEvent::NavigateArchive | SidebarEvent::NavigateHidden => {
                 if drawer_open {
                     *state = SidebarState::Narrow {
                         drawer_open: false,
@@ -287,6 +292,7 @@ pub(crate) fn dispatch(s: &mut State, event: SidebarEvent) {
     match event {
         SidebarEvent::NavigateTrash => s.sidebar.intents.push(SidebarIntent::GoToTrash),
         SidebarEvent::NavigateArchive => s.sidebar.intents.push(SidebarIntent::GoToArchive),
+        SidebarEvent::NavigateHidden => s.sidebar.intents.push(SidebarIntent::GoToHidden),
         SidebarEvent::Toggle { .. } | SidebarEvent::Dismiss | SidebarEvent::ModeChanged { .. } => {}
     }
 }
@@ -305,7 +311,13 @@ pub(crate) fn observe(s: &mut State, width: Width) {
 /// disabled, as the official button is (`PhotosNavigationShell.tsx:282`).
 pub(crate) fn has_navigation(section: Section) -> bool {
     match section {
-        Section::Photos | Section::Albums | Section::Links | Section::Map | Section::Trash | Section::Archive => true,
+        Section::Photos
+        | Section::Albums
+        | Section::Links
+        | Section::Map
+        | Section::Trash
+        | Section::Archive
+        | Section::Hidden => true,
         Section::Search | Section::Feed | Section::Settings => false,
     }
 }
@@ -322,6 +334,7 @@ fn panel_title(section: Section) -> &'static str {
         Section::Settings => "Settings",
         Section::Trash => "Trash",
         Section::Archive => "Archive",
+        Section::Hidden => "Hidden",
     }
 }
 
@@ -420,9 +433,11 @@ fn panel_body(s: &State, p: &Palette, narrow: bool) -> El {
         .children(shortcuts(s, p))
 }
 
-/// Archive and Trash shortcuts for the Albums navigation (official order,
-/// AlbumsNavigation.tsx:171,176: archiveItems before trash). Screens land in
-/// T2/T4; presses stage navigation intents on the sidebar for the shell.
+/// Hidden, Archive and Trash shortcuts for the Albums navigation (official
+/// order, AlbumsNavigation.tsx:165,171,176: hiddenItems before archiveItems
+/// before trash; the uncategorized entry has no screen here yet). Presses
+/// stage navigation intents on the sidebar for the shell; Hidden's intent
+/// runs through the re-authentication gate (`hidden_link`).
 fn shortcuts(s: &State, p: &Palette) -> Option<El> {
     match s.section {
         Section::Photos | Section::Albums => Some(
@@ -430,6 +445,12 @@ fn shortcuts(s: &State, p: &Palette) -> Option<El> {
                 .key("sidebar-shortcuts")
                 .w_full()
                 .gap(4.0)
+                .child(nav_entry(
+                    p,
+                    "sidebar-hidden",
+                    "Hidden",
+                    SidebarEvent::NavigateHidden,
+                ))
                 .child(nav_entry(
                     p,
                     "sidebar-archive",
@@ -444,7 +465,8 @@ fn shortcuts(s: &State, p: &Palette) -> Option<El> {
         | Section::Map
         | Section::Settings
         | Section::Trash
-        | Section::Archive => None,
+        | Section::Archive
+        | Section::Hidden => None,
     }
 }
 

@@ -26,6 +26,7 @@ ente-feature-albums = { path = "../../features/ente-feature-albums" }
 ente-feature-auth = { path = "../../features/ente-feature-auth" }
 ente-feature-viewer = { path = "../../features/ente-feature-viewer" }
 ente-feature-gallery = { path = "../../features/ente-feature-gallery" }
+ente-feature-hidden = { path = "../../features/ente-feature-hidden" }
 ente-feature-trash = { path = "../../features/ente-feature-trash" }
 ente-feature-upload = { path = "../../features/ente-feature-upload" }
 ente-media.workspace = true

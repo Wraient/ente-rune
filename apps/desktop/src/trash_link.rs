@@ -33,6 +33,9 @@ pub(crate) enum MutateTarget {
     TrashOps,
     ArchiveOps,
     TrashView,
+    /// The hidden ops machine (`hidden_link.rs`, slice H3): same slot, its
+    /// replies route only there.
+    HiddenOps,
 }
 
 /// Serialization phase: at most one `MutateRequest` is with the engine at any time.
@@ -133,7 +136,8 @@ pub(crate) fn entered_on_mount(prev: Entered, section: Section) -> (Entered, Opt
         | Section::Feed
         | Section::Links
         | Section::Map
-        | Section::Settings => Entered::Elsewhere,
+        | Section::Settings
+        | Section::Hidden => Entered::Elsewhere,
     };
     let entered = match (prev, now) {
         (Entered::Trash, Entered::Trash) | (Entered::Archive, Entered::Archive) | (_, Entered::Elsewhere) => None,
@@ -206,10 +210,11 @@ fn refuse_pending(s: &mut State) {
     if let ente_feature_trash::TrashViewState::Emptying { attempt, .. } = s.trash.view {
         s.trash.push_view(TrashViewEvent::EngineReply(refused(attempt)));
     }
+    crate::hidden_link::refuse_pending(s);
 }
 
 /// The signed-in user for the owner filter: gallery record, then auth session.
-fn user_id(s: &State) -> Option<i64> {
+pub(crate) fn user_id(s: &State) -> Option<i64> {
     s.gallery.model.user_id.or_else(|| match s.auth.auth() {
         ente_feature_auth::AuthState::SignedIn(session) => Some(session.user_id),
         _ => None,
@@ -271,6 +276,11 @@ fn submit_effects(s: &mut State, target: MutateTarget, effects: &[FileOpsEffect]
     effects
         .iter()
         .fold(false, |changed, e| changed | submit(s, target, to_request(e)))
+}
+
+/// Queue one hidden-ops mutation on the shared serializer (`hidden_link.rs`).
+pub(crate) fn submit_hidden(s: &mut State, request: MutateRequest) -> bool {
+    submit(s, MutateTarget::HiddenOps, request)
 }
 
 fn submit(s: &mut State, target: MutateTarget, request: MutateRequest) -> bool {
@@ -377,6 +387,13 @@ fn route_reply(s: &mut State, reply: MutateReply) -> bool {
         }
         MutateTarget::TrashView => {
             s.trash.push_view(TrashViewEvent::EngineReply(reply));
+            true
+        }
+        MutateTarget::HiddenOps => {
+            // The screen's own step clears its selection on success (and
+            // keeps it on failure for the retry line).
+            s.hidden
+                .push_ops(ente_feature_hidden::HiddenOpsEvent::EngineReply(reply));
             true
         }
     }
@@ -518,6 +535,7 @@ pub(crate) fn on_sync_done(s: &mut State) -> bool {
             s.archive.push_view(ArchiveViewEvent::LoadRequested);
             true
         }
+        Section::Hidden => crate::hidden_link::on_sync_done(s),
         _ => false,
     }
 }
@@ -544,10 +562,13 @@ fn refresh_destinations(s: &mut State) {
 pub(crate) fn tick(s: &mut State) -> bool {
     let mut changed = false;
     for intent in s.sidebar.take_intents() {
-        s.section = match intent {
-            SidebarIntent::GoToTrash => Section::Trash,
-            SidebarIntent::GoToArchive => Section::Archive,
-        };
+        match intent {
+            SidebarIntent::GoToTrash => s.section = Section::Trash,
+            SidebarIntent::GoToArchive => s.section = Section::Archive,
+            // The gate decides entry (prompt or straight in); it sets the
+            // section itself when a prompt opens.
+            SidebarIntent::GoToHidden => changed |= crate::hidden_link::go_to_hidden(s),
+        }
         changed = true;
     }
     let (entered, mount) = entered_on_mount(s.trash_link.entered, s.section);
@@ -583,9 +604,14 @@ pub(crate) fn tick(s: &mut State) -> bool {
                     files: map_selection(&files),
                     user_id: user,
                 }),
-                // H3 drains Hide into the hidden-ops machine; the gallery's file-ops link has
-                // no hide request (hide is a membership move, `collection.ts:1326-1346`).
-                SelectionEffect::Hide { .. } => None,
+                // H3 drains Hide into the hidden-ops machine (`hidden_link`
+                // resolves each file's source album first); the gallery's
+                // file-ops link has no hide request (hide is a membership
+                // move, `collection.ts:1326-1346`).
+                SelectionEffect::Hide { files } => {
+                    changed |= crate::hidden_link::hide_requested(s, files);
+                    None
+                }
                 SelectionEffect::Rebuild => None,
             };
             if let Some(event) = event {
@@ -620,6 +646,7 @@ pub(crate) fn section_ready(s: &State) -> bool {
             s.archive.view,
             ente_feature_trash::ArchiveViewState::Ready { .. } | ente_feature_trash::ArchiveViewState::Failed { .. }
         ),
+        Section::Hidden => return crate::hidden_link::section_ready(s),
         _ => return true,
     };
     let screen = if s.section == Section::Trash {
@@ -647,6 +674,7 @@ pub(crate) fn state_json(s: &State) -> serde_json::Value {
             Section::Photos => "Photos", Section::Search => "Search", Section::Albums => "Albums",
             Section::Feed => "Feed", Section::Links => "Links", Section::Map => "Map",
             Section::Settings => "Settings", Section::Trash => "Trash", Section::Archive => "Archive",
+            Section::Hidden => "Hidden",
         },
         "gallery_selection": s.gallery.model.selection.count(),
         "trash": {
@@ -659,6 +687,12 @@ pub(crate) fn state_json(s: &State) -> serde_json::Value {
             "state": variant_name(&s.archive.view),
             "items": s.archive.view.items().len(), "total": s.archive.view.total(),
             "selected": s.archive.selection.len(),
+        },
+        "hidden": {
+            "gate": variant_name(&s.hidden.gate),
+            "ops": variant_name(&s.hidden.ops),
+            "items": s.hidden.body.items().len(), "total": s.hidden.body.total(),
+            "selected": s.hidden.selection.len(),
         },
     })
 }
