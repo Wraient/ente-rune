@@ -181,6 +181,8 @@ impl Albums {
             // A sync commit can add rows the first load did not see: reload behind a shown
             // list, refill an empty one, and supersede a load still paging before the commit.
             EngineEvent::SyncDone(_) => self.signed_in && self.handle(AlbumsEvent::ReplicaSynced, None),
+            // An unchanged sync committed nothing: no reload behind the list.
+            EngineEvent::SyncUnchanged(_) => false,
             // The signed-out scheduler refused a whole batch and names no attempt: fail
             // every live fetch closed rather than leave it `Fetching` forever.
             EngineEvent::Error {

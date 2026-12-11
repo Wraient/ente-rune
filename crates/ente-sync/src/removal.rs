@@ -116,7 +116,7 @@ pub(crate) fn supersede_timeline(queue: &mut VecDeque<Event>, files: &mut Vec<Fi
 /// `SyncDone` only reports success; failures are `Error { operation: Sync | SyncWorker }` and
 /// are never folded into it, so a later success cannot mask an earlier error event.
 pub(crate) fn coalesce_sync_done(queue: &mut VecDeque<Event>) {
-    queue.retain(|e| !matches!(e, Event::SyncDone(_)));
+    queue.retain(|e| !matches!(e, Event::SyncDone(_) | Event::SyncUnchanged(_)));
 }
 
 /// Collapse an over-long undrained removal/restore run into one `Overflowed` notice at the

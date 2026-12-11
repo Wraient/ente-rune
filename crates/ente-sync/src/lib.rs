@@ -192,7 +192,12 @@ pub enum Event {
     /// Where a new login's session was saved.
     SessionStorage(CredentialStorage),
     SyncProgress(Counts),
+    /// A sync committed at least one change; consumers reload from the replica.
     SyncDone(Counts),
+    /// A sync finished successfully but every diff page was empty: nothing
+    /// committed, so a settled consumer must not reload. The initial sync
+    /// still answers with this so `Syncing` can settle (see gallery feed).
+    SyncUnchanged(Counts),
     Timeline(Vec<File>),
     /// One tagged answer to [`Command::Query`]. The answer echoes the owner, ticket and query
     /// (section, page, collection), so two callers that happen to send equal tickets and equal

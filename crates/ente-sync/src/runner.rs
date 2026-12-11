@@ -29,6 +29,8 @@ type Effect = EngineEffect<Arc<Client>>;
 
 #[path = "runner_queries.rs"]
 mod query_plumbing;
+#[path = "runner_run.rs"]
+mod run_plumbing;
 #[path = "runner_types.rs"]
 mod types;
 #[path = "runner_upload.rs"]
@@ -37,16 +39,6 @@ mod upload_plumbing;
 mod viewer_plumbing;
 use types::{AuthJob, Completed, Payload, Task};
 
-enum Wake {
-    Stop,
-    Drained,
-    Media(std::result::Result<(task::Id, Completed), JoinError>),
-    Sync(std::result::Result<(task::Id, ()), JoinError>),
-    Query(std::result::Result<(task::Id, crate::query::QueryDone), JoinError>),
-    Command(Option<Command>),
-    Auth(std::result::Result<AuthDone, JoinError>),
-    Upload,
-}
 pub(crate) struct Runner {
     config: Config,
     store: Arc<Mutex<Store>>,
@@ -99,65 +91,13 @@ pub(crate) struct Runner {
 }
 pub(crate) async fn run(
     config: Config,
-    mut commands: mpsc::Receiver<Command>,
-    mut stopped: oneshot::Receiver<()>,
+    commands: mpsc::Receiver<Command>,
+    stopped: oneshot::Receiver<()>,
     events: Events,
     worker_generation: u64,
 ) -> Result<()> {
-    // `Engine::start` created both directories and checked they are separate.
-    let vault = Arc::new(Vault::new(
-        &config.data_dir,
-        &config.endpoint,
-        config.plaintext_session_fallback,
-    )?);
-    // An unfinished logout removes credentials before any cache step that could fail;
-    // `resume` repeats this, reports its error and finishes the rest of the cleanup.
-    let v = vault.clone();
-    let _ = tokio::task::spawn_blocking(move || v.signed_out().then(|| v.clear())).await?;
-    media::clear_full_staging(&config.cache_dir)?;
-    let mut runner = Runner::new(config, vault, events, worker_generation)?;
-    runner.resume().await?;
-    loop {
-        let backlog = lock(&runner.events.queue).len();
-        runner.apply(EngineEvent::Pump { backlog }).await;
-        runner.drain_upload().await;
-        let wake = tokio::select! {
-            _ = &mut stopped => Wake::Stop,
-            () = runner.events.drained.notified() => Wake::Drained,
-            Some(done) = runner.media.join_next_with_id() => Wake::Media(done),
-            Some(done) = runner.auth_tasks.join_next() => Wake::Auth(done),
-            Some(done) = runner.sync.join_next_with_id() => Wake::Sync(done),
-            Some(done) = runner.queries.join_next_with_id() => Wake::Query(done),
-            () = runner.upload_notify.notified() => Wake::Upload,
-            command = commands.recv() => Wake::Command(command),
-        };
-        match wake {
-            Wake::Stop | Wake::Command(None) => break,
-            Wake::Drained | Wake::Upload => {}
-            Wake::Auth(done) => runner.auth_finished(done).await,
-            Wake::Media(done) => runner.media_finished(done).await,
-            Wake::Query(done) => runner.query_finished(done).await,
-            Wake::Sync(done) => {
-                let id = match &done {
-                    Ok((id, ())) => *id,
-                    Err(e) => e.id(),
-                };
-                if let Err(e) = done
-                    && !e.is_cancelled()
-                {
-                    runner.events.error(Operation::SyncWorker, e);
-                }
-                if let Some(attempt) = runner.sync_attempts.remove(&id) {
-                    runner.apply(EngineEvent::SyncFinished { attempt }).await;
-                }
-            }
-            Wake::Command(Some(command)) => runner.command(command).await?,
-        }
-    }
-    runner.teardown().await;
-    Ok(())
+    run_plumbing::run(config, commands, stopped, events, worker_generation).await
 }
-
 impl Runner {
     /// This account's directory in the cache root (see `owner_cache`).
     fn cache_of(&self, user_id: i64) -> Result<PathBuf> {

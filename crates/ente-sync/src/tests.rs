@@ -8,6 +8,8 @@ mod event_queue_tests;
 mod media_tests;
 #[path = "tests_removals.rs"]
 mod removal_fixtures;
+#[path = "tests_sync_settle.rs"]
+mod sync_settle_fixtures;
 #[path = "viewer_plaintext_tests.rs"]
 mod viewer_plaintext;
 
@@ -577,18 +579,17 @@ async fn committed_collection_removal_is_reported_before_following_page_fails() 
     };
     let store = Arc::new(Mutex::new(replica_with_file(33)?));
     let events = test_events();
+    let ledger = Arc::new(Mutex::new(replica::RemovalLedger::default()));
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        replica::sync(
-            Arc::new(client),
-            store.clone(),
-            &events,
-            9,
-            Arc::new(Mutex::new(replica::RemovalLedger::default())),
-        ),
+        replica::sync(Arc::new(client), store.clone(), &events, 9, ledger.clone()),
     )
     .await?;
     assert!(result.is_err());
+    assert!(
+        lock(&ledger).committed_unpublished(),
+        "the committed first page leaves a SyncDone obligation for the retry"
+    );
     assert_eq!(lock(&store).cursor("collections")?, 2);
     assert!(!lock(&store).is_visible(33)?);
     assert!(

@@ -65,6 +65,7 @@ pub fn events(view: &LoginView, event: &EngineEvent) -> Vec<AuthEvent> {
         | EngineEvent::QueryAnswer { .. }
         | EngineEvent::SyncProgress(_)
         | EngineEvent::SyncDone(_)
+        | EngineEvent::SyncUnchanged(_)
         | EngineEvent::Timeline(_)
         | EngineEvent::FilesRemoved { .. }
         | EngineEvent::FilesRestored { .. }

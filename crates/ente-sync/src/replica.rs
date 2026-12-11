@@ -126,6 +126,12 @@ pub(crate) struct RemovalLedger {
     generation: u64,
     ids: Vec<i64>,
     overflowed: bool,
+    /// A stage committed changes but no terminal sync answer has published
+    /// them yet (the sync failed after committing, so the retry's diffs are
+    /// empty). The next successful publication must be `SyncDone` however
+    /// empty that retry is, or a settled gallery/albums list never reloads
+    /// the committed rows. Cleared when a publication succeeds.
+    committed_unpublished: bool,
 }
 
 pub(crate) enum Recorded {
@@ -169,6 +175,18 @@ impl RemovalLedger {
         self.ids.clear();
         self.overflowed = false;
         self.generation = 0;
+        self.committed_unpublished = false;
+    }
+
+    /// A committed stage with changes: the obligation to publish a `SyncDone`
+    /// for them survives this attempt failing (its cursor already advanced,
+    /// so the retry will see empty diffs).
+    pub(crate) fn note_committed(&mut self) {
+        self.committed_unpublished = true;
+    }
+
+    pub(crate) fn committed_unpublished(&self) -> bool {
+        self.committed_unpublished
     }
 
     #[cfg(test)]
@@ -186,6 +204,7 @@ impl RemovalLedger {
         // publish `FilesRestored`; they retire on the probe or generation change.
         self.begin(generation);
         self.overflowed = false;
+        self.committed_unpublished = false;
     }
 }
 
@@ -200,22 +219,36 @@ pub async fn sync(
     let mut skipped = Skipped::default();
     let result = sync_stages(session, &store, events, &mut skipped, epoch, &ledger).await;
     skipped.report(events);
-    result?;
-    publish_sync_done(events, &ledger, epoch, || Ok(lock(&store).counts()?))
+    let changed = result?;
+    publish_sync_done(events, &ledger, epoch, changed, || Ok(lock(&store).counts()?))
 }
 
-/// Publish `SyncDone` only after the count read succeeds. A failed post-commit read keeps the
-/// ledger so a same-generation retry can still report the restores it has not delivered yet;
-/// the gallery gets the sync error and retries.
+/// Publish the sync's terminal answer only after the count read succeeds. A failed
+/// post-commit read keeps the ledger so a same-generation retry can still report the
+/// restores it has not delivered yet; the gallery gets the sync error and retries.
+/// A sync whose diff pages were all empty committed nothing: it settles as
+/// `SyncUnchanged` so a settled (`Live`) gallery does not reload (issue #189: the
+/// periodic and focus syncs must stay quiet when nothing is new), while the initial
+/// `Syncing` feed still settles through the same answer.
 pub(crate) fn publish_sync_done(
     events: &Events,
     ledger: &Mutex<RemovalLedger>,
     generation: u64,
+    changed: bool,
     counts: impl FnOnce() -> Result<ente_store::Counts>,
 ) -> Result<()> {
     let counts = counts()?;
+    // An earlier attempt that committed and then failed left an obligation:
+    // this (possibly empty) retry still publishes `SyncDone` for those rows.
+    // `finish` clears the obligation only on this successful path; a failed
+    // count read above leaves it for the retry, like the removal ids.
+    let changed = changed || lock(ledger).committed_unpublished();
     lock(ledger).finish(generation);
-    events.push(Event::SyncDone(counts));
+    events.push(if changed {
+        Event::SyncDone(counts)
+    } else {
+        Event::SyncUnchanged(counts)
+    });
     Ok(())
 }
 
@@ -226,7 +259,10 @@ async fn sync_stages(
     skipped: &mut Skipped,
     epoch: u64,
     ledger: &Mutex<RemovalLedger>,
-) -> Result<()> {
+) -> Result<bool> {
+    // Whether any diff page carried a change (an update or a deletion). An
+    // all-empty sync commits nothing and settles as `SyncUnchanged`.
+    let mut changed = false;
     // Pre-stage snapshot: the file loop's set, plus envelopes for collections deleted later.
     let known = lock(store).collections()?;
     let mut current = known
@@ -259,9 +295,22 @@ async fn sync_stages(
             }
         }
         let removed = lock(store).apply_collections(&changes, &skipped_here, next)?;
+        // A page carrying only undecryptable items still commits: recording
+        // them hides previously visible rows. Note the publication obligation
+        // before reporting removals — their probe can fail after the commit
+        // (and cursor advance) already landed.
+        let committed = !changes.is_empty() || !skipped_here.is_empty();
+        if committed {
+            changed = true;
+            lock(ledger).note_committed();
+        }
         report_stage(events, store, ledger, epoch, removed)?;
         skipped.collections.extend(skipped_here);
-        events.push(Event::SyncProgress(lock(store).counts()?));
+        // Progress only for a page that committed something: an empty page
+        // (the usual periodic-sync case) must not wake the UI at all.
+        if !changes.is_empty() {
+            events.push(Event::SyncProgress(lock(store).counts()?));
+        }
         if next <= cursor {
             break;
         }
@@ -283,9 +332,16 @@ async fn sync_stages(
             })
             .await??;
             let removed = lock(store).apply_files(collection.id, &changes, &skipped_here, next)?;
+            let committed = !changes.is_empty() || !skipped_here.is_empty();
+            if committed {
+                changed = true;
+                lock(ledger).note_committed();
+            }
             report_stage(events, store, ledger, epoch, removed)?;
             skipped.files.extend(skipped_here);
-            events.push(Event::SyncProgress(lock(store).counts()?));
+            if !changes.is_empty() {
+                events.push(Event::SyncProgress(lock(store).counts()?));
+            }
             cursor = next;
             if !more {
                 break;
@@ -310,13 +366,17 @@ async fn sync_stages(
             })
             .collect::<Result<Vec<_>>>()?;
         let removed = lock(store).apply_trash(&changes, page.cursor)?;
+        if !changes.is_empty() {
+            changed = true;
+            lock(ledger).note_committed();
+        }
         report_stage(events, store, ledger, epoch, removed)?;
         cursor = page.cursor;
         if !page.has_more {
             break;
         }
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// Publish a committed stage's removals, then any earlier removal that this stage made
@@ -386,6 +446,62 @@ fn report_removed(events: &Events, generation: u64, mut ids: Vec<i64>) {
 #[cfg(test)]
 mod removal_tests {
     use super::*;
+
+    #[test]
+    fn publish_changed_commits_done_unchanged_settles() {
+        let events = crate::tests::test_events();
+        let ledger = Mutex::new(RemovalLedger::default());
+        let counts = || {
+            Ok(ente_store::Counts {
+                collections: 0,
+                files: 0,
+                trash: 0,
+            })
+        };
+        publish_sync_done(&events, &ledger, 1, true, counts).unwrap();
+        publish_sync_done(&events, &ledger, 1, false, counts).unwrap();
+        let queue = lock(&events.queue);
+        assert_eq!(queue.len(), 2, "{queue:?}");
+        assert!(matches!(queue.front(), Some(Event::SyncDone(_))), "{queue:?}");
+        assert!(matches!(queue.back(), Some(Event::SyncUnchanged(_))), "{queue:?}");
+    }
+
+    /// A sync that committed a page and then failed (cursor already advanced)
+    /// leaves an obligation: the empty retry still publishes `SyncDone` for
+    /// those rows, a failed count read keeps the obligation, and a genuinely
+    /// empty sync after a successful publication settles unchanged again.
+    #[test]
+    fn failed_attempt_obligation_makes_empty_retry_publish_done() {
+        let events = crate::tests::test_events();
+        let ledger = Mutex::new(RemovalLedger::default());
+        let counts = || {
+            Ok(ente_store::Counts {
+                collections: 0,
+                files: 0,
+                trash: 0,
+            })
+        };
+        lock(&ledger).note_committed();
+        assert!(lock(&ledger).committed_unpublished());
+        let failed = publish_sync_done(&events, &ledger, 1, false, || Err(anyhow::anyhow!("count read failed")));
+        assert!(failed.is_err());
+        assert!(
+            lock(&ledger).committed_unpublished(),
+            "failed count read keeps the obligation"
+        );
+        assert!(lock(&events.queue).is_empty(), "nothing published yet");
+
+        publish_sync_done(&events, &ledger, 1, false, counts).unwrap();
+        assert!(
+            !lock(&ledger).committed_unpublished(),
+            "publication clears the obligation"
+        );
+        publish_sync_done(&events, &ledger, 1, false, counts).unwrap();
+        let queue = lock(&events.queue);
+        assert_eq!(queue.len(), 2, "{queue:?}");
+        assert!(matches!(queue.front(), Some(Event::SyncDone(_))), "{queue:?}");
+        assert!(matches!(queue.back(), Some(Event::SyncUnchanged(_))), "{queue:?}");
+    }
 
     #[test]
     fn undrained_stages_are_bounded_and_do_not_wait_for_a_consumer() {
