@@ -166,14 +166,16 @@ fn only_a_successful_return_to_all_reloads() {
     );
 
     // Archive (visibility Archived) success leaves All; no reload.
-    let mut s = State::default();
-    s.gallery_ops = pending(
-        1,
-        PendingOp::SetFileVisibility {
-            files: vec![101],
-            visibility: LibraryVisibility::Archived,
-        },
-    );
+    let mut s = State {
+        gallery_ops: pending(
+            1,
+            PendingOp::SetFileVisibility {
+                files: vec![101],
+                visibility: LibraryVisibility::Archived,
+            },
+        ),
+        ..State::default()
+    };
     s.trash_link.test_arm_in_flight(MutateTarget::GalleryOps, 1);
     on_mutate(&mut s, MutateReply::FileVisibilitySet { attempt: 1 });
     on_sync_done(&mut s);
