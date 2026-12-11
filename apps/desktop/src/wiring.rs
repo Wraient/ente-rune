@@ -103,6 +103,30 @@ pub(crate) fn auth_esc(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
+/// Window regained focus: pull while signed in, matching the official desktop
+/// subscription (`web/apps/photos/src/components/gallery/hooks/use-gallery-library.ts:228-233`
+/// at rev 82415edd: `subscribeMainWindowFocus` fires a silent `remotePull`).
+/// A flurry of focus changes cannot stack syncs: the engine scheduler coalesces
+/// requests while one runs (`SyncPhase::ReconcileQueued`, `engine.rs`).
+pub(crate) fn window_focus(s: &mut State, focused: bool, _tx: &mut Tx) {
+    request_sync_on_focus(s, focused);
+}
+
+/// Send the focus sync when signed in with a linked engine (the viewer root
+/// included: the gallery behind it still consumes sync answers). Losing
+/// focus, signed-out screens and fixture scenes send nothing: a signed-out
+/// engine would answer `Sync` with a login-required error event and wake
+/// the UI for nothing.
+pub(crate) fn request_sync_on_focus(s: &mut State, focused: bool) {
+    if !focused || !matches!(s.auth.auth(), ente_feature_auth::AuthState::SignedIn(_)) {
+        return;
+    }
+    if let Some(engine) = s.engine() {
+        let generation = s.gallery.model.tiles.generation();
+        let _ = engine.send(Command::Sync { generation });
+    }
+}
+
 /// `AppSpec::poll` entry point.
 pub(crate) fn app_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     poll_scheme_claim(s);

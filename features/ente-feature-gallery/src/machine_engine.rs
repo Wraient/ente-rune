@@ -152,19 +152,7 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
             | FeedState::Failed {
                 phase: FailedPhase::Sync,
                 ..
-            } => {
-                let was_failed = matches!(m.feed, FeedState::Failed { .. });
-                m.feed = FeedState::Loading {
-                    purpose: Purpose::Synced,
-                    offset: 0,
-                    pages: Vec::new(),
-                    prefix_end: None,
-                };
-                fx.push(GalleryEffect::LoadTimeline { offset: 0 });
-                if was_failed {
-                    fx.push(GalleryEffect::Rebuild);
-                }
-            }
+            } => begin_synced_load_after_sync(m, fx),
             FeedState::Live => {
                 if m.source() == crate::machine::Source::Engine {
                     super::begin_synced_timeline_load(m, fx);
@@ -188,6 +176,32 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
                 purpose: Purpose::Cached | Purpose::SyncedAgain,
                 ..
             }
+            | FeedState::Failed {
+                phase: FailedPhase::Connect | FailedPhase::CachedTimeline | FailedPhase::Logout,
+                ..
+            }
+            | FeedState::DecoderUnavailable(_) => {}
+        },
+        // An unchanged sync committed nothing (every diff page empty): it
+        // still settles the initial `Syncing` feed and retries a failed synced
+        // load, but a `Live` feed must not reload — the periodic and focus
+        // syncs (issue #189) would otherwise re-read the whole timeline every
+        // 5 minutes and on every window focus. A load already in flight reads
+        // the same replica, so it is not marked `SyncedAgain` either.
+        EngineEvent::SyncUnchanged(_) => match &m.feed {
+            FeedState::Syncing
+            | FeedState::Failed {
+                phase: FailedPhase::Sync,
+                ..
+            } => begin_synced_load_after_sync(m, fx),
+            FeedState::Failed {
+                phase: FailedPhase::SyncedTimeline,
+                ..
+            } => super::begin_synced_timeline_load(m, fx),
+            FeedState::Live
+            | FeedState::Loading { .. }
+            | FeedState::Connecting
+            | FeedState::SignedOut
             | FeedState::Failed {
                 phase: FailedPhase::Connect | FailedPhase::CachedTimeline | FailedPhase::Logout,
                 ..
@@ -265,6 +279,22 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
         }
         // Progress, storage notes and passkey prompts are not the gallery's.
         _ => {}
+    }
+}
+
+/// A finished sync (changed or not) settles a `Syncing` feed into its synced
+/// timeline load; a failed sync load also rebuilds so the error screen clears.
+fn begin_synced_load_after_sync(m: &mut Model, fx: &mut Vec<GalleryEffect>) {
+    let was_failed = matches!(m.feed, FeedState::Failed { .. });
+    m.feed = FeedState::Loading {
+        purpose: Purpose::Synced,
+        offset: 0,
+        pages: Vec::new(),
+        prefix_end: None,
+    };
+    fx.push(GalleryEffect::LoadTimeline { offset: 0 });
+    if was_failed {
+        fx.push(GalleryEffect::Rebuild);
     }
 }
 

@@ -93,6 +93,54 @@ fn sync_requested_while_running_queues_one_reconcile_that_starts_on_finish() {
     ));
 }
 
+/// Issue #189: the runner's 5-minute tick is a sync request while signed in,
+/// coalesced by `SyncPhase` exactly like a manual one — a flurry of ticks
+/// (or ticks racing a running sync) queues at most one reconcile. While
+/// signed out the idle tick is silent: no sync and no login-required error.
+#[test]
+fn sync_timer_elapsed_starts_and_coalesces_like_a_request() {
+    let mut engine = signed_in();
+    assert_eq!(
+        engine.step(Ev::SyncTimerElapsed),
+        vec![Fx::StartSync {
+            attempt: 1,
+            session: "session"
+        }]
+    );
+    assert!(
+        engine.step(Ev::SyncTimerElapsed).is_empty(),
+        "tick while running queues one reconcile"
+    );
+    assert!(
+        engine.step(Ev::SyncTimerElapsed).is_empty(),
+        "a second tick queues nothing more"
+    );
+    assert_eq!(
+        engine.step(Ev::SyncFinished { attempt: 1 }),
+        vec![Fx::StartSync {
+            attempt: 2,
+            session: "session"
+        }]
+    );
+    engine.step(Ev::SyncFinished { attempt: 2 });
+    assert!(matches!(
+        engine.step(Ev::SyncTimerElapsed)[..],
+        [Fx::StartSync { attempt: 3, .. }]
+    ));
+
+    let mut signed_out = Scheduler::<&str>::new(None);
+    assert!(
+        signed_out.step(Ev::SyncTimerElapsed).is_empty(),
+        "signed-out tick starts nothing"
+    );
+    for _ in 0..1_000 {
+        assert!(
+            signed_out.step(Ev::SyncTimerElapsed).is_empty(),
+            "idle ticks stay silent forever"
+        );
+    }
+}
+
 #[test]
 fn newer_generation_supersedes_queued_and_aborts_running_thumbnails() {
     let mut engine = signed_in();

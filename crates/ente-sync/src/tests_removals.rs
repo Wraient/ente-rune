@@ -287,7 +287,7 @@ fn a_failed_count_read_keeps_the_ledger_for_the_retry() -> Result<()> {
     let store = Arc::new(Mutex::new(replica_with_file(1)?));
     let ledger = Arc::new(Mutex::new(replica::RemovalLedger::default()));
     lock(&ledger).record(3, vec![1]);
-    let failed = replica::publish_sync_done(&events, &ledger, 3, || {
+    let failed = replica::publish_sync_done(&events, &ledger, 3, true, || {
         Err(anyhow::anyhow!("injected count read failure"))
     });
     assert!(failed.is_err(), "the injected count failure must surface");
@@ -304,7 +304,7 @@ fn a_failed_count_read_keeps_the_ledger_for_the_retry() -> Result<()> {
             .any(|e| matches!(e, Event::FilesRestored { ids, .. } if ids == &[1])),
         "retry did not publish the restore"
     );
-    replica::publish_sync_done(&events, &ledger, 3, || {
+    replica::publish_sync_done(&events, &ledger, 3, true, || {
         Ok(ente_store::Counts {
             collections: 1,
             files: 1,
@@ -327,7 +327,7 @@ fn a_finished_sync_keeps_removed_ids_for_a_later_restore() -> Result<()> {
     let store = Arc::new(Mutex::new(replica_with_file(1)?));
     let ledger = Arc::new(Mutex::new(replica::RemovalLedger::default()));
     lock(&ledger).record(3, vec![1]);
-    replica::publish_sync_done(&events, &ledger, 3, || {
+    replica::publish_sync_done(&events, &ledger, 3, true, || {
         Ok(ente_store::Counts {
             collections: 1,
             files: 1,

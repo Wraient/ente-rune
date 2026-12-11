@@ -1,14 +1,13 @@
 //! Link-machine pins for slice T4 wiring; expanded with the journey slice tests.
 
 use super::trash_link::{
-    ARCHIVE_PAGE, LinkEvent, LinkState, MutateTarget, entered_on_mount, fire_gallery_reload_if_ready, link_step,
-    on_mutate, on_sync_done, scenes,
+    ARCHIVE_PAGE, LinkEvent, LinkState, MutateTarget, entered_on_mount, link_step, on_mutate, on_sync_done, scenes,
 };
 use crate::{Section, State};
-use ente_feature_gallery::machine::{FailedPhase, FeedState};
+use ente_feature_gallery::machine::FeedState;
 use ente_feature_trash::fixture;
 use ente_feature_trash::machine::{FileOpsState, PendingOp};
-use ente_sync::{LibraryVisibility, MAX_PAGE_BYTES, MutateFailure, MutateReply, MutateRequest};
+use ente_sync::{LibraryVisibility, MAX_PAGE_BYTES, MutateReply, MutateRequest};
 use std::collections::VecDeque;
 
 #[test]
@@ -87,15 +86,20 @@ fn pending(attempt: u64, op: PendingOp) -> FileOpsState {
     }
 }
 
-/// PR #185 cross-model Major, shell half: a successful restore arms the
-/// reload, and the next `SyncDone` fires it. This unit state has no engine
-/// linked, so the issued timeline load is refused into the synced-timeline
-/// failure — the transition out of `Live` is what is pinned here; the reload
-/// completing with the restored photo is pinned end-to-end by the restart
-/// journey (`restore_after_restart_returns_photo_to_all`) and in the gallery
-/// machine test. Without the flag this feed stays `Live`.
+/// Issue #189: the shell All-reload gate is gone. A restore or unarchive
+/// reply arms nothing, and the shell's `SyncDone` hook leaves the gallery
+/// alone in every feed state: the gallery's own `SyncDone` arm (#188)
+/// reloads All exactly once (and marks a mid-load feed `SyncedAgain`), where
+/// the old gate fired a second `ReloadTimeline` full load after every
+/// restore/unarchive. The reload completing with the restored photo —
+/// including one trashed before this session — is pinned end-to-end by the
+/// restart journey (`restore_after_restart_returns_photo_to_all`) and in the
+/// gallery machine tests. With the gate restored, the `Live` assertions
+/// here fail (its load is refused into `Failed(SyncedTimeline)` with no
+/// engine linked, exactly the transition the old tests pinned).
 #[test]
-fn restored_reply_reloads_gallery_on_sync_done() {
+fn sync_done_never_reloads_the_gallery_from_the_shell() {
+    // Restore success (Trash ops): reply, then sync — no shell reload.
     let mut s = State::default();
     assert_eq!(s.gallery.model.feed, FeedState::Live);
     s.trash.ops = pending(
@@ -113,35 +117,10 @@ fn restored_reply_reloads_gallery_on_sync_done() {
             collection: 42
         }
     ));
-    assert_eq!(
-        s.gallery.model.feed,
-        FeedState::Live,
-        "reload waits for the reconcile sync"
-    );
-    on_sync_done(&mut s);
-    assert!(
-        matches!(
-            s.gallery.model.feed,
-            FeedState::Failed {
-                phase: FailedPhase::SyncedTimeline,
-                ..
-            }
-        ),
-        "the reload fired (its load is refused only because this state has no engine): {:?}",
-        s.gallery.model.feed
-    );
-    // The flag is consumed: a second SyncDone reloads nothing.
-    assert!(
-        !on_sync_done(&mut s),
-        "the reload flag was consumed by the first SyncDone"
-    );
-}
+    assert!(!on_sync_done(&mut s), "Photos section: the shell reloads nothing");
+    assert_eq!(s.gallery.model.feed, FeedState::Live, "no shell ReloadTimeline");
 
-/// Unarchiving is the other way back into All; archiving and failed replies
-/// must not reload.
-#[test]
-fn only_a_successful_return_to_all_reloads() {
-    // Unarchive (visibility Visible) success reloads, via the Archive ops.
+    // Unarchive success (Archive ops, visibility Visible): same.
     let mut s = State::default();
     s.archive.ops = pending(
         1,
@@ -152,58 +131,14 @@ fn only_a_successful_return_to_all_reloads() {
     );
     s.trash_link.test_arm_in_flight(MutateTarget::ArchiveOps, 1);
     assert!(on_mutate(&mut s, MutateReply::FileVisibilitySet { attempt: 1 }));
-    on_sync_done(&mut s);
-    assert!(
-        matches!(
-            s.gallery.model.feed,
-            FeedState::Failed {
-                phase: FailedPhase::SyncedTimeline,
-                ..
-            }
-        ),
-        "unarchive success reloads: {:?}",
-        s.gallery.model.feed
-    );
+    assert!(!on_sync_done(&mut s));
+    assert_eq!(s.gallery.model.feed, FeedState::Live);
 
-    // Archive (visibility Archived) success leaves All; no reload.
-    let mut s = State {
-        gallery_ops: pending(
-            1,
-            PendingOp::SetFileVisibility {
-                files: vec![101],
-                visibility: LibraryVisibility::Archived,
-            },
-        ),
-        ..State::default()
-    };
-    s.trash_link.test_arm_in_flight(MutateTarget::GalleryOps, 1);
-    on_mutate(&mut s, MutateReply::FileVisibilitySet { attempt: 1 });
-    on_sync_done(&mut s);
-    assert_eq!(s.gallery.model.feed, FeedState::Live, "archiving must not reload All");
-
-    // A failed restore does not reload either.
-    let mut s = State::default();
-    s.trash.ops = pending(
-        1,
-        PendingOp::Restore {
-            files: vec![101],
-            destination: 42,
-        },
-    );
-    s.trash_link.test_arm_in_flight(MutateTarget::TrashOps, 1);
-    on_mutate(
-        &mut s,
-        MutateReply::Failed {
-            attempt: 1,
-            reason: MutateFailure::Transient,
-        },
-    );
-    on_sync_done(&mut s);
-    assert_eq!(
-        s.gallery.model.feed,
-        FeedState::Live,
-        "a failed restore must not reload All"
-    );
+    // A busy feed is the gallery machine's business (`SyncedAgain`), not a
+    // shell flag waiting to fire on a later poll.
+    s.gallery.model.feed = FeedState::Syncing;
+    assert!(!on_sync_done(&mut s));
+    assert_eq!(s.gallery.model.feed, FeedState::Syncing);
 }
 
 /// Local CodeRabbit round on this fix: a reply that changes the UI must
@@ -250,75 +185,6 @@ fn reply_releases_queued_mutation_even_when_routing_changed_ui() {
         "the queued mutation was sent (refused here: no engine) and answered: {:?}",
         s.archive.ops
     );
-}
-
-/// The flag must survive a busy feed: a `Syncing` gallery's own `SyncDone`
-/// reload can read the replica before the restore's reconcile sync lands,
-/// so consuming the flag there would lose the photo again. It fires on the
-/// first poll that finds the feed `Live` (the no-engine endpoint turns the
-/// issued load into the synced-timeline failure, as in the test above).
-#[test]
-fn reload_flag_survives_a_busy_feed_and_fires_when_live() {
-    let mut s = State::default();
-    s.trash.ops = pending(
-        1,
-        PendingOp::Restore {
-            files: vec![101],
-            destination: 42,
-        },
-    );
-    s.trash_link.test_arm_in_flight(MutateTarget::TrashOps, 1);
-    assert!(on_mutate(
-        &mut s,
-        MutateReply::Restored {
-            attempt: 1,
-            collection: 42
-        }
-    ));
-
-    // No SyncDone since the reply: the tick-fired reload must not read the
-    // replica before the reconcile sync commits the restore.
-    assert!(
-        !fire_gallery_reload_if_ready(&mut s),
-        "no sync seen yet: the reload waits"
-    );
-
-    s.gallery.model.feed = FeedState::Syncing;
-    on_sync_done(&mut s);
-    assert!(
-        !fire_gallery_reload_if_ready(&mut s),
-        "a Syncing feed does not consume the flag"
-    );
-    assert_eq!(s.gallery.model.feed, FeedState::Syncing);
-
-    s.gallery.model.feed = FeedState::Loading {
-        purpose: ente_feature_gallery::machine::Purpose::Synced,
-        offset: 0,
-        pages: Vec::new(),
-        prefix_end: None,
-    };
-    assert!(
-        !fire_gallery_reload_if_ready(&mut s),
-        "a loading feed does not consume the flag"
-    );
-
-    s.gallery.model.feed = FeedState::Live;
-    assert!(
-        fire_gallery_reload_if_ready(&mut s),
-        "a settled Live feed fires the reload"
-    );
-    assert!(
-        matches!(
-            s.gallery.model.feed,
-            FeedState::Failed {
-                phase: FailedPhase::SyncedTimeline,
-                ..
-            }
-        ),
-        "the reload load was issued (refused only for lack of an engine): {:?}",
-        s.gallery.model.feed
-    );
-    assert!(!fire_gallery_reload_if_ready(&mut s), "the flag is consumed by firing");
 }
 
 #[test]

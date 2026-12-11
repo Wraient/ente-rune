@@ -276,3 +276,81 @@ fn repeated_sync_done_cycles_stay_quiet_and_never_sync() {
         }
     ));
 }
+
+/// Issue #189: an unchanged sync (the periodic/focus pull found nothing new)
+/// must never reload a settled feed, at any repetition count — but the
+/// initial sync still settles through it, and a failed synced load retries.
+#[test]
+fn sync_unchanged_settles_initial_sync_but_never_reloads_live() {
+    fn unchanged() -> GalleryEvent {
+        GalleryEvent::Engine(EngineEvent::SyncUnchanged(counts()))
+    }
+
+    // Live: drive-to-silence. No effects, no state change, items intact.
+    let mut m = live_model(&[2, 1]);
+    for _ in 0..1_000 {
+        assert!(
+            step(&mut m, unchanged()).is_empty(),
+            "unchanged sync on Live emits nothing"
+        );
+        assert_eq!(m.feed, FeedState::Live);
+    }
+    assert_eq!(m.items.iter().map(|i| i.id).collect::<Vec<_>>(), [2, 1]);
+
+    // Syncing (initial sync found nothing new on a current replica): settles
+    // into the synced load exactly like SyncDone.
+    let mut m = engine_model();
+    step(&mut m, signed_in());
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::Timeline(vec![file(2, 1_000), file(1, 990)])),
+    );
+    assert_eq!(m.feed, FeedState::Syncing);
+    let fx = step(&mut m, unchanged());
+    assert!(
+        matches!(
+            &m.feed,
+            FeedState::Loading {
+                purpose: Purpose::Synced,
+                ..
+            }
+        ),
+        "unchanged settles Syncing into the synced load: {:?}",
+        m.feed
+    );
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, GalleryEffect::LoadTimeline { offset: 0 })),
+        "{fx:?}"
+    );
+
+    // Failed synced-timeline load: an unchanged settle retries it.
+    let mut m = live_model(&[2, 1]);
+    step(&mut m, sync_done());
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::Error {
+            operation: ente_sync::Operation::Timeline,
+            message: "db locked".into(),
+        }),
+    );
+    assert!(matches!(
+        m.feed,
+        FeedState::Failed {
+            phase: FailedPhase::SyncedTimeline,
+            ..
+        }
+    ));
+    let fx = step(&mut m, unchanged());
+    assert!(matches!(
+        m.feed,
+        FeedState::Loading {
+            purpose: Purpose::Synced,
+            ..
+        }
+    ));
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, GalleryEffect::LoadTimeline { offset: 0 }))
+    );
+}

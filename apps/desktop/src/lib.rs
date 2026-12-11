@@ -587,6 +587,7 @@ pub(crate) fn configure_app(app: App<State>, settle: Duration) -> App<State> {
         s.gallery.rest();
         false
     })
+    .on_focus(wiring::window_focus)
     // `ente://app/passkeys/finish` returns from the system-browser passkey
     // ceremony (`desktop/src/main.ts:56-72,108` @82415edd: `second-instance` /
     // `open-url` forwarding); Rune delivers launch and later-launch links here

@@ -68,6 +68,11 @@ impl Events {
         if matches!(&event, Event::SyncDone(_)) {
             removal::coalesce_sync_done(&mut queue);
         }
+        // An unchanged settle likewise keeps only the latest queued settle, and
+        // never displaces a queued `SyncDone`, whose reload is still owed.
+        if matches!(&event, Event::SyncUnchanged(_)) {
+            queue.retain(|e| !matches!(e, Event::SyncUnchanged(_)));
+        }
         // Alternating removals and restores cannot merge without changing their order, so an
         // over-long undrained run becomes one explicit overflow marker at its oldest position.
         if let Event::FilesRemoved { generation, .. } | Event::FilesRestored { generation, .. } = &event {
@@ -151,6 +156,7 @@ impl Events {
                         | Event::ViewerWake { .. }
                         | Event::Timeline(_)
                         | Event::SyncDone(_)
+                        | Event::SyncUnchanged(_)
                         | Event::FilesRemoved { .. }
                         | Event::FilesRestored { .. }
                         | Event::ThumbnailReady { .. }

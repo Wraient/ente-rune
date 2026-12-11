@@ -387,8 +387,10 @@ fn only_request(mock: &MockServer, method: &str, path: &str) -> Recorded {
     assert!(found.next().is_none(), "expected exactly one {method} {path}");
     first
 }
-fn has_sync_done(events: &[Event]) -> bool {
-    events.iter().any(|e| matches!(e, Event::SyncDone(_)))
+fn has_sync_settled(events: &[Event]) -> bool {
+    events
+        .iter()
+        .any(|e| matches!(e, Event::SyncDone(_) | Event::SyncUnchanged(_)))
 }
 #[tokio::test(flavor = "current_thread")]
 async fn move_delete_and_empty_post_expected_bodies_then_sync() -> Result<()> {
@@ -403,7 +405,7 @@ async fn move_delete_and_empty_post_expected_bodies_then_sync() -> Result<()> {
     );
     let body = only_request(&mock, "POST", "/files/trash").body;
     assert_eq!(body, json!({"items": [{"fileID": 33, "collectionID": 1}]}));
-    assert!(has_sync_done(&finish_sync(&mut runner).await?));
+    assert!(has_sync_settled(&finish_sync(&mut runner).await?));
     let req = MutateRequest::DeletePermanently {
         attempt: 6,
         files: vec![33],
@@ -595,7 +597,7 @@ async fn partial_batch_failure_stops_later_batches_with_one_failed_reply() -> Re
     assert_eq!(posts[0].body["items"].as_array().expect("items").len(), 1000);
     assert_eq!(posts[1].body["items"].as_array().expect("items").len(), 1);
     assert!(
-        has_sync_done(&finish_sync(&mut runner).await?),
+        has_sync_settled(&finish_sync(&mut runner).await?),
         "a partially committed mutation still syncs, so the retry sees batch one as applied"
     );
     drop(mock);
@@ -666,7 +668,7 @@ async fn transient_fail_closed_and_stale_attempts_post_nothing() -> Result<()> {
             reason: crate::MutateFailure::Transient
         }
     );
-    assert!(!has_sync_done(&finish_sync(&mut runner).await?));
+    assert!(!has_sync_settled(&finish_sync(&mut runner).await?));
     let req = MutateRequest::SetFileVisibility {
         attempt: 20,
         files: vec![36],
@@ -790,7 +792,7 @@ async fn mutation_during_running_sync_queues_reconcile_sync() -> Result<()> {
     let attempt = runner.sync_attempts.remove(&id).expect("first sync attempt");
     runner.apply(EngineEvent::SyncFinished { attempt }).await;
     assert_eq!(runner.sync_attempts.len(), 1, "queued reconcile started a second sync");
-    assert!(has_sync_done(&finish_sync(&mut runner).await?));
+    assert!(has_sync_settled(&finish_sync(&mut runner).await?));
     drop(mock);
     Ok(())
 }

@@ -740,3 +740,43 @@ fn gallery_loading_scene_is_snapshot_ready_without_an_engine() {
     assert!(ready(&rt.state), "the loading scene must not wait for an engine");
     assert!(rt.find("gallery-skeleton").is_some());
 }
+
+/// Issue #189: regaining window focus pulls while signed in (official
+/// `subscribeMainWindowFocus` -> silent `remotePull`,
+/// `use-gallery-library.ts:228-233` at rev 82415edd), through the real
+/// `App::on_focus` hook into the real engine against the loopback mock:
+/// losing focus sends nothing, regaining it issues a collections diff.
+/// Coalescing of a focus flurry is the scheduler's (`SyncPhase`), pinned in
+/// `ente-sync`'s engine tests.
+#[test]
+fn window_refocus_pulls_while_signed_in() {
+    once_mock_keyring();
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock_accounts_tests::MockAccounts::start_with_empty_library(PASSWORD).unwrap();
+    let cfg = config(dir.path(), api.endpoint());
+    write_fixture_session(&cfg);
+    let (mut rt, wake) = signal_runtime(cfg);
+    wait_for_signal(&mut rt, &wake, "gallery live after resume", |s| {
+        s.root() == Root::Main && s.gallery.model.feed == ente_feature_gallery::machine::FeedState::Live
+    });
+    let pulls = |api: &mock_accounts_tests::MockAccounts| {
+        api.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.starts_with("GET /collections/v2?"))
+            .count()
+    };
+    let before = pulls(&api);
+    assert!(before >= 1, "the initial sync pulled: {before}");
+
+    // Losing focus sends nothing.
+    rt.window_focus(false);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(pulls(&api), before, "focus loss must not pull");
+
+    // Regaining focus pulls again while signed in.
+    rt.window_focus(true);
+    wait_for_signal(&mut rt, &wake, "focus pull", |_| pulls(&api) > before);
+    rt.state.shutdown_engine();
+}

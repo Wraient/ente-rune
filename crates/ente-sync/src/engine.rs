@@ -101,6 +101,12 @@ pub(crate) enum EngineEvent<S> {
     SignedIn(S),
     /// Logout: stop and await all work, then clean up local state.
     SignOut,
+    /// The runner's periodic timer elapsed (every 5 minutes, official
+    /// `use-gallery-library.ts:223-226` at rev 82415edd). While signed in this
+    /// is a sync request coalesced by `SyncPhase` like any other; while signed
+    /// out it is ignored silently (no error event, no log) so the idle timer
+    /// never churns the UI.
+    SyncTimerElapsed,
     /// The `SignedOut` effect could not write its durable record and changed nothing.
     SignOutAborted(S),
     SyncRequested,
@@ -227,13 +233,14 @@ impl<S: Clone> Scheduler<S> {
                 Ev::SignedIn(_)
                 | Ev::SignOut
                 | Ev::SignOutAborted(_)
+                | Ev::SyncTimerElapsed
                 | Ev::SyncFinished { .. }
                 | Ev::CancelThumbnails { .. }
                 | Ev::Pump { .. }
                 | Ev::MediaFinished { .. }
                 | Ev::Published { .. } => Vec::new(),
             },
-            (EngineState::SignedIn(work), Ev::SyncRequested) => match work.sync {
+            (EngineState::SignedIn(work), Ev::SyncRequested | Ev::SyncTimerElapsed) => match work.sync {
                 SyncPhase::Idle => {
                     counters.sync_attempts += 1;
                     let attempt = counters.sync_attempts;
