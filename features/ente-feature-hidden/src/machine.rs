@@ -225,6 +225,15 @@ pub enum HiddenPasswordHint {
     Incorrect,
 }
 
+/// The dialog's phase. `Verifying` disables the field and both buttons until the engine's
+/// `PasswordVerified` answers (`SingleInputForm.tsx` disables while `isSubmitting`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HiddenPasswordPhase {
+    #[default]
+    Editing,
+    Verifying,
+}
+
 /// Password dialog state. The buffer is Rune's secure [`TextEdit`] (wiped, masked, no a11y text,
 /// OS secure keyboard; `rune-edit/src/secure.rs:50-86`) and lives only here, never in a gate
 /// state/event/effect.
@@ -232,6 +241,7 @@ pub struct HiddenPasswordState {
     pub(crate) edit: TextEdit,
     pub(crate) shown: HiddenPasswordShown,
     pub(crate) hint: HiddenPasswordHint,
+    pub(crate) phase: HiddenPasswordPhase,
 }
 
 impl Default for HiddenPasswordState {
@@ -240,6 +250,7 @@ impl Default for HiddenPasswordState {
             edit: TextEdit::new("").secure(),
             shown: HiddenPasswordShown::Hidden,
             hint: HiddenPasswordHint::None,
+            phase: HiddenPasswordPhase::Editing,
         }
     }
 }
@@ -249,6 +260,7 @@ impl HiddenPasswordState {
     pub fn set_password(&mut self, password: &str) {
         self.edit.replace_text(password);
         self.hint = HiddenPasswordHint::None;
+        self.phase = HiddenPasswordPhase::Editing;
     }
 
     pub fn hint(&self) -> HiddenPasswordHint {
@@ -258,13 +270,22 @@ impl HiddenPasswordState {
     pub fn shown(&self) -> HiddenPasswordShown {
         self.shown
     }
+
+    pub fn phase(&self) -> HiddenPasswordPhase {
+        self.phase
+    }
+
+    pub fn is_verifying(&self) -> bool {
+        self.phase == HiddenPasswordPhase::Verifying
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HiddenPasswordEvent {
     Edited,
     ToggleShown,
-    /// Submit under the gate's live attempt; moves the buffer out.
+    /// Submit under the gate's live attempt; sends a zeroizing copy and keeps the typed text
+    /// for correction, as official's form value survives a failed verify.
     Submitted {
         attempt: u64,
     },
@@ -273,6 +294,8 @@ pub enum HiddenPasswordEvent {
         ok: bool,
     },
     Dismissed,
+    /// A new prompt opens: empty the buffer, hide the value and clear the phase.
+    Reset,
 }
 
 pub enum HiddenPasswordEffect {

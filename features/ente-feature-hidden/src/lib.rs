@@ -15,9 +15,11 @@ mod view_tests;
 
 pub use machine::{
     AUTH_WINDOW_MICROS, HiddenGateEffect, HiddenGateEvent, HiddenGateState, HiddenOpsEffect, HiddenOpsEvent,
-    HiddenOpsState, HiddenPasswordEffect, HiddenPasswordEvent, HiddenPasswordHint, HiddenPasswordShown,
-    HiddenPasswordState, MAX_HIDDEN_SELECTION, PendingOp, SelectionFile,
+    HiddenOpsState, HiddenPasswordEffect, HiddenPasswordEvent, HiddenPasswordHint, HiddenPasswordPhase,
+    HiddenPasswordShown, HiddenPasswordState, MAX_HIDDEN_SELECTION, PendingOp, SelectionFile,
 };
-pub use screen::{Destination, HiddenAlbum, HiddenBody, HiddenItem, HiddenNavEffect, HiddenScreen, hidden_albums};
+pub use screen::{
+    Destination, HiddenActionEffect, HiddenAlbum, HiddenBody, HiddenItem, HiddenNavEffect, HiddenScreen, hidden_albums,
+};
 pub use step::{step_hidden_gate, step_hidden_ops, step_hidden_password};
 pub use view::{VIEWPORT_HIDDEN, hidden_view};

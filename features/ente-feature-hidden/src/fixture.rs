@@ -45,6 +45,7 @@ pub const SCENES: &[&str] = &[
     "hidden-empty",
     "hidden-empty-items",
     "hidden-password",
+    "hidden-password-verifying",
     "hidden-password-error",
 ];
 
@@ -237,12 +238,16 @@ pub fn hidden_scene(name: &str) -> HiddenScreen {
         }),
         "hidden-empty" => ready(overview(&[], false)),
         "hidden-empty-items" => ready(overview(&[], true)),
-        "hidden-password" | "hidden-password-error" => {
+        "hidden-password" | "hidden-password-verifying" | "hidden-password-error" => {
             let mut screen = ready(overview(&[1, 2, 3], true));
             screen.update_gate(HiddenGateEvent::EnterRequested {
                 now_micros: NOW_MICROS,
                 already_inside: false,
             });
+            if name == "hidden-password-verifying" {
+                screen.password.set_password("correct horse battery staple");
+                screen.submit_password();
+            }
             if name == "hidden-password-error" {
                 screen.password.set_password("wrong");
                 screen.submit_password();

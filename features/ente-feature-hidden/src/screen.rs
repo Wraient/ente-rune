@@ -128,6 +128,14 @@ pub enum HiddenNavEffect {
     Back,
 }
 
+/// A file action the view requests from the host. Trash rides the shell's existing file-ops
+/// machine (`MoveToTrashRequested`), the official hidden bar's trash action
+/// (`web/apps/photos/src/utils/file-actions.ts:133`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HiddenActionEffect {
+    MoveToTrash { files: Vec<SelectionFile> },
+}
+
 /// The whole section: body, hidden ops, gate and dialog, selection, navigation and thumbnails.
 pub struct HiddenScreen {
     pub body: HiddenBody,
@@ -140,10 +148,10 @@ pub struct HiddenScreen {
     thumbs: ThumbCache,
     grid_width: f32,
     pub(crate) rows_version: u64,
-    rows_print: (usize, usize),
     pub outbox_ops: Vec<HiddenOpsEffect>,
     pub outbox_password: Vec<HiddenPasswordEffect>,
     pub outbox_nav: Vec<HiddenNavEffect>,
+    pub outbox_actions: Vec<HiddenActionEffect>,
 }
 
 impl HiddenScreen {
@@ -159,10 +167,10 @@ impl HiddenScreen {
             thumbs: ThumbCache::default(),
             grid_width: 0.0,
             rows_version: 0,
-            rows_print: (0, 0),
             outbox_ops: Vec::new(),
             outbox_password: Vec::new(),
             outbox_nav: Vec::new(),
+            outbox_actions: Vec::new(),
         }
     }
 
@@ -179,10 +187,6 @@ impl HiddenScreen {
             })
             .collect();
         self.selection.retain(|file| live.contains(file));
-        let print = (body.items().len(), self.columns());
-        if print != self.rows_print {
-            self.rows_print = print;
-        }
         // Always bump: a same-length refresh can change a row's later tiles while its key
         // (the first id) stays put, and Rune keeps a mounted row whose key is unchanged.
         self.rows_version += 1;
@@ -226,6 +230,12 @@ impl HiddenScreen {
             _ => false,
         };
         let fx = step_hidden_gate(&mut self.gate, event);
+        if fx
+            .iter()
+            .any(|effect| matches!(effect, HiddenGateEffect::RequestReauth { .. }))
+        {
+            self.update_password(HiddenPasswordEvent::Reset);
+        }
         if live {
             match event {
                 HiddenGateEvent::ReauthAnswered { ok, .. } => {
@@ -278,6 +288,17 @@ impl HiddenScreen {
 
     pub fn back(&mut self) {
         self.outbox_nav.push(HiddenNavEffect::Back);
+    }
+
+    /// Hidden-mode Move to trash: the shell runs its trash file-ops machine over these
+    /// memberships, so confirmation and the serialized mutate slot are the existing trash path.
+    pub fn move_to_trash(&mut self) {
+        if self.selection.is_empty() || self.ops_busy() {
+            return;
+        }
+        self.outbox_actions.push(HiddenActionEffect::MoveToTrash {
+            files: self.selection.clone(),
+        });
     }
 
     pub fn toggle_selection(&mut self, item: &HiddenItem) {

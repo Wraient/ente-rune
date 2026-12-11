@@ -140,7 +140,8 @@ fn header<S: 'static>(s: &HiddenScreen, p: &Palette, lens_mut: fn(&mut S) -> &mu
     bar
 }
 
-/// Hidden-mode selection bar: Clear, count, Unhide (`utils/file-actions.ts:132-141`).
+/// Hidden-mode selection bar: Clear, count, Unhide and Move to trash
+/// (`utils/file-actions.ts:132-141`; trash reuses the shell's file-ops path).
 fn selection_bar<S: 'static>(s: &HiddenScreen, p: &Palette, lens_mut: fn(&mut S) -> &mut HiddenScreen) -> El {
     let palette = *p;
     let busy = s.ops_busy();
@@ -176,13 +177,21 @@ fn selection_bar<S: 'static>(s: &HiddenScreen, p: &Palette, lens_mut: fn(&mut S)
                 .color(p.text_muted),
         );
     }
-    bar.child(el().grow(1.0)).child(action_button(
+    bar = bar.child(el().grow(1.0)).child(action_button(
         "hidden-unhide".to_owned(),
         "Unhide",
         false,
         busy,
         palette,
         move |s: &mut S| lens_mut(s).request_unhide(),
+    ));
+    bar.child(action_button(
+        "hidden-trash".to_owned(),
+        "Move to trash",
+        true,
+        busy,
+        palette,
+        move |s: &mut S| lens_mut(s).move_to_trash(),
     ))
 }
 
@@ -628,7 +637,8 @@ fn continue_button<S: 'static>(
 /// The password re-authentication dialog (`SingleInputDialog`, `AuthenticateUser.tsx:63-86`).
 fn password_dialog<S: 'static>(s: &HiddenScreen, p: &Palette, lens_mut: fn(&mut S) -> &mut HiddenScreen) -> El {
     let shown = s.password.shown() == HiddenPasswordShown::Shown;
-    let input = text_input(&s.password.edit, type_::BODY)
+    let verifying = s.password.is_verifying();
+    let mut input = text_input(&s.password.edit, type_::BODY)
         .key("hidden-password-input")
         .label("Password")
         .single_line()
@@ -639,27 +649,34 @@ fn password_dialog<S: 'static>(s: &HiddenScreen, p: &Palette, lens_mut: fn(&mut 
         .grow(1.0)
         .min_w(0.0)
         .align_y(Align::Center)
-        .color(p.text)
-        .on_edit(move |s: &mut S| &mut lens_mut(s).password.edit)
-        .on_input_change(move |s: &mut S, _tx: &mut Tx| {
-            lens_mut(s).push_password(HiddenPasswordEvent::Edited);
-        })
-        .on_submit(move |s: &mut S, _tx: &mut Tx| lens_mut(s).submit_password());
-    let toggle = el()
+        .color(if verifying { p.text_muted } else { p.text })
+        .focusable(!verifying);
+    if !verifying {
+        input = input
+            .on_edit(move |s: &mut S| &mut lens_mut(s).password.edit)
+            .on_input_change(move |s: &mut S, _tx: &mut Tx| {
+                lens_mut(s).push_password(HiddenPasswordEvent::Edited);
+            })
+            .on_submit(move |s: &mut S, _tx: &mut Tx| lens_mut(s).submit_password());
+    }
+    let mut toggle = el()
         .key("hidden-password-toggle")
         .role("button")
         .label("Show or hide password")
         .checked(shown)
         .controls("hidden-password-input")
-        .focusable(true)
+        .focusable(!verifying)
+        .disabled(verifying)
         .keyboard_focus_only()
         .preserve_focus_on_press(true)
         .press_on_return()
         .focus_ring(1.0, 2.0, p.accent)
         .size(20.0, 20.0)
         .center()
-        .child(icon(if shown { &icons::EYE_OFF } else { &icons::EYE }, 20.0).color(p.text_faint))
-        .on_press(move |s: &mut S| lens_mut(s).push_password(HiddenPasswordEvent::ToggleShown));
+        .child(icon(if shown { &icons::EYE_OFF } else { &icons::EYE }, 20.0).color(p.text_faint));
+    if !verifying {
+        toggle = toggle.on_press(move |s: &mut S| lens_mut(s).push_password(HiddenPasswordEvent::ToggleShown));
+    }
     let mut fields = col()
         .gap(8.0)
         .child(text("Password").font(type_::SMALL).color(p.text_muted));
@@ -733,13 +750,15 @@ fn password_dialog<S: 'static>(s: &HiddenScreen, p: &Palette, lens_mut: fn(&mut 
                             "hidden-password-cancel",
                             "Cancel",
                             false,
+                            verifying,
                             *p,
                             move |s: &mut S| lens_mut(s).dismiss_reauth(),
                         ))
                         .child(submit_button(
                             "hidden-password-submit",
-                            "Authenticate",
+                            if verifying { "Authenticating…" } else { "Authenticate" },
                             true,
+                            verifying,
                             *p,
                             move |s: &mut S| lens_mut(s).submit_password(),
                         )),
@@ -751,14 +770,16 @@ fn submit_button<S: 'static>(
     key: &'static str,
     label: &str,
     primary: bool,
+    disabled: bool,
     p: Palette,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
-    el().key(key)
+    let mut button = el()
+        .key(key)
         .role("button")
         .label(label)
-        .focusable(true)
-        .press_on_return()
+        .focusable(!disabled)
+        .disabled(disabled)
         .grow(1.0)
         .h(52.0)
         .radius(20.0)
@@ -769,6 +790,11 @@ fn submit_button<S: 'static>(
             text(label)
                 .font(type_::SMALL_LINE)
                 .color(if primary { p.on_accent } else { p.text }),
-        )
-        .on_press(on_press)
+        );
+    if disabled {
+        button = button.opacity(0.7);
+    } else {
+        button = button.press_on_return().on_press(on_press);
+    }
+    button
 }

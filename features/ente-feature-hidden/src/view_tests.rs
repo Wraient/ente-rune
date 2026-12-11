@@ -8,11 +8,14 @@ use ente_store::File as StoreFile;
 use ente_sync::{AlbumSort, AlbumSummary, CollectionKind, MutateReply, Share, SourcedFile};
 
 use crate::fixture::{self, ALBUM_TRAVEL, DEFAULT_HIDDEN, USER_ID};
+use crate::machine::AUTH_WINDOW_MICROS;
 use crate::machine::{
     HiddenGateEffect, HiddenGateEvent, HiddenGateState, HiddenOpsEffect, HiddenOpsEvent, HiddenOpsState,
-    HiddenPasswordEvent, HiddenPasswordHint, HiddenPasswordShown, SelectionFile,
+    HiddenPasswordEvent, HiddenPasswordHint, HiddenPasswordPhase, HiddenPasswordShown, SelectionFile,
 };
-use crate::screen::{HiddenAlbum, HiddenBody, HiddenItem, HiddenNavEffect, HiddenScreen, hidden_albums};
+use crate::screen::{
+    HiddenActionEffect, HiddenAlbum, HiddenBody, HiddenItem, HiddenNavEffect, HiddenScreen, hidden_albums,
+};
 
 const ALBUM_FAMILY: i64 = 32;
 
@@ -192,6 +195,23 @@ fn unhide_carries_each_selected_membership_and_opens_the_selector() {
 }
 
 #[test]
+fn move_to_trash_requests_the_shells_existing_trash_path() {
+    let mut screen = ready();
+    screen.toggle_selection(&item(1, DEFAULT_HIDDEN));
+    screen.move_to_trash();
+    assert_eq!(
+        screen.outbox_actions,
+        vec![HiddenActionEffect::MoveToTrash {
+            files: vec![SelectionFile {
+                id: 1,
+                owner_id: USER_ID,
+                collection_id: DEFAULT_HIDDEN
+            }]
+        }]
+    );
+}
+
+#[test]
 fn hidden_mode_selection_survives_a_cancelled_unhide() {
     let mut screen = ready();
     screen.toggle_selection(&item(1, DEFAULT_HIDDEN));
@@ -242,7 +262,7 @@ fn prompting() -> (HiddenScreen, u64) {
 }
 
 #[test]
-fn password_submit_moves_the_secure_buffer_into_verify_password() {
+fn password_submit_verifies_and_keeps_the_text_for_correction() {
     let (mut screen, attempt) = prompting();
     screen.password.set_password("correct horse");
     screen.submit_password();
@@ -253,10 +273,18 @@ fn password_submit_moves_the_secure_buffer_into_verify_password() {
     assert_eq!(verified, attempt);
     assert_eq!(password.as_str(), "correct horse");
     assert!(!format!("{:?}", screen.outbox_password).contains("correct horse"));
-    // The buffer moved out; a second submit cannot replay it.
+    assert_eq!(screen.password.phase(), HiddenPasswordPhase::Verifying);
+    assert_eq!(
+        screen.password.edit.text, "correct horse",
+        "the typed value stays for correction"
+    );
+    // Verifying disables the field and both buttons: these events are inert.
     screen.submit_password();
-    assert_eq!(screen.password.hint(), HiddenPasswordHint::Required);
+    screen.push_password(HiddenPasswordEvent::ToggleShown);
+    screen.push_password(HiddenPasswordEvent::Edited);
     assert_eq!(screen.outbox_password.len(), 1);
+    assert_eq!(screen.password.shown(), HiddenPasswordShown::Hidden);
+    assert_eq!(screen.password.hint(), HiddenPasswordHint::None);
 }
 
 #[test]
@@ -270,7 +298,7 @@ fn an_empty_password_submit_shows_required_and_sends_nothing() {
 }
 
 #[test]
-fn a_failed_answer_keeps_the_prompt_open_with_incorrect_password() {
+fn a_failed_answer_keeps_the_text_under_incorrect_password() {
     let (mut screen, attempt) = prompting();
     screen.password.set_password("wrong");
     screen.submit_password();
@@ -282,11 +310,14 @@ fn a_failed_answer_keeps_the_prompt_open_with_incorrect_password() {
     assert!(fx.is_empty(), "a failed answer never enters Hidden");
     assert!(matches!(screen.gate, HiddenGateState::Prompting { .. }));
     assert_eq!(screen.password.hint(), HiddenPasswordHint::Incorrect);
+    assert_eq!(screen.password.phase(), HiddenPasswordPhase::Editing);
+    assert_eq!(screen.password.edit.text, "wrong", "official keeps the form value");
 }
 
 #[test]
-fn a_successful_answer_opens_the_section_and_clears_the_dialog() {
+fn a_successful_answer_clears_the_text_and_hides_the_value() {
     let (mut screen, attempt) = prompting();
+    screen.push_password(HiddenPasswordEvent::ToggleShown);
     screen.password.set_password("right");
     screen.submit_password();
     let fx = screen.update_gate(HiddenGateEvent::ReauthAnswered {
@@ -297,6 +328,35 @@ fn a_successful_answer_opens_the_section_and_clears_the_dialog() {
     assert_eq!(fx, vec![HiddenGateEffect::EnterHidden]);
     assert!(matches!(screen.gate, HiddenGateState::Unlocked { .. }));
     assert_eq!(screen.password.hint(), HiddenPasswordHint::None);
+    assert_eq!(screen.password.phase(), HiddenPasswordPhase::Editing);
+    assert!(screen.password.edit.text.is_empty());
+    assert_eq!(screen.password.shown(), HiddenPasswordShown::Hidden);
+}
+
+#[test]
+fn a_new_prompt_opens_hidden_and_empty_after_a_revealed_success() {
+    let (mut screen, attempt) = prompting();
+    screen.push_password(HiddenPasswordEvent::ToggleShown);
+    assert_eq!(screen.password.shown(), HiddenPasswordShown::Shown);
+    screen.password.set_password("right");
+    screen.submit_password();
+    screen.update_gate(HiddenGateEvent::ReauthAnswered {
+        attempt,
+        ok: true,
+        now_micros: 10_002,
+    });
+    assert_eq!(screen.password.shown(), HiddenPasswordShown::Hidden);
+
+    // Re-entry after the five-minute window opens a fresh prompt, not the old dialog state.
+    let fx = screen.update_gate(HiddenGateEvent::EnterRequested {
+        now_micros: 10_002 + AUTH_WINDOW_MICROS + 1,
+        already_inside: false,
+    });
+    assert!(matches!(fx.as_slice(), [HiddenGateEffect::RequestReauth { .. }]));
+    assert_eq!(screen.password.shown(), HiddenPasswordShown::Hidden);
+    assert_eq!(screen.password.phase(), HiddenPasswordPhase::Editing);
+    assert_eq!(screen.password.hint(), HiddenPasswordHint::None);
+    assert!(screen.password.edit.text.is_empty(), "a new prompt starts empty");
 }
 
 #[test]
@@ -319,6 +379,7 @@ fn stale_dialog_answers_do_not_touch_the_current_prompt() {
         now_micros: 10_003,
     });
     assert_eq!(screen.password.hint(), HiddenPasswordHint::None);
+    assert_eq!(screen.password.phase(), HiddenPasswordPhase::Editing);
     assert_eq!(screen.password.edit.text, "typing", "the live dialog keeps its buffer");
 }
 
