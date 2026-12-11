@@ -59,6 +59,7 @@ pub fn events(view: &LoginView, event: &EngineEvent) -> Vec<AuthEvent> {
         },
         EngineEvent::Upload(_)
         | EngineEvent::Mutate(_)
+        | EngineEvent::PasswordVerified { .. }
         | EngineEvent::Viewer(_)
         | EngineEvent::ViewerProgress { .. }
         | EngineEvent::ViewerWake { .. }

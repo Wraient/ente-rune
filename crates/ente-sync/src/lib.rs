@@ -43,7 +43,7 @@ pub mod viewer;
 mod viewer_execution;
 mod viewer_fetch;
 pub use account::AccountRequest;
-pub use mutate::{LibraryVisibility, MutateFailure, MutateRefusal, MutateReply, MutateRequest};
+pub use mutate::{LibraryVisibility, MutateFailure, MutateRefusal, MutateReply, MutateRequest, SourcedFile};
 pub use query::{
     AlbumList, AlbumSection, AlbumSort, AlbumSummary, CollectionKind, FileDetails, FileKind, GeoPoint, MAX_ALBUM_BYTES,
     MAX_PAGE_BYTES, MAX_QUERY_PAGE, PseudoCollectionKind, PseudoCollectionSummary, Query, QueryAnswer, QueryFailure,
@@ -116,7 +116,7 @@ pub enum Command {
     Query(QueryRequest),
     /// Placeholder for write commands; see `mutate.rs`.
     Mutate(MutateRequest),
-    /// Placeholder for account settings; see `account.rs`.
+    /// Account settings commands; see `account.rs`.
     Account(AccountRequest),
     Viewer(viewer::ViewerCommand),
     Logout,
@@ -184,6 +184,11 @@ pub enum Event {
     Upload(UploadReply),
     /// One terminal answer to [`Command::Mutate`]; see `mutate.rs`.
     Mutate(MutateReply),
+    /// One terminal answer to [`AccountRequest::VerifyPassword`]; see `account.rs`.
+    PasswordVerified {
+        attempt: u64,
+        ok: bool,
+    },
     AuthResult {
         ticket: AuthTicket,
         outcome: AuthOutcome,

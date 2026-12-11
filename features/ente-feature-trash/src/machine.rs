@@ -168,7 +168,9 @@ pub(crate) fn classify(reply: MutateReply, attempt: u64, op: &PendingOp) -> Opti
         | R::Restored { .. }
         | R::FileVisibilitySet { .. }
         | R::TrashEmptied { .. }
-        | R::CollectionVisibilitySet { .. } => None,
+        | R::CollectionVisibilitySet { .. }
+        | R::FilesHidden { .. }
+        | R::FilesUnhidden { .. } => None,
     }
 }
 
