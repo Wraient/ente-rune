@@ -563,11 +563,11 @@ pub(crate) fn tick(s: &mut State) -> bool {
     let mut changed = false;
     for intent in s.sidebar.take_intents() {
         match intent {
-            SidebarIntent::GoToTrash => s.section = Section::Trash,
-            SidebarIntent::GoToArchive => s.section = Section::Archive,
+            SidebarIntent::Trash => s.section = Section::Trash,
+            SidebarIntent::Archive => s.section = Section::Archive,
             // The gate decides entry (prompt or straight in); it sets the
             // section itself when a prompt opens.
-            SidebarIntent::GoToHidden => {
+            SidebarIntent::Hidden => {
                 crate::hidden_link::go_to_hidden(s);
             }
         }

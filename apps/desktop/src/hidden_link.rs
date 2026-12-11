@@ -60,8 +60,9 @@ enum PendingKind {
 }
 
 /// What the showing section is still paging in. `Idle` once its body is set.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 enum Load {
+    #[default]
     Idle,
     Overview {
         files: Vec<ente_store::File>,
@@ -78,8 +79,9 @@ enum Load {
 /// Source-album resolution behind one gallery Hide press: the gallery's
 /// selection carries no collection, so each file's `FileDetails` answer
 /// supplies its (first non-hidden) album, one query in flight at a time.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 enum HideResolve {
+    #[default]
     Idle,
     Resolving {
         queue: VecDeque<ente_feature_gallery::selection::SelectionFile>,
@@ -121,18 +123,6 @@ pub(crate) fn bar_actions(s: &State) -> ente_feature_gallery::selection::Selecti
         SelectionActions::Pending
     } else {
         SelectionActions::Ready
-    }
-}
-
-impl Default for Load {
-    fn default() -> Self {
-        Load::Idle
-    }
-}
-
-impl Default for HideResolve {
-    fn default() -> Self {
-        HideResolve::Idle
     }
 }
 
@@ -317,7 +307,7 @@ fn fail_load(s: &mut State) {
 /// Unhide moves; a legacy own-hidden file (no default membership) resolves
 /// to the same id and its unhide fails retryably in the engine rather than
 /// guessing a source album the replica answer does not name.
-fn finish_overview(s: &mut State, files: Vec<ente_store::File>, albums: Vec<AlbumSummary>) {
+fn finish_overview(s: &mut State, files: Vec<ente_store::File>, albums: &[AlbumSummary]) {
     let collection_id = s.hidden_link.default_hidden.unwrap_or(0);
     let items: Vec<HiddenItem> = files
         .into_iter()
@@ -327,7 +317,7 @@ fn finish_overview(s: &mut State, files: Vec<ente_store::File>, albums: Vec<Albu
     s.hidden.set_body(HiddenBody::Overview {
         items,
         total,
-        albums: hidden_albums(&albums),
+        albums: hidden_albums(albums),
     });
 }
 
@@ -400,7 +390,7 @@ fn on_albums_page(s: &mut State, offset: usize, result: Result<QueryAnswer, Quer
         }
         None => {
             if files_done {
-                finish_overview(s, files, albums);
+                finish_overview(s, files, &albums);
                 true
             } else {
                 s.hidden_link.load = Load::Overview {
@@ -454,7 +444,7 @@ fn on_hidden_page(s: &mut State, offset: usize, result: Result<QueryAnswer, Quer
         return true;
     }
     if albums_done {
-        finish_overview(s, files, albums);
+        finish_overview(s, files, &albums);
     } else {
         s.hidden_link.load = Load::Overview {
             files,

@@ -162,11 +162,11 @@ pub struct Sidebar {
 /// land in T2/T4; until then these intents are staged here, unhandled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidebarIntent {
-    GoToTrash,
-    GoToArchive,
+    Trash,
+    Archive,
     /// The panel's Hidden entry (`section_hidden`, AlbumsNavigation.tsx:165):
     /// the shell runs it through the re-authentication gate.
-    GoToHidden,
+    Hidden,
 }
 
 impl Default for Sidebar {
@@ -290,9 +290,9 @@ pub fn step(state: &mut SidebarState, event: SidebarEvent) {
 pub(crate) fn dispatch(s: &mut State, event: SidebarEvent) {
     step(&mut s.sidebar.state, event);
     match event {
-        SidebarEvent::NavigateTrash => s.sidebar.intents.push(SidebarIntent::GoToTrash),
-        SidebarEvent::NavigateArchive => s.sidebar.intents.push(SidebarIntent::GoToArchive),
-        SidebarEvent::NavigateHidden => s.sidebar.intents.push(SidebarIntent::GoToHidden),
+        SidebarEvent::NavigateTrash => s.sidebar.intents.push(SidebarIntent::Trash),
+        SidebarEvent::NavigateArchive => s.sidebar.intents.push(SidebarIntent::Archive),
+        SidebarEvent::NavigateHidden => s.sidebar.intents.push(SidebarIntent::Hidden),
         SidebarEvent::Toggle { .. } | SidebarEvent::Dismiss | SidebarEvent::ModeChanged { .. } => {}
     }
 }
@@ -509,10 +509,7 @@ mod tests {
         let mut s = State::default();
         dispatch(&mut s, SidebarEvent::NavigateTrash);
         dispatch(&mut s, SidebarEvent::NavigateArchive);
-        assert_eq!(
-            s.sidebar.take_intents(),
-            [SidebarIntent::GoToTrash, SidebarIntent::GoToArchive]
-        );
+        assert_eq!(s.sidebar.take_intents(), [SidebarIntent::Trash, SidebarIntent::Archive]);
         assert!(s.sidebar.take_intents().is_empty(), "intents drain once");
 
         // Wide panel: navigation leaves visibility untouched.

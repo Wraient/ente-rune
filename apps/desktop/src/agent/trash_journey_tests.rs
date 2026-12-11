@@ -402,7 +402,12 @@ fn hidden_journey_against_mock_library() {
     );
     assert_eq!(snapshot(&mut driver)["hidden"]["gate"], "Prompting");
 
-    // Clear the wrong text (14 chars), paste the account password, submit.
+    // Clear the wrong text (14 chars): refocus the field first (submit took
+    // focus), paste the account password, submit.
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "hidden-password-input" }),
+    );
     for _ in 0.."wrong-password".len() {
         run(&mut driver, &serde_json::json!({ "cmd": "key", "name": "Backspace" }));
     }
