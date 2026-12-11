@@ -181,7 +181,9 @@ fn selection_count_groups_thousands_like_the_web_app() {
     // so 1001 selected reads "1,001 selected", never "1001 selected".
     let mut rt = runtime(init1001);
     settle(&mut rt);
-    rt.state.selection_event(SelectionEvent::SelectAll);
+    rt.update(|g, _| {
+        g.selection_event(SelectionEvent::SelectAll);
+    });
     rt.frame(1.0 / 60.0);
     let label = rt
         .elements()
