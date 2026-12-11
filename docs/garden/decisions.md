@@ -1392,3 +1392,12 @@ fires it after the reconcile sync, Escape clears Trash/Archive selections)
 is part of this PR's own wiring and cannot split without stacking a PR on
 the open #185; the counted total therefore exceeds the 1,000-line budget.
 The label is `size-exception`.
+
+## H2 hidden screen: size exception (2026-12-12)
+
+H2 (hidden screen, selection bar and password dialog) is one capability: the overview grid,
+hidden-album cards, album file list, hidden-mode bar and the gate dialog all render through the
+same screen model and selection, so splitting them would duplicate the model and leave H3 with
+half a surface. Features cannot share widgets across crates (AGENTS tier rule), so the grid,
+bar, selector and dialog code cannot reuse the Trash/Gallery implementations and must be
+authored here. The slice lands at ~1,470 counted lines; the label is `size-exception`.
