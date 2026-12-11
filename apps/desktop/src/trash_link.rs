@@ -161,6 +161,10 @@ pub(crate) struct TrashLink {
     /// Tombstones only cover removals this session saw, so a photo that left
     /// before this run would otherwise stay missing from All until restart.
     reload_gallery_on_sync: bool,
+    /// A `SyncDone` arrived while that reload was pending. The tick-fired
+    /// reload waits for it: firing on the reply alone would read the replica
+    /// before the reconcile sync committed the restore.
+    reload_sync_seen: bool,
 }
 
 impl TrashLink {
@@ -168,6 +172,12 @@ impl TrashLink {
     #[cfg(test)]
     pub(crate) fn test_arm_in_flight(&mut self, target: MutateTarget, attempt: u64) {
         self.state = LinkState::InFlight { target, attempt };
+    }
+
+    /// Tests: queue a mutation behind the in-flight one.
+    #[cfg(test)]
+    pub(crate) fn test_queue(&mut self, target: MutateTarget, request: MutateRequest) {
+        self.queue.push_back((target, request));
     }
 }
 
@@ -192,6 +202,7 @@ fn refuse_pending(s: &mut State) {
     s.trash_link.queue.clear();
     s.trash_link.pending_queries.clear();
     s.trash_link.reload_gallery_on_sync = false;
+    s.trash_link.reload_sync_seen = false;
     let refused = |attempt: u64| MutateReply::Refused {
         attempt,
         reason: ente_sync::MutateRefusal::Closed,
@@ -370,6 +381,14 @@ fn returns_to_all(ops: &FileOpsState, reply: &MutateReply) -> bool {
     )
 }
 
+/// Arm the All-reload for a fresh return-to-All success. Each success
+/// re-arms the sync gate: an earlier `SyncDone` does not cover this reply's
+/// own reconcile sync.
+fn arm_gallery_reload(s: &mut State) {
+    s.trash_link.reload_gallery_on_sync = true;
+    s.trash_link.reload_sync_seen = false;
+}
+
 /// Route one terminal reply to the issuing machine. On success the file-ops machine
 /// returns to `Idle` and the host clears its selection; an emptied trash reloads page
 /// one through the view machine's own effect (`docs/design/trash-archive.md`).
@@ -386,7 +405,7 @@ fn route_reply(s: &mut State, reply: MutateReply) -> bool {
             let cleared =
                 ops_reply(&mut s.gallery_ops, reply) && s.gallery.selection_event(SelectionEvent::ClearRequested);
             if back && matches!(s.gallery_ops, FileOpsState::Idle { .. }) {
-                s.trash_link.reload_gallery_on_sync = true;
+                arm_gallery_reload(s);
             }
             cleared || matches!(s.gallery_ops, FileOpsState::Failed { .. })
         }
@@ -395,7 +414,7 @@ fn route_reply(s: &mut State, reply: MutateReply) -> bool {
             if ops_reply(&mut s.trash.ops, reply) {
                 s.trash.clear_selection();
                 if back {
-                    s.trash_link.reload_gallery_on_sync = true;
+                    arm_gallery_reload(s);
                 }
             }
             true
@@ -405,7 +424,7 @@ fn route_reply(s: &mut State, reply: MutateReply) -> bool {
             if ops_reply(&mut s.archive.ops, reply) {
                 s.archive.clear_selection();
                 if back {
-                    s.trash_link.reload_gallery_on_sync = true;
+                    arm_gallery_reload(s);
                 }
             }
             true
@@ -538,12 +557,24 @@ fn drain_archive_view(s: &mut State) -> bool {
     changed
 }
 
+/// Fire the waiting All-reload when the feed is settled `Live`. A feed that
+/// is `Syncing`, loading, or sync-failed keeps the flag: its in-flight load
+/// can predate the mutation's reconcile sync, so the reload fires on a later
+/// poll (once that load settles `Live`) or sync instead of being consumed by
+/// a stale read. One-shot: the flag clears as the reload starts.
+pub(crate) fn fire_gallery_reload_if_ready(s: &mut State) -> bool {
+    if s.trash_link.reload_gallery_on_sync && s.trash_link.reload_sync_seen && s.gallery.model.feed == FeedState::Live {
+        s.trash_link.reload_gallery_on_sync = false;
+        s.trash_link.reload_sync_seen = false;
+        return s.gallery.handle(GalleryEvent::ReloadTimeline, None);
+    }
+    false
+}
+
 /// A replica sync committed: reload the showing screen from page one, and
 /// reload All when a restore/unarchive was waiting on this sync (official
 /// re-pulls after every file op, `use-selected-file-operations.ts:233` at
-/// `82415edd`). The flag survives a `Syncing` or sync-failed feed: that feed's
-/// own `SyncDone` reload can predate the mutation's reconcile sync, so the
-/// reload fires at the next `SyncDone` that finds the feed settled.
+/// `82415edd`).
 pub(crate) fn on_sync_done(s: &mut State) -> bool {
     let mut changed = match s.section {
         Section::Trash => {
@@ -556,18 +587,23 @@ pub(crate) fn on_sync_done(s: &mut State) -> bool {
         }
         _ => false,
     };
+    if s.trash_link.reload_gallery_on_sync {
+        s.trash_link.reload_sync_seen = true;
+    }
     if s.trash_link.reload_gallery_on_sync
         && matches!(
             s.gallery.model.feed,
-            FeedState::Live
-                | FeedState::Failed {
-                    phase: FailedPhase::SyncedTimeline,
-                    ..
-                }
+            FeedState::Failed {
+                phase: FailedPhase::SyncedTimeline,
+                ..
+            }
         )
     {
         s.trash_link.reload_gallery_on_sync = false;
+        s.trash_link.reload_sync_seen = false;
         changed |= s.gallery.handle(GalleryEvent::ReloadTimeline, None);
+    } else {
+        changed |= fire_gallery_reload_if_ready(s);
     }
     changed
 }
@@ -648,6 +684,9 @@ pub(crate) fn tick(s: &mut State) -> bool {
     changed |= drain_archive_view(s);
     refresh_destinations(s);
     changed |= pump(s);
+    // A restore reload whose sync landed while the feed was busy fires here,
+    // on the first poll that finds it settled (see `fire_gallery_reload_if_ready`).
+    changed |= fire_gallery_reload_if_ready(s);
     changed
 }
 
@@ -732,6 +771,9 @@ pub(crate) fn scenes() -> Vec<crate::Scene> {
 }
 
 /// One `Event::Mutate` reply (wiring intercept): route, advance, send the next release.
+/// The send runs even when routing changed the UI: `route_reply` returns `true`
+/// for most successes, and short-circuiting on it would strand the released
+/// request `InFlight` with nobody left to send it (`pump` only runs from `Idle`).
 pub(crate) fn on_mutate(s: &mut State, reply: MutateReply) -> bool {
     let changed = route_reply(s, reply);
     let sends = link_step(
@@ -741,5 +783,6 @@ pub(crate) fn on_mutate(s: &mut State, reply: MutateReply) -> bool {
             attempt: reply.attempt(),
         },
     );
-    changed || send_all(s, sends)
+    let sent = send_all(s, sends);
+    changed || sent
 }
