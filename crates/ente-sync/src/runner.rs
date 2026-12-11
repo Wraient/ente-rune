@@ -184,7 +184,7 @@ impl Runner {
             }
             Command::Account(request) => {
                 let session = self.scheduler.session().cloned();
-                crate::account::handle(session, &self.events, &request);
+                crate::account::handle(session, &self.events, request).await;
             }
             Command::Viewer(command) => self.viewer_command(command),
             Command::Auth {
@@ -738,6 +738,9 @@ mod tests;
 #[cfg(test)]
 #[path = "auth_runner_tests.rs"]
 mod auth_tests;
+#[cfg(test)]
+#[path = "mutate_hidden_tests.rs"]
+mod mutate_hidden_tests;
 #[cfg(test)]
 #[path = "mutate_tests.rs"]
 mod mutate_tests;

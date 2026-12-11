@@ -4,7 +4,8 @@
 //! echoing the caller-minted attempt; only that reply applies.
 //! Official endpoints at rev `82415edd`: `POST /files/trash` (`collection.ts:786`),
 //! `POST /trash/delete` (`:804`), `POST /trash/empty` (`trash.ts:147`), `POST /collections/restore-files`
-//! (`collection.ts:425`), `PUT` magic-metadata (`file.ts:90`, `collection.ts:1071,1123`). File ids only.
+//! (`collection.ts:425`), `POST /collections/move-files` (`:447`), `POST /collections/v3/remove-files` (`:916`),
+//! `POST /collections` (`:89`), `PUT` magic-metadata (`file.ts:90`, `collection.ts:1071,1123`). File ids only.
 
 /// Visibility a mutation can set (`ItemVisibility`, `file-metadata.ts:56`):
 /// 0 visible, 1 archived, 2 hidden. File *hiding* (`hideFiles`,
@@ -147,6 +148,7 @@ use ente_core::{
 };
 use ente_store::Store;
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 /// Official batch size (`web/packages/new/photos/services/file.ts:19`): batches run
@@ -187,23 +189,43 @@ pub(crate) async fn execute(
     }
 }
 
-/// One authenticated API call. Raw server text never leaves this function: the
-/// reply carries only the failure class, retryable statuses included.
+/// Retryable statuses and transport failures are worth retrying unchanged;
+/// everything else is permanent. Raw server text never leaves this module.
+fn classify(error: ente_core::http::Error) -> MutateFailure {
+    if error.is_retryable() || error.is_connect() || error.is_timeout() {
+        MutateFailure::Transient
+    } else {
+        MutateFailure::Permanent
+    }
+}
+
+/// One authenticated API call. The reply carries only the failure class.
 async fn request(session: &Client, put: bool, path: &str, body: &Value) -> Result<(), MutateFailure> {
     let builder = if put {
         session.api.put(path)
     } else {
         session.api.post(path)
     };
-    let classify = |error: ente_core::http::Error| {
-        if error.is_retryable() || error.is_connect() || error.is_timeout() {
-            MutateFailure::Transient
-        } else {
-            MutateFailure::Permanent
-        }
-    };
     let response = builder.json(body).send().await.map_err(classify)?;
     response.error_for_code().await.map(|_| ()).map_err(classify)
+}
+
+/// One authenticated POST answering its JSON body (collection creation,
+/// `postCollections`, `collection.ts:159-168`).
+async fn post_json(session: &Client, path: &str, body: &Value) -> Result<Value, MutateFailure> {
+    session
+        .api
+        .post(path)
+        .json(body)
+        .send()
+        .await
+        .map_err(classify)?
+        .error_for_code()
+        .await
+        .map_err(classify)?
+        .json()
+        .await
+        .map_err(|_| MutateFailure::Permanent)
 }
 
 /// `ItemVisibility` wire values (`web/packages/media/file-metadata.ts:56`).
@@ -263,6 +285,231 @@ fn merged_magic(
         "data": b64::encode(&encrypted.encrypted_data),
         "header": b64::encode(encrypted.decryption_header.as_bytes()),
     }))
+}
+
+/// Groups sourced files by their carried (viewed) collection in first-seen
+/// order, dropping duplicate memberships: official `groupFilesByCollectionID`
+/// (`collection.ts:1326`; `moveToCollection` `collection.ts:439-445`).
+fn group_by_source(files: &[SourcedFile]) -> Vec<(i64, Vec<i64>)> {
+    let mut groups: Vec<(i64, Vec<i64>)> = Vec::new();
+    let mut seen: HashSet<(i64, i64)> = HashSet::new();
+    for file in files {
+        if !seen.insert((file.collection, file.id)) {
+            continue;
+        }
+        match groups.iter_mut().find(|(collection, _)| *collection == file.collection) {
+            Some((_, ids)) => ids.push(file.id),
+            None => groups.push((file.collection, vec![file.id])),
+        }
+    }
+    groups
+}
+
+fn memberships_of(store: &Mutex<Store>, id: i64) -> Result<Vec<i64>, MutateFailure> {
+    lock(store).file_collections(id).map_err(|_| MutateFailure::Permanent)
+}
+
+/// The file key opened under its `source` membership's collection key (the
+/// source unwrap behind `encryptWithCollectionKey`, `collection.ts:768`).
+fn sourced_file_key(session: &Client, store: &Mutex<Store>, id: i64, source: i64) -> Result<Key, MutateFailure> {
+    let memberships = lock(store).file_memberships(id).map_err(|_| MutateFailure::Permanent)?;
+    let file_json = memberships
+        .iter()
+        .find(|(collection, _)| *collection == source)
+        .map(|(_, json)| json)
+        .ok_or(MutateFailure::Permanent)?;
+    let remote = parse_file(file_json)?;
+    let collection_key = collection_remote(store, source)?
+        .open_key(session)
+        .map_err(|_| MutateFailure::Permanent)?;
+    remote.open_key(&collection_key).map_err(|_| MutateFailure::Permanent)
+}
+
+/// The owned default-hidden album (smallest id when concurrent clients made
+/// several; the replica lists collections by id, so the first match wins),
+/// else created named `.hidden`: official `getOrCreateDefaultHiddenCollection`
+/// (`collection.ts:1254-1282`; find `:1263`, create `:1275` naming `.hidden`
+/// (`:53`) with `subType: defaultHidden` (1, `media/collection.ts:217`) and
+/// `visibility: hidden` (2, `file-metadata.ts:56`). Creation mirrors
+/// `createCollection` (`collection.ts:89-117`): a fresh key under the master
+/// key, the name under the new key, magic metadata version 1
+/// (`createMagicMetadata`, `magic-metadata.ts:42`) encrypted under the new key.
+async fn default_hidden(
+    session: &Client,
+    store: &Mutex<Store>,
+    committed: &mut bool,
+) -> Result<(i64, Key), MutateFailure> {
+    let collections = lock(store).collections().map_err(|_| MutateFailure::Permanent)?;
+    for stored in collections {
+        if stored.kind != "defaultHidden" {
+            continue;
+        }
+        if parse_collection(&stored.remote_json)?.owner.id != session.user_id {
+            continue;
+        }
+        let remote = collection_remote(store, stored.id)?;
+        let key = remote.open_key(session).map_err(|_| MutateFailure::Permanent)?;
+        return Ok((stored.id, key));
+    }
+    let key = Key::generate();
+    let sealed_key = secretbox::encrypt(key.as_bytes(), &session.master_key);
+    let sealed_name = secretbox::encrypt(b".hidden", &key);
+    let magic =
+        blob::encrypt_json(&json!({"subType": 1, "visibility": 2}), &key).map_err(|_| MutateFailure::Permanent)?;
+    let body = json!({
+        "encryptedKey": b64::encode(&sealed_key.encrypted_data),
+        "keyDecryptionNonce": b64::encode(sealed_key.nonce.as_bytes()),
+        "encryptedName": b64::encode(&sealed_name.encrypted_data),
+        "nameDecryptionNonce": b64::encode(sealed_name.nonce.as_bytes()),
+        "type": "album",
+        "magicMetadata": {
+            "version": 1,
+            "count": 2,
+            "data": b64::encode(&magic.encrypted_data),
+            "header": b64::encode(magic.decryption_header.as_bytes()),
+        },
+    });
+    let created = post_json(session, "/collections", &body).await?;
+    let id = created
+        .pointer("/collection/id")
+        .and_then(Value::as_i64)
+        .ok_or(MutateFailure::Permanent)?;
+    *committed = true;
+    Ok((id, key))
+}
+
+/// Moves one source group with keys re-wrapped under the destination key:
+/// `moveFromCollection` (`collection.ts:447-467`), `POST /collections/move-files`.
+/// A file at the destination but still in the source still moves (several
+/// memberships of one file hiding at once); a file only at the destination is
+/// a completed replay and is skipped, so a retry finishes only what is left.
+async fn move_group(
+    session: &Client,
+    store: &Mutex<Store>,
+    committed: &mut bool,
+    from: i64,
+    to_id: i64,
+    to_key: &Key,
+    ids: &[i64],
+) -> Result<(), MutateFailure> {
+    for batch in ids.chunks(BATCH) {
+        let mut items = Vec::with_capacity(batch.len());
+        for id in batch {
+            let member = memberships_of(store, *id)?;
+            if member.contains(&to_id) && !member.contains(&from) {
+                continue;
+            }
+            let file_key = sourced_file_key(session, store, *id, from)?;
+            let sealed = secretbox::encrypt(file_key.as_bytes(), to_key);
+            items.push(json!({
+                "id": id,
+                "encryptedKey": b64::encode(&sealed.encrypted_data),
+                "keyDecryptionNonce": b64::encode(sealed.nonce.as_bytes()),
+            }));
+        }
+        if items.is_empty() {
+            continue;
+        }
+        request(
+            session,
+            false,
+            "/collections/move-files",
+            &json!({"fromCollectionID": from, "toCollectionID": to_id, "files": items}),
+        )
+        .await?;
+        *committed = true;
+    }
+    Ok(())
+}
+
+/// Removes one shared-source group: `removeFromCollection` (`collection.ts:816`)
+/// to `removeNonCollectionOwnerFiles` (`:916`), `POST /collections/v3/remove-files`.
+/// A file no longer in the source is already removed (replay) and skipped: the
+/// goal state is absence, so no existence proof is needed beyond that.
+async fn remove_group(
+    session: &Client,
+    store: &Mutex<Store>,
+    committed: &mut bool,
+    from: i64,
+    ids: &[i64],
+) -> Result<(), MutateFailure> {
+    for batch in ids.chunks(BATCH) {
+        let mut present: Vec<&i64> = Vec::new();
+        for id in batch {
+            if memberships_of(store, *id)?.contains(&from) {
+                present.push(id);
+            }
+        }
+        if present.is_empty() {
+            continue;
+        }
+        request(
+            session,
+            false,
+            "/collections/v3/remove-files",
+            &json!({"collectionID": from, "fileIDs": present}),
+        )
+        .await?;
+        *committed = true;
+    }
+    Ok(())
+}
+
+/// Clears a legacy own-file `hidden` visibility (2, `file-metadata.ts:56`) by
+/// merging the file's private magic metadata back to visible, so an unhidden
+/// file leaves the Hidden query. Official derives hidden from memberships
+/// only, but this replica's `HIDDEN_FILE` (`crates/ente-store/src/queries.rs`)
+/// also matches own-hidden legacy rows, and moving alone would strand them.
+/// Other owner's files have no own visibility to clear and are skipped.
+async fn clear_legacy_hidden(
+    session: &Client,
+    store: &Mutex<Store>,
+    committed: &mut bool,
+    files: &[SourcedFile],
+) -> Result<(), MutateFailure> {
+    let mut seen: HashSet<i64> = HashSet::new();
+    let mut list: Vec<Value> = Vec::new();
+    for file in files {
+        if !seen.insert(file.id) {
+            continue;
+        }
+        // Any membership opens the same file key; prefer the carried source.
+        let memberships = lock(store)
+            .file_memberships(file.id)
+            .map_err(|_| MutateFailure::Permanent)?;
+        let chosen = memberships
+            .iter()
+            .find(|(collection, _)| *collection == file.collection)
+            .or_else(|| memberships.first());
+        let Some((collection_id, file_json)) = chosen else {
+            continue;
+        };
+        let remote = parse_file(file_json)?;
+        if remote.owner_id != session.user_id {
+            continue;
+        }
+        let collection_key = collection_remote(store, *collection_id)?
+            .open_key(session)
+            .map_err(|_| MutateFailure::Permanent)?;
+        let file_key = remote.open_key(&collection_key).map_err(|_| MutateFailure::Permanent)?;
+        let hidden = match remote.magic_metadata.as_ref() {
+            Some(metadata) => {
+                let plaintext = metadata.decrypt(&file_key).map_err(|_| MutateFailure::Permanent)?;
+                let value: Value = serde_json::from_slice(&plaintext).map_err(|_| MutateFailure::Permanent)?;
+                value.get("visibility").and_then(Value::as_i64) == Some(2)
+            }
+            None => false,
+        };
+        if hidden {
+            let merged = merged_magic(remote.magic_metadata.as_ref(), &file_key, LibraryVisibility::Visible)?;
+            list.push(json!({"id": file.id, "magicMetadata": merged}));
+        }
+    }
+    for batch in list.chunks(BATCH) {
+        request(session, true, "/files/magic-metadata", &json!({"metadataList": batch})).await?;
+        *committed = true;
+    }
+    Ok(())
 }
 
 /// Executes the operation, marking `committed` once any batch posts successfully.
@@ -455,10 +702,54 @@ async fn run(
                 collection: *collection,
             })
         }
-        // H1 lands the move-files/remove-files execution (default-hidden
-        // find-or-create, per-source grouping, key re-wrap like Restore);
-        // until then every hide/unhide fails closed and syncs nothing.
-        MutateRequest::HideFiles { .. } | MutateRequest::UnhideFiles { .. } => permanent(),
+        // `hideFiles` (`collection.ts:1326-1346`): group by viewed source and
+        // skip the default-hidden group itself (`:1329`); an owned source moves
+        // to the default-hidden album, a shared source is removed
+        // (`collection.ts:816`). Exactly the carried membership moves, so the
+        // same photo's other memberships stay. Hiding never sets file
+        // visibility: it is a membership move, not a magic-metadata update.
+        MutateRequest::HideFiles { attempt, files } => {
+            if !files.is_empty() {
+                let (destination, destination_key) = default_hidden(session, store, committed).await?;
+                for (source, ids) in group_by_source(files) {
+                    if source == destination {
+                        continue;
+                    }
+                    if collection_remote(store, source)?.owner.id == session.user_id {
+                        move_group(session, store, committed, source, destination, &destination_key, &ids).await?;
+                    } else {
+                        remove_group(session, store, committed, source, &ids).await?;
+                    }
+                }
+            }
+            Ok(MutateReply::FilesHidden { attempt: *attempt })
+        }
+        // `moveToCollection` (`helpers.ts:95-96`): per carried source, move to
+        // the chosen album; the group already at the destination never moves
+        // (`collection.ts:439-445`). Legacy own-hidden visibility is cleared
+        // in the same request, after the moves.
+        MutateRequest::UnhideFiles {
+            attempt,
+            collection,
+            files,
+        } => {
+            if !files.is_empty() {
+                let destination_key = collection_remote(store, *collection)?
+                    .open_key(session)
+                    .map_err(|_| MutateFailure::Permanent)?;
+                for (source, ids) in group_by_source(files) {
+                    if source == *collection {
+                        continue;
+                    }
+                    move_group(session, store, committed, source, *collection, &destination_key, &ids).await?;
+                }
+                clear_legacy_hidden(session, store, committed, files).await?;
+            }
+            Ok(MutateReply::FilesUnhidden {
+                attempt: *attempt,
+                collection: *collection,
+            })
+        }
     }
 }
 
