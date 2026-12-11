@@ -237,6 +237,10 @@ pub enum GalleryEvent {
     Wake,
     /// User asked to retry a failed sync or post-sync timeline load from the degraded banner.
     RetrySync,
+    /// The shell asks for a fresh synced timeline after a restore or unarchive
+    /// whose reconcile sync landed: a file that left All before this session
+    /// has no tombstone for `FilesRestored` to re-insert (`machine_engine.rs`).
+    ReloadTimeline,
     /// Starting the background decode worker pool failed.
     DecoderUnavailable(String),
     /// The background decode worker pool is ready.
@@ -450,16 +454,7 @@ pub fn step(m: &mut Model, event: GalleryEvent) -> Vec<GalleryEffect> {
             FeedState::Failed {
                 phase: FailedPhase::SyncedTimeline,
                 ..
-            } => {
-                m.feed = FeedState::Loading {
-                    purpose: Purpose::Synced,
-                    offset: 0,
-                    pages: Vec::new(),
-                    prefix_end: None,
-                };
-                fx.push(GalleryEffect::LoadTimeline { offset: 0 });
-                fx.push(GalleryEffect::Rebuild);
-            }
+            } => begin_synced_timeline_load(m, &mut fx),
             // Retry only answers Sync/SyncedTimeline failures; every other feed state
             // ignores it. Failed phases are listed so a new FailedPhase forces an
             // answer here instead of silently falling through.
@@ -470,6 +465,26 @@ pub fn step(m: &mut Model, event: GalleryEvent) -> Vec<GalleryEffect> {
             | FeedState::Live
             | FeedState::Failed {
                 phase: FailedPhase::Connect | FailedPhase::CachedTimeline | FailedPhase::Logout,
+                ..
+            }
+            | FeedState::DecoderUnavailable(_) => {}
+        },
+        // Only a settled feed reloads: `Syncing` and `Failed { Sync }` reload from
+        // the `SyncDone` arm, and a load already in flight reads the post-sync
+        // replica, so either would double the read. Items and layout stay put
+        // until the reload completes, so the scroll anchor does not move.
+        GalleryEvent::ReloadTimeline => match m.feed {
+            FeedState::Live
+            | FeedState::Failed {
+                phase: FailedPhase::SyncedTimeline,
+                ..
+            } => begin_synced_timeline_load(m, &mut fx),
+            FeedState::Connecting
+            | FeedState::SignedOut
+            | FeedState::Loading { .. }
+            | FeedState::Syncing
+            | FeedState::Failed {
+                phase: FailedPhase::Connect | FailedPhase::CachedTimeline | FailedPhase::Sync | FailedPhase::Logout,
                 ..
             }
             | FeedState::DecoderUnavailable(_) => {}
@@ -515,6 +530,18 @@ pub fn step(m: &mut Model, event: GalleryEvent) -> Vec<GalleryEffect> {
 /// Thumbnail edge in device pixels; the policy (reuse step and official source
 /// cap) lives in [`crate::budget::target_px`].
 pub use crate::budget::target_px;
+
+/// Start a synced timeline reload, keeping the shown items until it completes.
+fn begin_synced_timeline_load(m: &mut Model, fx: &mut Vec<GalleryEffect>) {
+    m.feed = FeedState::Loading {
+        purpose: Purpose::Synced,
+        offset: 0,
+        pages: Vec::new(),
+        prefix_end: None,
+    };
+    fx.push(GalleryEffect::LoadTimeline { offset: 0 });
+    fx.push(GalleryEffect::Rebuild);
+}
 
 fn step_tiles(m: &mut Model, event: TileEvent, fx: &mut Vec<GalleryEffect>) {
     for effect in m.tiles.step(m.now, event) {

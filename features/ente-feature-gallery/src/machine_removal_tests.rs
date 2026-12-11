@@ -137,7 +137,7 @@ fn a_restore_reinserts_the_tombstoned_item_before_a_failed_reload() {
         ),
         "a restored visible tile is fetched again"
     );
-    // SyncDone clears tombstones and starts the reload; its failure must not hide file 1 again.
+    // SyncDone starts the reload (tombstones survive it); its failure must not hide file 1 again.
     step(
         &mut m,
         GalleryEvent::Engine(EngineEvent::SyncDone(ente_store::Counts {
@@ -319,7 +319,7 @@ fn restored_items_reinsert_in_timeline_order() {
 }
 
 #[test]
-fn sync_done_clears_tombstones() {
+fn sync_done_keeps_tombstones_until_the_reload_completes() {
     let mut m = super::tests::engine_model();
     step(&mut m, super::tests::signed_in());
     step(
@@ -351,6 +351,92 @@ fn sync_done_clears_tombstones() {
     // The SyncDone reload owns the final list: completing it retires the tombstones.
     step(&mut m, GalleryEvent::Engine(EngineEvent::Timeline(vec![])));
     assert_eq!(m.tombstones.len(), 0, "the completed reload retires tombstones");
+}
+
+/// PR #185 cross-model Major: file 1 left All before this session, so no
+/// tombstone exists for `FilesRestored` to re-insert. The shell's explicit
+/// reload is the only way back; until it completes the shown items (and so
+/// the scroll anchor) stay put.
+#[test]
+fn reload_timeline_from_live_brings_back_a_photo_trashed_before_the_session() {
+    let mut m = super::tests::engine_model();
+    // Before sign-in the request is a no-op.
+    assert!(step(&mut m, GalleryEvent::ReloadTimeline).is_empty());
+    assert_eq!(m.feed, FeedState::Connecting);
+
+    step(&mut m, super::tests::signed_in());
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::Timeline(vec![super::tests::file(2, 50)])),
+    );
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::SyncDone(ente_store::Counts {
+            collections: 1,
+            files: 1,
+            trash: 1,
+        })),
+    );
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::Timeline(vec![super::tests::file(2, 50)])),
+    );
+    assert_eq!(m.feed, FeedState::Live);
+    assert_eq!(m.items.iter().map(|i| i.id).collect::<Vec<_>>(), [2]);
+    assert_eq!(m.tombstones.len(), 0, "file 1 was never tombstoned in this session");
+    // The restore's FilesRestored arrives and finds nothing to re-insert.
+    let generation = m.tiles.generation();
+    assert!(
+        step(
+            &mut m,
+            GalleryEvent::Engine(EngineEvent::FilesRestored {
+                generation,
+                ids: vec![1],
+            })
+        )
+        .is_empty()
+    );
+    assert_eq!(m.items.iter().map(|i| i.id).collect::<Vec<_>>(), [2]);
+
+    let fx = step(&mut m, GalleryEvent::ReloadTimeline);
+    assert!(
+        matches!(
+            &m.feed,
+            FeedState::Loading {
+                purpose: Purpose::Synced,
+                offset: 0,
+                ..
+            }
+        ),
+        "reload starts a synced timeline load: {:?}",
+        m.feed
+    );
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, GalleryEffect::LoadTimeline { offset: 0 })),
+        "the reload reads the timeline from offset 0: {fx:?}"
+    );
+    assert_eq!(
+        m.items.iter().map(|i| i.id).collect::<Vec<_>>(),
+        [2],
+        "shown items stay until the reload completes"
+    );
+    // A second request while loading changes nothing and emits no second load.
+    assert!(step(&mut m, GalleryEvent::ReloadTimeline).is_empty());
+
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::Timeline(vec![
+            super::tests::file(1, 100),
+            super::tests::file(2, 50),
+        ])),
+    );
+    assert_eq!(m.feed, FeedState::Live);
+    assert_eq!(
+        m.items.iter().map(|i| i.id).collect::<Vec<_>>(),
+        [1, 2],
+        "the restored photo is back in All"
+    );
 }
 
 #[test]

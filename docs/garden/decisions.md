@@ -872,7 +872,11 @@ temp-table join over the same `VISIBLE_FILE` predicate) finds the ids a restore 
 made visible again; they leave the ledger and publish `FilesRestored`. The gallery keeps
 at most 4096 metadata-only tombstones per generation and re-inserts them by
 `(creation_time, id)` order; a failed reload can no longer leave a restored file missing.
-Tombstones clear on `SyncDone`, a completed reload, a generation change or sign-out. No
+Tombstones survive `SyncDone` (a failed reload must not hide a restored file, and a later
+sync's restore still finds them); they clear on a completed reload, a generation change or
+sign-out. A file removed before this session has no tombstone and no ledger entry, so its
+restore re-inserts nothing: the shell asks the gallery for a fresh synced timeline once the
+post-restore reconcile sync lands (`GalleryEvent::ReloadTimeline`, PR #185 review round). No
 commit moved off the engine runtime; the added work is bounded by the same caps and runs
 in the existing synchronous stage.
 
@@ -1361,3 +1365,14 @@ licence-complete. The label is `size-exception`.
 T2 trash+archive screens: two screens of one slice sharing widgets/fixtures;
 splitting would duplicate the shared widget layer. The PR exceeds the
 1,000 counted-line budget; the label is `size-exception`.
+
+## PR #185: size exception for the cross-model review-fix round (2026-12-11)
+
+PR #185 (T4 trash/archive wiring) stood at 998 counted lines when the
+cross-model review found a Major: a photo restored or unarchived after
+leaving All before the app session began stayed missing from All until
+restart. The fix (gallery `ReloadTimeline` transition, the shell flag that
+fires it after the reconcile sync, Escape clears Trash/Archive selections)
+is part of this PR's own wiring and cannot split without stacking a PR on
+the open #185; the counted total therefore exceeds the 1,000-line budget.
+The label is `size-exception`.

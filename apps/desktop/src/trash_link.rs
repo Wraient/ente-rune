@@ -6,13 +6,16 @@
 
 use std::collections::VecDeque;
 
+use ente_feature_gallery::machine::{FailedPhase, FeedState, GalleryEvent};
 use ente_feature_gallery::selection::{SelectionEffect, SelectionEvent};
-use ente_feature_trash::machine::{FileOpsEffect, FileOpsEvent, FileOpsState, SelectionFile, TrashViewEffect};
+use ente_feature_trash::machine::{
+    FileOpsEffect, FileOpsEvent, FileOpsState, PendingOp, SelectionFile, TrashViewEffect,
+};
 use ente_feature_trash::view::{ArchiveScreen, Destination, PageView, TrashScreen, days_left_label};
 use ente_feature_trash::{ArchiveViewEffect, ArchiveViewEvent, TrashViewEvent, step_file_ops};
 use ente_sync::{
-    Command, EngineHandle, MutateReply, MutateRequest, Query, QueryAnswer, QueryFailure, QueryOwner, QueryRequest,
-    QueryTicket,
+    Command, EngineHandle, LibraryVisibility, MutateReply, MutateRequest, Query, QueryAnswer, QueryFailure, QueryOwner,
+    QueryRequest, QueryTicket,
 };
 
 use crate::sidebar::SidebarIntent;
@@ -154,6 +157,18 @@ pub(crate) struct TrashLink {
     next_ticket: u64,
     pending_queries: Vec<(QueryTicket, PendingQuery)>,
     entered: Entered,
+    /// A restore/unarchive succeeded; reload All once its reconcile sync lands.
+    /// Tombstones only cover removals this session saw, so a photo that left
+    /// before this run would otherwise stay missing from All until restart.
+    reload_gallery_on_sync: bool,
+}
+
+impl TrashLink {
+    /// Tests: arm the serializer as if `attempt` were with the engine.
+    #[cfg(test)]
+    pub(crate) fn test_arm_in_flight(&mut self, target: MutateTarget, attempt: u64) {
+        self.state = LinkState::InFlight { target, attempt };
+    }
 }
 
 /// Adopt the engine; machines left pending by the old one get a refused reply.
@@ -176,6 +191,7 @@ fn refuse_pending(s: &mut State) {
     s.trash_link.state = LinkState::Idle;
     s.trash_link.queue.clear();
     s.trash_link.pending_queries.clear();
+    s.trash_link.reload_gallery_on_sync = false;
     let refused = |attempt: u64| MutateReply::Refused {
         attempt,
         reason: ente_sync::MutateRefusal::Closed,
@@ -333,6 +349,27 @@ fn ops_reply(ops: &mut FileOpsState, reply: MutateReply) -> bool {
     was && ok && matches!(ops, FileOpsState::Idle { .. })
 }
 
+/// True when this reply brings its files back into All: a restore, or a
+/// visibility set to Visible. The pending op says which, because
+/// `FileVisibilitySet` does not echo the visibility it applied. Read before
+/// the reply steps the machine out of `Pending`.
+fn returns_to_all(ops: &FileOpsState, reply: &MutateReply) -> bool {
+    let FileOpsState::Pending { op, .. } = ops else {
+        return false;
+    };
+    matches!(
+        (op, reply),
+        (PendingOp::Restore { .. }, MutateReply::Restored { .. })
+            | (
+                PendingOp::SetFileVisibility {
+                    visibility: LibraryVisibility::Visible,
+                    ..
+                },
+                MutateReply::FileVisibilitySet { .. }
+            )
+    )
+}
+
 /// Route one terminal reply to the issuing machine. On success the file-ops machine
 /// returns to `Idle` and the host clears its selection; an emptied trash reloads page
 /// one through the view machine's own effect (`docs/design/trash-archive.md`).
@@ -345,19 +382,31 @@ fn route_reply(s: &mut State, reply: MutateReply) -> bool {
     }
     match target {
         MutateTarget::GalleryOps => {
+            let back = returns_to_all(&s.gallery_ops, &reply);
             let cleared =
                 ops_reply(&mut s.gallery_ops, reply) && s.gallery.selection_event(SelectionEvent::ClearRequested);
+            if back && matches!(s.gallery_ops, FileOpsState::Idle { .. }) {
+                s.trash_link.reload_gallery_on_sync = true;
+            }
             cleared || matches!(s.gallery_ops, FileOpsState::Failed { .. })
         }
         MutateTarget::TrashOps => {
+            let back = returns_to_all(&s.trash.ops, &reply);
             if ops_reply(&mut s.trash.ops, reply) {
                 s.trash.clear_selection();
+                if back {
+                    s.trash_link.reload_gallery_on_sync = true;
+                }
             }
             true
         }
         MutateTarget::ArchiveOps => {
+            let back = returns_to_all(&s.archive.ops, &reply);
             if ops_reply(&mut s.archive.ops, reply) {
                 s.archive.clear_selection();
+                if back {
+                    s.trash_link.reload_gallery_on_sync = true;
+                }
             }
             true
         }
@@ -489,9 +538,14 @@ fn drain_archive_view(s: &mut State) -> bool {
     changed
 }
 
-/// A replica sync committed: reload the showing screen from page one.
+/// A replica sync committed: reload the showing screen from page one, and
+/// reload All when a restore/unarchive was waiting on this sync (official
+/// re-pulls after every file op, `use-selected-file-operations.ts:233` at
+/// `82415edd`). The flag survives a `Syncing` or sync-failed feed: that feed's
+/// own `SyncDone` reload can predate the mutation's reconcile sync, so the
+/// reload fires at the next `SyncDone` that finds the feed settled.
 pub(crate) fn on_sync_done(s: &mut State) -> bool {
-    match s.section {
+    let mut changed = match s.section {
         Section::Trash => {
             s.trash.push_view(TrashViewEvent::LoadRequested);
             true
@@ -501,7 +555,21 @@ pub(crate) fn on_sync_done(s: &mut State) -> bool {
             true
         }
         _ => false,
+    };
+    if s.trash_link.reload_gallery_on_sync
+        && matches!(
+            s.gallery.model.feed,
+            FeedState::Live
+                | FeedState::Failed {
+                    phase: FailedPhase::SyncedTimeline,
+                    ..
+                }
+        )
+    {
+        s.trash_link.reload_gallery_on_sync = false;
+        changed |= s.gallery.handle(GalleryEvent::ReloadTimeline, None);
     }
+    changed
 }
 
 /// Refresh restore destinations from albums selector options while a choice is open.
