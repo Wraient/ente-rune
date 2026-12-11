@@ -29,6 +29,13 @@ enum LibState {
 
 struct LibFile {
     id: i64,
+    /// The collection holding this file's one membership (the mock models a
+    /// single membership per file; a move swaps it, leaving a removal stamp).
+    collection_id: i64,
+    /// Past memberships this file left, as (collection, updation stamp): the
+    /// per-collection diffs report each as `isDeleted` in the old collection,
+    /// exactly how the service reports a moved-away membership.
+    removals: Vec<(i64, i64)>,
     encrypted_key: String,
     key_nonce: String,
     metadata_data: String,
@@ -43,11 +50,16 @@ struct LibFile {
 
 pub struct TrashLib {
     files: Vec<LibFile>,
+    /// Collection envelopes served by the v2 list/diff, album 42 seeded by the
+    /// caller plus any `POST /collections` creation (the hide flow's
+    /// default-hidden album, H3).
+    collections: Vec<serde_json::Value>,
+    next_collection: i64,
     clock: i64,
 }
 
 impl TrashLib {
-    pub fn new() -> Self {
+    pub fn new(album42: serde_json::Value) -> Self {
         let collection_key =
             Key::try_from_slice(&COLLECTION_KEY).unwrap_or_else(|e| panic!("fixed collection key: {e:?}"));
         let file_key = Key::try_from_slice(&FILE_KEY).unwrap_or_else(|e| panic!("fixed file key: {e:?}"));
@@ -66,6 +78,8 @@ impl TrashLib {
             let file_header = file_blob.decryption_header;
             files.push(LibFile {
                 id: *id,
+                collection_id: 42,
+                removals: Vec::new(),
                 encrypted_key: b64::encode(&wrapped.encrypted_data),
                 key_nonce: b64::encode(wrapped.nonce.as_bytes()),
                 metadata_data: b64::encode(&metadata_data),
@@ -79,6 +93,8 @@ impl TrashLib {
             });
         }
         Self {
+            collections: vec![album42],
+            next_collection: 43,
             clock: 1_700_000_003_000_000,
             files,
         }
@@ -92,7 +108,7 @@ impl TrashLib {
     fn file_json(file: &LibFile) -> serde_json::Value {
         serde_json::json!({
             "id": file.id,
-            "collectionID": 42,
+            "collectionID": file.collection_id,
             "ownerID": 77,
             "encryptedKey": file.encrypted_key,
             "keyDecryptionNonce": file.key_nonce,
@@ -113,17 +129,41 @@ fn now_micros() -> i64 {
     crate::startup::wall_now().as_microsecond()
 }
 
-/// Files-diff page: every file changed since `since`, trashed and deleted ones as
-/// `isDeleted` (how the server reports a membership deletion), so the replica drops
-/// them from the files table and the timeline reload cannot resurrect them.
-pub fn files_diff(lib: &Arc<Mutex<TrashLib>>, since: i64) -> String {
+/// Collections page: every envelope changed since `since` (album 42 once, plus
+/// a created default-hidden album at its creation stamp).
+pub fn collections_page(lib: &Arc<Mutex<TrashLib>>, since: i64) -> String {
     let lib = lib.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let diff: Vec<serde_json::Value> = lib
-        .files
+    let collections: Vec<serde_json::Value> = lib
+        .collections
         .iter()
-        .filter(|f| f.updation > since)
-        .map(TrashLib::file_json)
+        .filter(|c| c["updationTime"].as_i64().unwrap_or(0) > since)
+        .cloned()
         .collect();
+    serde_json::json!({ "collections": collections }).to_string()
+}
+
+/// Files-diff page for one collection: its current members changed since
+/// `since` (trashed/deleted ones as `isDeleted`, how the server reports a
+/// membership deletion, so the replica drops them and the timeline reload
+/// cannot resurrect them), plus stamp entries for memberships moved or
+/// removed out of it, also as `isDeleted`.
+pub fn files_diff(lib: &Arc<Mutex<TrashLib>>, collection_id: i64, since: i64) -> String {
+    let lib = lib.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut diff: Vec<serde_json::Value> = Vec::new();
+    for file in &lib.files {
+        for (from, at) in &file.removals {
+            if *from == collection_id && *at > since {
+                let mut entry = TrashLib::file_json(file);
+                entry["collectionID"] = serde_json::json!(collection_id);
+                entry["isDeleted"] = serde_json::json!(true);
+                entry["updationTime"] = serde_json::json!(at);
+                diff.push(entry);
+            }
+        }
+        if file.collection_id == collection_id && file.updation > since {
+            diff.push(TrashLib::file_json(file));
+        }
+    }
     serde_json::json!({ "diff": diff, "hasMore": false }).to_string()
 }
 
@@ -218,6 +258,77 @@ pub fn mutate(lib: &Arc<Mutex<TrashLib>>, method: &str, path: &str, payload: &st
                     if let Some(nonce) = item["keyDecryptionNonce"].as_str() {
                         file.key_nonce = nonce.to_string();
                     }
+                    file.updation = at;
+                }
+            }
+            Some(("200 OK", "{}".to_string()))
+        }
+        // `POST /collections` (`collection.ts:89-117`): the hide flow's
+        // find-or-create of the default-hidden album. The mock stores the
+        // posted envelope verbatim (key wrapped under the master, name and
+        // magic under the new key) under a fresh id and serves it on the next
+        // collections sync, so the engine opens the same key it generated.
+        ("POST", "/collections") => {
+            let at = lib.bump();
+            let id = lib.next_collection;
+            lib.next_collection += 1;
+            let envelope = serde_json::json!({
+                "id": id,
+                "owner": {"id": 77},
+                "type": body["type"].clone(),
+                "encryptedKey": body["encryptedKey"].clone(),
+                "keyDecryptionNonce": body["keyDecryptionNonce"].clone(),
+                "encryptedName": body["encryptedName"].clone(),
+                "nameDecryptionNonce": body["nameDecryptionNonce"].clone(),
+                "magicMetadata": body["magicMetadata"].clone(),
+                "updationTime": at,
+            });
+            lib.collections.push(envelope.clone());
+            Some(("200 OK", serde_json::json!({ "collection": envelope }).to_string()))
+        }
+        // `POST /collections/move-files` (`collection.ts:447`): each file's
+        // membership swaps to the destination with the engine's re-wrapped key.
+        ("POST", "/collections/move-files") => {
+            let from = body["fromCollectionID"].as_i64().unwrap_or(0);
+            let to = body["toCollectionID"].as_i64().unwrap_or(0);
+            let items = body["files"].as_array().cloned().unwrap_or_default();
+            for item in &items {
+                let Some(id) = item["id"].as_i64() else { continue };
+                let at = lib.bump();
+                if let Some(file) = lib
+                    .files
+                    .iter_mut()
+                    .find(|f| f.id == id && f.state == LibState::Live && f.collection_id == from)
+                {
+                    file.removals.push((from, at));
+                    file.collection_id = to;
+                    if let Some(key) = item["encryptedKey"].as_str() {
+                        file.encrypted_key = key.to_string();
+                    }
+                    if let Some(nonce) = item["keyDecryptionNonce"].as_str() {
+                        file.key_nonce = nonce.to_string();
+                    }
+                    file.updation = at;
+                }
+            }
+            Some(("200 OK", "{}".to_string()))
+        }
+        // `POST /collections/v3/remove-files` (`collection.ts:916`): a shared
+        // source's membership is removed (the mock's one membership leaves
+        // with it, reported `isDeleted` on that collection's next diff).
+        ("POST", "/collections/v3/remove-files") => {
+            let from = body["collectionID"].as_i64().unwrap_or(0);
+            let ids = body["fileIDs"].as_array().cloned().unwrap_or_default();
+            for value in &ids {
+                let Some(id) = value.as_i64() else { continue };
+                let at = lib.bump();
+                if let Some(file) = lib
+                    .files
+                    .iter_mut()
+                    .find(|f| f.id == id && f.state == LibState::Live && f.collection_id == from)
+                {
+                    file.removals.push((from, at));
+                    file.collection_id = 0;
                     file.updation = at;
                 }
             }

@@ -351,8 +351,9 @@ impl MockAccounts {
             "updationTime": 1_700_000_000_000_000_i64,
         });
         let trash_lib = matches!(sync, MockSync::TrashLibrary)
-            .then(|| Arc::new(Mutex::new(crate::mock_trash_tests::TrashLib::new())));
+            .then(|| Arc::new(Mutex::new(crate::mock_trash_tests::TrashLib::new(collection.clone()))));
         let bodies = MockBodies {
+            key_attributes: key_attributes.clone(),
             verify: verify_body,
             totp: totp_body,
             recovery: recovery_body,
@@ -518,6 +519,9 @@ fn hex_bytes(text: &str) -> Vec<u8> {
 }
 
 struct MockBodies {
+    /// The fixture account's key attributes, served at session-validity (H3's
+    /// password verify derives the KEK from exactly these).
+    key_attributes: serde_json::Value,
     verify: String,
     totp: String,
     recovery: String,
@@ -568,8 +572,23 @@ fn route(
         } else {
             Vec::new()
         };
+        let collection_id: i64 = request
+            .split_whitespace()
+            .nth(1)
+            .and_then(|target| {
+                target
+                    .split('?')
+                    .nth(1)?
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("collectionID="))
+            })
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
         match (method, path) {
             ("GET", "/collections/v2") => {
+                if let Some(lib) = &bodies.trash_lib {
+                    return ("200 OK", crate::mock_trash_tests::collections_page(lib, since));
+                }
                 return ("200 OK", serde_json::json!({"collections": album}).to_string());
             }
             // Files diff per collection and trash diff (empty unless TrashLibrary).
@@ -577,8 +596,11 @@ fn route(
                 if let Some(lib) = &bodies.trash_lib {
                     let body = if path == "/trash/v2/diff" {
                         crate::mock_trash_tests::trash_diff(lib, since)
+                    } else if collection_id == 0 {
+                        // No collection named: the whole library (legacy callers).
+                        crate::mock_trash_tests::files_diff(lib, 42, since)
                     } else {
-                        crate::mock_trash_tests::files_diff(lib, since)
+                        crate::mock_trash_tests::files_diff(lib, collection_id, since)
                     };
                     return ("200 OK", body);
                 }
@@ -733,6 +755,11 @@ fn route(
                 })
                 .to_string(),
             )
+        }
+        // `GET /users/session-validity/v2` (`client.rs:64-79`): the Hidden
+        // gate's password verify derives its KEK from these attributes.
+        ("GET", "/users/session-validity/v2") => {
+            ("200 OK", serde_json::json!({"keyAttributes": bodies.key_attributes}).to_string())
         }
         ("POST", "/users/logout") => ("200 OK", "{}".into()),
         _ => ("404 Not Found", "{\"code\":\"NOT_FOUND\"}".into()),
