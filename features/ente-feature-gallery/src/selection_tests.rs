@@ -19,6 +19,10 @@ fn init600() -> Gallery {
     Gallery::fixture(600)
 }
 
+fn init1001() -> Gallery {
+    Gallery::fixture(1001)
+}
+
 fn spec(init: fn() -> Gallery) -> AppSpec<Gallery> {
     AppSpec {
         poll: Some(|g: &mut Gallery, now, tx| g.poll(now, tx)),
@@ -33,6 +37,7 @@ fn spec(init: fn() -> Gallery) -> AppSpec<Gallery> {
                     scrubber: false,
                     back_to_top: false,
                 },
+                crate::selection::SelectionActions::Ready,
                 Width::Wide,
             )
         })
@@ -168,6 +173,25 @@ fn escape_clears_and_ctrl_a_selects_all() {
     rt.frame(1.0);
     assert_eq!(rt.state.model.selection, SelectionState::None, "Escape clears");
     assert!(rt.find("gallery-selection-bar").is_none());
+}
+
+#[test]
+fn selection_count_groups_thousands_like_the_web_app() {
+    // `{{selected, number}}` is en-US `Intl.NumberFormat` (`translation.json:223-224`),
+    // so 1001 selected reads "1,001 selected", never "1001 selected".
+    let mut rt = runtime(init1001);
+    settle(&mut rt);
+    rt.update(|g, _| {
+        g.selection_event(SelectionEvent::SelectAll);
+    });
+    rt.frame(1.0 / 60.0);
+    let label = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("gallery-selection-count"))
+        .and_then(|e| e.text)
+        .expect("the bar's count label");
+    assert_eq!(label, "1,001 selected");
 }
 
 #[test]
@@ -451,6 +475,24 @@ fn deselecting_the_anchor_by_plain_press_clears_it() {
     assert_eq!(ids(&state), [10]);
     press(&mut state, SelectionEvent::TilePressed { id: 13, shift: true }, &items);
     assert_eq!(ids(&state), [10], "no anchor, no range (FileList.tsx:529-552)");
+}
+
+#[test]
+fn deselecting_a_non_anchor_file_clears_the_range_anchor() {
+    let items = items();
+    let mut state = SelectionState::None;
+    // Anchor lands on 12; then deselect 10, which is not the anchor. Upstream
+    // clears `rangeStartIndex` on every uncheck (`utils/photoFrame/index.ts:18-24`).
+    press(
+        &mut state,
+        SelectionEvent::CheckboxPressed { id: 10, shift: false },
+        &items,
+    );
+    press(&mut state, SelectionEvent::TilePressed { id: 12, shift: false }, &items);
+    press(&mut state, SelectionEvent::TilePressed { id: 10, shift: false }, &items);
+    assert_eq!(ids(&state), [12]);
+    press(&mut state, SelectionEvent::TilePressed { id: 15, shift: true }, &items);
+    assert_eq!(ids(&state), [12], "a cleared anchor selects no range");
 }
 
 #[test]

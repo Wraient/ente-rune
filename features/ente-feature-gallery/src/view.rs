@@ -13,12 +13,12 @@ use ente_ui::icons;
 use ente_ui::tokens::{Palette, Width, radius, space, type_};
 use rune::{Color, El, GrowthSpec, Icon, Key, KeyEvent, ScrollSpec, Shadow, Tx, col, el, icon, row, text};
 
-use crate::dates::memories;
+use crate::dates::{grouped, memories};
 use crate::layout::{GAP, GROUP_SPACER, Row};
 use crate::machine::{GalleryEvent, LayoutState};
 use crate::scrubber::Overlays;
 use crate::scrubber_view;
-use crate::selection::{DaySelection, SelectionEvent};
+use crate::selection::{DaySelection, SelectionActions, SelectionEvent};
 use crate::{FileKind, Gallery, Item, Screen};
 
 /// The scroll viewport's key; its width drives the grid.
@@ -26,12 +26,14 @@ pub const VIEWPORT: &str = "gallery-viewport";
 
 /// The gallery for app state `S`, reached through `lens` (handlers get `&mut S`). The width
 /// class independently controls responsive spacing and type, regardless of enabled overlays.
+/// `actions` projects the shell's file-ops machine: `Pending` disables the bar's mutations.
 pub fn view<S: 'static>(
     g: &Gallery,
     p: &Palette,
     lens: fn(&S) -> &Gallery,
     lens_mut: fn(&mut S) -> &mut Gallery,
     overlays: Overlays,
+    actions: SelectionActions,
     width: Width,
 ) -> El {
     match g.screen() {
@@ -45,7 +47,7 @@ pub fn view<S: 'static>(
                 .w_full()
                 .on_key_preview(selection_preview(lens_mut));
             if g.model.selection.is_selecting() {
-                root = root.child(selection_bar(g, p, lens_mut));
+                root = root.child(selection_bar(g, p, actions, lens_mut));
             }
             root.child(grid(g, p, lens, lens_mut, overlays))
         }
@@ -57,7 +59,7 @@ pub fn view<S: 'static>(
                 .on_key_preview(selection_preview(lens_mut))
                 .child(sync_warning(p, &why, lens_mut));
             if g.model.selection.is_selecting() {
-                root = root.child(selection_bar(g, p, lens_mut));
+                root = root.child(selection_bar(g, p, actions, lens_mut));
             }
             root.child(grid(g, p, lens, lens_mut, overlays))
         }
@@ -644,20 +646,26 @@ static CLOSE: Icon = Icon {
     body: r#"<path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z" fill="currentColor"/>"#,
 };
 
-/// The selection action bar (`SelectedFileOptions.tsx:373-440`): close, the
-/// selection count (`selected_count` / `selected_and_yours_count`,
-/// translation.json:223-224), the All toggle, then Archive and Move to trash.
-/// Archive acts at once upstream; trash confirms in the file-ops machine (T4).
-fn selection_bar<S: 'static>(g: &Gallery, p: &Palette, lens_mut: fn(&mut S) -> &mut Gallery) -> El {
+/// The selection action bar (`SelectedFileOptions.tsx:373-440`): close, count
+/// (`selected_count`/`selected_and_yours_count`, translation.json:223-224), All, Archive and
+/// Move to trash. Archive acts at once upstream; trash confirms in the file-ops machine (T4).
+/// Mutation actions disable while `actions` is `Pending` (one in-flight slot).
+fn selection_bar<S: 'static>(
+    g: &Gallery,
+    p: &Palette,
+    actions: SelectionActions,
+    lens_mut: fn(&mut S) -> &mut Gallery,
+) -> El {
     let state = &g.model.selection;
     let count = state.count();
     let label = match g.model.user_id {
         Some(user) if state.own_count(user) != count => {
-            format!("{count} selected ({} yours)", state.own_count(user))
+            format!("{} selected ({} yours)", grouped(count), grouped(state.own_count(user)))
         }
-        _ => format!("{count} selected"),
+        _ => format!("{} selected", grouped(count)),
     };
     let all = state.all_selected(&g.model.items);
+    let pending = actions == SelectionActions::Pending;
     row()
         .key("gallery-selection-bar")
         .role("toolbar")
@@ -700,6 +708,7 @@ fn selection_bar<S: 'static>(g: &Gallery, p: &Palette, lens_mut: fn(&mut S) -> &
                     "gallery-selection-all",
                     if all { "Deselect all" } else { "Select all" },
                     p.text,
+                    false,
                     lens_mut,
                     move |g: &mut Gallery| {
                         if all {
@@ -714,7 +723,8 @@ fn selection_bar<S: 'static>(g: &Gallery, p: &Palette, lens_mut: fn(&mut S) -> &
                     p,
                     "gallery-selection-archive",
                     "Archive",
-                    p.text,
+                    if pending { p.text_faint } else { p.text },
+                    pending,
                     lens_mut,
                     |g: &mut Gallery| {
                         g.selection_event(SelectionEvent::ActionArchive);
@@ -724,7 +734,8 @@ fn selection_bar<S: 'static>(g: &Gallery, p: &Palette, lens_mut: fn(&mut S) -> &
                     p,
                     "gallery-selection-trash",
                     "Move to trash",
-                    p.danger,
+                    if pending { p.text_faint } else { p.danger },
+                    pending,
                     lens_mut,
                     |g: &mut Gallery| {
                         g.selection_event(SelectionEvent::ActionMoveToTrash);
@@ -733,26 +744,34 @@ fn selection_bar<S: 'static>(g: &Gallery, p: &Palette, lens_mut: fn(&mut S) -> &
         )
 }
 
-/// One text action in the selection bar.
+/// One text action in the selection bar. A disabled action drops its press handler
+/// and focus target, so a pending mutation cannot be dispatched twice.
 fn bar_button<S: 'static>(
     p: &Palette,
     key: &'static str,
     label: &'static str,
     color: Color,
+    disabled: bool,
     lens_mut: fn(&mut S) -> &mut Gallery,
     act: impl Fn(&mut Gallery) + 'static,
 ) -> El {
-    el().key(key)
+    let button = el()
+        .key(key)
         .role("button")
         .label(label)
-        .focusable(true)
+        .focusable(!disabled)
+        .disabled(disabled)
         .h(32.0)
         .px(10.0)
         .radius(radius::BUTTON)
         .center()
+        .child(text(label).font(type_::SMALL).color(color));
+    if disabled {
+        return button;
+    }
+    button
         .hover_fill(p.fill_faint_hover)
         .on_press(move |s: &mut S| act(lens_mut(s)))
-        .child(text(label).font(type_::SMALL).color(color))
 }
 
 /// The official `FileTypeIndicatorOverlay` and its white glyph (FileList.tsx:1246-1253,

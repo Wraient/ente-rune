@@ -34,6 +34,7 @@ fn view_wide(g: &Gallery, cx: &mut rune::Cx<Gallery>) -> El {
             scrubber: false,
             back_to_top: false,
         },
+        crate::selection::SelectionActions::Ready,
         Width::Wide,
     )
 }

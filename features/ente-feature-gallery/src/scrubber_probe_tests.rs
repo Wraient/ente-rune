@@ -69,6 +69,7 @@ fn probe_view(g: &crate::Gallery, cx: &mut Cx<crate::Gallery>) -> rune::El {
             scrubber: true,
             back_to_top: true,
         },
+        crate::selection::SelectionActions::Ready,
         Width::Wide,
     )
     // Test-only decoy: the pill helper must read the mounted pill, never a month-shaped

@@ -94,22 +94,26 @@ impl Calendar {
     }
 }
 
+/// An integer grouped with commas, as en-US `Intl.NumberFormat` renders the
+/// `{{count, number}}` placeholders (`translation.json:223-224` at 82415edd).
+pub fn grouped(count: usize) -> String {
+    let digits = count.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// "406 memories" under the title (en-US `photos_count`, with `{{count, number}}` grouping).
 pub fn memories(count: usize) -> String {
     match count {
         0 => "No memories".into(),
         1 => "1 memory".into(),
-        n => {
-            let digits = n.to_string();
-            let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-            for (i, c) in digits.chars().enumerate() {
-                if i > 0 && (digits.len() - i) % 3 == 0 {
-                    out.push(',');
-                }
-                out.push(c);
-            }
-            format!("{out} memories")
-        }
+        n => format!("{} memories", grouped(n)),
     }
 }
 
@@ -158,6 +162,16 @@ mod tests {
         let c = utc(date(2026, 1, 1));
         assert!(c.day(i64::MAX) > date(9000, 1, 1));
         assert!(c.day(i64::MIN) < date(-9000, 1, 1));
+    }
+
+    #[test]
+    fn grouped_counts_match_en_us_number_format() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(7), "7");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(1_000), "1,000");
+        assert_eq!(grouped(10_000), "10,000");
+        assert_eq!(grouped(1_234_567), "1,234,567");
     }
 
     #[test]

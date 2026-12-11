@@ -93,6 +93,7 @@ fn probe_harness_with(name: &'static str, fixture: fn() -> crate::Gallery) -> ru
                         scrubber: true,
                         back_to_top: false,
                     },
+                    crate::selection::SelectionActions::Ready,
                     Width::Wide,
                 )
             },
@@ -332,6 +333,7 @@ fn dragging_scrubber_scrolls_and_loads_tiles_then_back_to_top_returns_home() {
                         scrubber: true,
                         back_to_top: true,
                     },
+                    crate::selection::SelectionActions::Ready,
                     Width::Wide,
                 )
             },
@@ -433,6 +435,7 @@ fn scrubber_drag_keeps_tracking_across_a_mid_drag_resize() {
                         scrubber: true,
                         back_to_top: false,
                     },
+                    crate::selection::SelectionActions::Ready,
                     Width::Wide,
                 )
             },

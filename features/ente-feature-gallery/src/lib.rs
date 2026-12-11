@@ -346,6 +346,7 @@ mod tests {
                             scrubber: false,
                             back_to_top: false,
                         },
+                        crate::selection::SelectionActions::Ready,
                         ente_ui::tokens::Width::Wide,
                     )
                 },
@@ -466,6 +467,7 @@ mod tests {
                             scrubber: false,
                             back_to_top: false,
                         },
+                        crate::selection::SelectionActions::Ready,
                         ente_ui::tokens::Width::Wide,
                     )
                 },
@@ -534,6 +536,7 @@ mod tests {
                             scrubber: false,
                             back_to_top: false,
                         },
+                        crate::selection::SelectionActions::Ready,
                         ente_ui::tokens::Width::Wide,
                     )
                 },
@@ -644,6 +647,7 @@ mod tests {
                             scrubber: false,
                             back_to_top: false,
                         },
+                        crate::selection::SelectionActions::Ready,
                         ente_ui::tokens::Width::Wide,
                     )
                 },

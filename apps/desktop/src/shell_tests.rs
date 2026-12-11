@@ -431,3 +431,62 @@ fn today_and_yesterday_labels_refresh_after_local_midnight_without_polling() {
         "expected ~24h wake deadline, got {next_due}"
     );
 }
+
+#[test]
+fn selection_bar_mutations_disable_while_the_gallery_op_is_pending() {
+    let mut rt = runtime();
+    settle_gallery(&mut rt);
+    let first = rt.state.gallery.model.items[0].id;
+    let (x, y) = rt.find(&format!("tile-select-{first}")).expect("tile checkbox");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.gallery.model.selection.contains(first));
+
+    let focusable = |rt: &rune::Runtime<State>, key: &str| -> bool {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("{key} not mounted"))
+            .focusable
+    };
+    let press = |rt: &mut rune::Runtime<State>, key: &str| {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} not mounted"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    };
+
+    // Ready: Archive is reachable and a press stages its intent.
+    assert!(focusable(&rt, "gallery-selection-archive"));
+    press(&mut rt, "gallery-selection-archive");
+    assert!(matches!(
+        rt.state.gallery.take_selection_intents().as_slice(),
+        [ente_feature_gallery::selection::SelectionEffect::Archive { .. }]
+    ));
+
+    // Pending: the one in-flight link would swallow another intent, so the bar
+    // disables the mutation actions instead of leaving a dead press target.
+    rt.update(|s, _| {
+        s.gallery_ops = ente_feature_trash::FileOpsState::Pending {
+            attempt: 1,
+            op: ente_feature_trash::machine::PendingOp::SetFileVisibility {
+                files: vec![first],
+                visibility: ente_sync::LibraryVisibility::Archived,
+            },
+            next_attempt: 2,
+        };
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!focusable(&rt, "gallery-selection-archive"), "disabled while pending");
+    assert!(!focusable(&rt, "gallery-selection-trash"), "disabled while pending");
+    assert!(
+        focusable(&rt, "gallery-selection-all"),
+        "non-mutating controls stay usable"
+    );
+    press(&mut rt, "gallery-selection-archive");
+    assert!(
+        rt.state.gallery.take_selection_intents().is_empty(),
+        "a second press is not dispatched"
+    );
+}

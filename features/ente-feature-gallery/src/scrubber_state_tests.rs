@@ -189,8 +189,7 @@ fn month_scan_skipped_when_hidden_and_reused_while_layout_unchanged() {
     let LayoutState::Measured(layout) = &gallery.model.layout else {
         panic!("measured");
     };
-    let version = layout.version;
-    let _ = version;
+    let _ = layout.version;
     gallery
         .scroll
         .sync_months(&gallery.model.items, &gallery.model.layout, 600.0);
@@ -288,6 +287,7 @@ fn non_overflowing_library_mounts_no_scrubber_or_slider() {
                         scrubber: true,
                         back_to_top: false,
                     },
+                    crate::selection::SelectionActions::Ready,
                     Width::Wide,
                 )
             },
