@@ -1,22 +1,31 @@
 //! Rendering for the Hidden section and its password dialog. Data and machines live in
 //! [`crate::screen`]; official citations sit at each site below.
+//!
+//! Official at rev `82415edd`: the overview is the default-hidden album's files plus every
+//! user-hidden album as a card (`AlbumsHeader.tsx:84-149`, `AlbumsSection.tsx:92-116`); the
+//! default-hidden summary is filtered from that list (`reducer.ts:968-972`); a card opens that
+//! album's files (`album-files.ts:41-50`). Unhide opens the selector titled `Unhide to album`
+//! (`translation.json:666`, `SelectedFileOptions.tsx:231-237`); a hidden-mode selection offers it
+//! (`utils/file-actions.ts:132-141`). The gate dialog is the official `SingleInputDialog`
+//! (`AuthenticateUser.tsx:63-86`): `Password` / `Authenticate` (`translation.json:38,889`),
+//! current-password autofill, a 444 pt paper with a 20 pt radius (`SingleInput.styles.ts:5-26`)
+//! and a secure field with an eye toggle (`SingleInputForm.tsx:146-183`).
 
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
-
-/// The overview scroll viewport; only mounted rows are built (`virtual_rows`).
-pub const VIEWPORT_HIDDEN: &str = "hidden-viewport";
 
 use ente_ui::icons;
 use ente_ui::tokens::{Palette, radius, space, type_};
 use rune::{Align, Autofill, Color, El, GrowthSpec, Icon, ScrollSpec, Tx, col, el, icon, row, text, text_input};
 
 use crate::machine::{
-    HiddenAlbum, HiddenContent, HiddenGateState, HiddenItem, HiddenOpsEvent, HiddenOpsState, HiddenPasswordEvent,
-    HiddenPasswordHint, HiddenPasswordShown, HiddenViewEvent, PageState,
+    HiddenGateState, HiddenOpsEvent, HiddenOpsState, HiddenPasswordEvent, HiddenPasswordHint, HiddenPasswordShown,
 };
-use crate::screen::{HiddenScreen, empty_state, tile_row};
+use crate::screen::{HiddenAlbum, HiddenBody, HiddenItem, HiddenScreen, empty_state, tile_row};
+
+/// The overview scroll viewport; only mounted rows are built (`virtual_rows`).
+pub const VIEWPORT_HIDDEN: &str = "hidden-viewport";
 
 static CLOSE: Icon = Icon {
     name: "ente-close",
@@ -61,19 +70,7 @@ pub fn hidden_view<S: 'static>(
                 .gap(12.0)
                 .items_center()
                 .child(text(message).font(type_::SMALL).color(palette.text_muted).truncate())
-                .child(el().grow(1.0))
-                .child(action_button(
-                    "hidden-retry".to_owned(),
-                    "Try again",
-                    false,
-                    false,
-                    palette,
-                    move |s: &mut S| {
-                        if let Some(event) = lens_mut(s).retry_event() {
-                            lens_mut(s).push_view(event);
-                        }
-                    },
-                )),
+                .child(el().grow(1.0)),
         );
     }
     if s.selection.is_empty()
@@ -96,13 +93,13 @@ fn header<S: 'static>(s: &HiddenScreen, p: &Palette, lens_mut: fn(&mut S) -> &mu
     if !s.selection.is_empty() {
         return selection_bar(s, p, lens_mut);
     }
+    if s.quiet_overview() {
+        return el().key("hidden-header-quiet");
+    }
     let palette = *p;
-    let (title, count) = match s.view.content.open_album() {
+    let (title, count) = match s.body.open_album() {
         Some(album) => (album.name.clone(), album.file_count),
-        None => (
-            "Hidden items".to_owned(),
-            s.view.content.page().map_or(0, |page| page.total),
-        ),
+        None => ("Hidden items".to_owned(), s.body.total()),
     };
     let mut bar = row()
         .key("hidden-header")
@@ -112,7 +109,7 @@ fn header<S: 'static>(s: &HiddenScreen, p: &Palette, lens_mut: fn(&mut S) -> &mu
         .pb(8.0)
         .gap(12.0)
         .items_center();
-    if s.view.content.open_album().is_some() {
+    if s.body.open_album().is_some() {
         bar = bar.child(
             el().key("hidden-back")
                 .role("button")
@@ -122,7 +119,7 @@ fn header<S: 'static>(s: &HiddenScreen, p: &Palette, lens_mut: fn(&mut S) -> &mu
                 .radius(radius::BUTTON)
                 .center()
                 .hover_fill(p.fill_faint_hover)
-                .on_press(move |s: &mut S| lens_mut(s).push_view(HiddenViewEvent::BackRequested))
+                .on_press(move |s: &mut S| lens_mut(s).back())
                 .child(icon(&BACK, 20.0).color(palette.text)),
         );
     }
@@ -223,11 +220,11 @@ fn action_button<S: 'static>(
     button
 }
 
-/// The hidden-album cards above the grid (`AlbumsHeader.tsx:84-149`): 162 pt covers in a
-/// horizontal strip with the official 14/20 name and 12/16 count (`AlbumTile.tsx`).
+/// Hidden-album cards (`AlbumsHeader.tsx:84-149`, `AlbumTile.tsx`): 162 pt covers in a horizontal
+/// strip with the official 14/20 name and 12/16 count.
 fn albums_strip<S: 'static>(s: &HiddenScreen, p: &Palette, lens_mut: fn(&mut S) -> &mut HiddenScreen) -> Option<El> {
-    let albums = s.view.content.albums();
-    if albums.is_empty() {
+    let albums = s.body.albums();
+    if s.body.open_album().is_some() || albums.is_empty() {
         return None;
     }
     let palette = *p;
@@ -285,7 +282,7 @@ fn album_card<S: 'static>(
         .w(162.0)
         .gap(8.0)
         .hover_group_pointer()
-        .on_press(move |s: &mut S| lens_mut(s).push_view(HiddenViewEvent::OpenAlbum { id }))
+        .on_press(move |s: &mut S| lens_mut(s).open_album(id))
         .child(cover)
         .child(
             col()
@@ -313,18 +310,13 @@ fn viewport<S: 'static>(
     lens: fn(&S) -> &HiddenScreen,
     lens_mut: fn(&mut S) -> &mut HiddenScreen,
 ) -> El {
-    let loading = match &s.view.content {
-        HiddenContent::Overview { state } => matches!(state, PageState::Loading { .. }),
-        HiddenContent::Album { state, .. } => matches!(state, PageState::Loading { .. }),
-    };
-    let no_data = s.view.content.page().is_none();
     let inner = if !s.measured() {
         el()
-    } else if s.error().is_some() && no_data {
-        col().key("hidden-failed-empty").grow(1.0).min_h(0.0).w_full()
-    } else if loading {
+    } else if s.body.is_loading() {
         skeleton_grid(s, p)
-    } else if s.view.content.items().is_empty() && s.view.content.albums().is_empty() {
+    } else if matches!(s.body, HiddenBody::Failed { .. }) {
+        col().key("hidden-failed-empty").grow(1.0).min_h(0.0).w_full()
+    } else if s.body.items().is_empty() && s.body.albums().is_empty() {
         empty_state(p)
     } else {
         grid(s, p, lens, lens_mut)
@@ -358,17 +350,6 @@ fn grid<S: 'static>(
         )
         .virtual_rows_version(s.rows_version)
         .virtual_overscan(0.35, 0.2)
-        .on_visible_rows(move |s: &mut S, range| {
-            let hidden = lens_mut(s);
-            if let Some(event) = hidden.more_event()
-                && range.end >= hidden.row_count()
-                && hidden.row_count() > 0
-            {
-                hidden.push_view(event);
-                return true;
-            }
-            false
-        })
 }
 
 fn grid_row<S: 'static>(s: &HiddenScreen, p: &Palette, index: usize, lens_mut: fn(&mut S) -> &mut HiddenScreen) -> El {
@@ -378,7 +359,7 @@ fn grid_row<S: 'static>(s: &HiddenScreen, p: &Palette, index: usize, lens_mut: f
         .px(space::GRID_PADDING)
         .gap(4.0)
         .items_start();
-    for item in &s.view.content.items()[s.row_range(index)] {
+    for item in &s.body.items()[s.row_range(index)] {
         lane = lane.child(tile(s, p, item, s.tile(), lens_mut));
     }
     lane
@@ -404,13 +385,7 @@ fn tile<S: 'static>(
         .press_on_return()
         .on_press(move |s: &mut S| {
             let hidden = lens_mut(s);
-            let item = hidden
-                .view
-                .content
-                .items()
-                .iter()
-                .find(|item| item.file.id == id)
-                .cloned();
+            let item = hidden.body.items().iter().find(|item| item.file.id == id).cloned();
             if let Some(item) = item {
                 hidden.toggle_selection(&item);
             }
@@ -651,7 +626,7 @@ fn continue_button<S: 'static>(
 
 /// The password re-authentication dialog (`SingleInputDialog`, `AuthenticateUser.tsx:63-86`).
 fn password_dialog<S: 'static>(s: &HiddenScreen, p: &Palette, lens_mut: fn(&mut S) -> &mut HiddenScreen) -> El {
-    let shown = s.password.shown == HiddenPasswordShown::Shown;
+    let shown = s.password.shown() == HiddenPasswordShown::Shown;
     let input = text_input(&s.password.edit, type_::BODY)
         .key("hidden-password-input")
         .label("Password")
@@ -702,7 +677,7 @@ fn password_dialog<S: 'static>(s: &HiddenScreen, p: &Palette, lens_mut: fn(&mut 
             .child(input)
             .child(toggle),
     );
-    if let Some(hint) = match s.password.hint {
+    if let Some(hint) = match s.password.hint() {
         HiddenPasswordHint::None => None,
         HiddenPasswordHint::Required => Some("Required"),
         HiddenPasswordHint::Incorrect => Some("Incorrect password"),

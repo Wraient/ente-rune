@@ -1,11 +1,7 @@
 //! The timeline inside the content card: a bounded scroll viewport around `virtual_rows`, so only
-//! mounted rows are built, and tiles bound to their pixel handles once.
-//!
-//! Row anatomy follows web/apps/photos/src/components/FileList.tsx `FileListRow`: inline padding,
-//! 4 pt column gap, date groups joined by a 44 pt column, date headers 48 pt high in muted text.
-//! Empty Home: ente 82415ed, web/apps/photos/src/components/gallery/sections/albums/
-//! GalleryEmptyState.tsx:43-164,248-258; GalleryLoadingSkeleton.tsx:10-83.
-//! Strings: web/packages/base/locales/en-US/translation.json:53,117-118,211.
+//! mounted rows are built, and tiles bound to their pixel handles once. Row anatomy follows
+//! `FileList.tsx` `FileListRow`; empty Home follows `GalleryEmptyState.tsx` and
+//! `GalleryLoadingSkeleton.tsx` at ente 82415ed (strings in `translation.json`).
 
 use std::borrow::Cow;
 
@@ -233,18 +229,9 @@ fn list<S: 'static>(g: &Gallery, p: &Palette, lens: fn(&S) -> &Gallery, lens_mut
     viewport.child(rows)
 }
 
-/// The loaded library is empty: the official welcome card over a dimmed skeleton.
-/// GalleryEmptyState.tsx at ente 82415ed, shown when the active collection is `all` with zero
-/// files and `isFirstLoad` is false (AlbumsSection.tsx:344-351). Our broader loading/error
-/// policy intentionally differs (docs/parity/ledger.md). The artwork overlaps the
-/// card's top (`top: -96`, 300 wide from `sm` up; `-80`, 256 wide below 600); the card is at
-/// most 600 wide, 538 tall with radius 42 (`xs`: 478, 30), centred with `mt` 88 (`xs`: 72).
-/// The official `translateY(-28px)` optical shift is a Rune offset. The title centres "Welcome to" with the
-/// wordmark logo inline (Outfit 700, 36/28, logo 24 tall; `xs`: 28/22, logo 19), then
-/// `gallery_empty_state_subtitle` (Inter 600, 20/20; `xs`: 16/18). The live "memories
-/// secured" count is omitted: it needs the service's production-wide files count.
-/// The duck (AlbumEmptyState.tsx) is not this screen: FileList.tsx:373-385 only shows it for
-/// an empty album or file list, which this client has no UI for yet.
+/// The empty library: the official welcome card over a dimmed skeleton (`GalleryEmptyState.tsx`
+/// at ente 82415ed; AlbumsSection.tsx:344-351); our broader loading/error policy differs
+/// (docs/parity/ledger.md). The duck (`AlbumEmptyState.tsx`) belongs to empty albums, not this screen.
 fn welcome(p: &Palette, width: Width) -> El {
     let narrow = width == Width::Narrow;
     let (card_h, card_r, card_pt, card_mt, art_w, art_top, title, subtitle, pad_x) = if narrow {
@@ -646,8 +633,10 @@ static CLOSE: Icon = Icon {
     body: r#"<path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z" fill="currentColor"/>"#,
 };
 
-/// The selection action bar (`SelectedFileOptions.tsx:373-440`): close, count, All, Archive,
-/// Hide and Move to trash; mutations disable while `actions` is `Pending` (one in-flight slot).
+/// The selection action bar (`SelectedFileOptions.tsx:373-440`): close, count
+/// (`selected_count`/`selected_and_yours_count`, translation.json:223-224), All, Archive and
+/// Move to trash. Archive acts at once upstream; trash confirms in the file-ops machine (T4).
+/// Mutation actions disable while `actions` is `Pending` (one in-flight slot).
 fn selection_bar<S: 'static>(
     g: &Gallery,
     p: &Palette,
@@ -664,84 +653,95 @@ fn selection_bar<S: 'static>(
     };
     let all = state.all_selected(&g.model.items);
     let pending = actions == SelectionActions::Pending;
-    let mut inner = row()
+    row()
         .key("gallery-selection-bar")
         .role("toolbar")
         .label("Selection actions")
         .w_full()
         .px(space::GRID_PADDING)
         .py(6.0)
-        .h(44.0)
-        .px(8.0)
-        .gap(8.0)
-        .items_center()
-        .radius(radius::BUTTON)
-        .fill(p.paper2)
         .child(
-            el().key("gallery-selection-close")
-                .role("button")
-                .label("Close")
-                .focusable(true)
-                .size(32.0, 32.0)
+            row()
+                .w_full()
+                .h(44.0)
+                .px(8.0)
+                .gap(8.0)
+                .items_center()
                 .radius(radius::BUTTON)
-                .center()
-                .hover_fill(p.fill_faint_hover)
-                .on_press(move |s: &mut S| {
-                    lens_mut(s).selection_event(SelectionEvent::ClearRequested);
-                })
-                .child(icon(&CLOSE, 18.0).color(p.text)),
+                .fill(p.paper2)
+                .child(
+                    el().key("gallery-selection-close")
+                        .role("button")
+                        .label("Close")
+                        .focusable(true)
+                        .size(32.0, 32.0)
+                        .radius(radius::BUTTON)
+                        .center()
+                        .hover_fill(p.fill_faint_hover)
+                        .on_press(move |s: &mut S| {
+                            lens_mut(s).selection_event(SelectionEvent::ClearRequested);
+                        })
+                        .child(icon(&CLOSE, 18.0).color(p.text)),
+                )
+                .child(
+                    text(label)
+                        .key("gallery-selection-count")
+                        .font(type_::SMALL)
+                        .color(p.text)
+                        .truncate(),
+                )
+                .child(bar_button(
+                    p,
+                    "gallery-selection-all",
+                    if all { "Deselect all" } else { "Select all" },
+                    p.text,
+                    false,
+                    lens_mut,
+                    move |g: &mut Gallery| {
+                        if all {
+                            g.selection_event(SelectionEvent::ClearRequested);
+                        } else {
+                            g.selection_event(SelectionEvent::SelectAll);
+                        }
+                    },
+                ))
+                .child(el().grow(1.0).min_w(0.0))
+                .child(bar_button(
+                    p,
+                    "gallery-selection-archive",
+                    "Archive",
+                    if pending { p.text_faint } else { p.text },
+                    pending,
+                    lens_mut,
+                    |g: &mut Gallery| {
+                        g.selection_event(SelectionEvent::ActionArchive);
+                    },
+                ))
+                // Hide sits between Archive and Move to trash in every non-hidden bar
+                // (`utils/file-actions.ts:87,99,165,179`); the shell routes its intent.
+                .child(bar_button(
+                    p,
+                    "gallery-selection-hide",
+                    "Hide",
+                    if pending { p.text_faint } else { p.text },
+                    pending,
+                    lens_mut,
+                    |g: &mut Gallery| {
+                        g.selection_event(SelectionEvent::ActionHide);
+                    },
+                ))
+                .child(bar_button(
+                    p,
+                    "gallery-selection-trash",
+                    "Move to trash",
+                    if pending { p.text_faint } else { p.danger },
+                    pending,
+                    lens_mut,
+                    |g: &mut Gallery| {
+                        g.selection_event(SelectionEvent::ActionMoveToTrash);
+                    },
+                )),
         )
-        .child(
-            text(label)
-                .key("gallery-selection-count")
-                .font(type_::SMALL)
-                .color(p.text)
-                .truncate(),
-        )
-        .child(bar_button(
-            p,
-            "gallery-selection-all",
-            if all { "Deselect all" } else { "Select all" },
-            p.text,
-            false,
-            lens_mut,
-            move |g: &mut Gallery| {
-                if all {
-                    g.selection_event(SelectionEvent::ClearRequested);
-                } else {
-                    g.selection_event(SelectionEvent::SelectAll);
-                }
-            },
-        ))
-        .child(el().grow(1.0).min_w(0.0));
-    for (key, label, color, event) in [
-        (
-            "gallery-selection-archive",
-            "Archive",
-            p.text,
-            SelectionEvent::ActionArchive,
-        ),
-        ("gallery-selection-hide", "Hide", p.text, SelectionEvent::ActionHide),
-        (
-            "gallery-selection-trash",
-            "Move to trash",
-            p.danger,
-            SelectionEvent::ActionMoveToTrash,
-        ),
-    ] {
-        inner = inner.child(bar_button(
-            p,
-            key,
-            label,
-            if pending { p.text_faint } else { color },
-            pending,
-            lens_mut,
-            move |g: &mut Gallery| {
-                let _ = g.selection_event(event.clone());
-            },
-        ));
-    }
-    inner
 }
 
 /// One text action in the selection bar. A disabled action drops its press handler

@@ -1,21 +1,116 @@
-//! The Hidden section model: the view machine plus hidden ops, gate and password dialog state,
-//! selection, the thumbnail budget and layout cache. Drawing lives in [`crate::view`].
+//! The Hidden section model: what the shell last loaded, the selection, the ops/gate/password
+//! machines' dialogs, and the bounded thumbnail cache. Paging and queries are the shell's
+//! (`apps/desktop/src/hidden_link.rs` in H3); this crate draws the answered body.
+//!
+//! Official at rev `82415edd`: the overview is the default-hidden album's files plus every
+//! user-hidden album as a card (`AlbumsSection.tsx:92-116`, `AlbumsHeader.tsx:84-149`); the
+//! default-hidden summary is filtered from that list (`reducer.ts:968-972`); opening an album
+//! lists its files (`album-files.ts:41-50`).
 
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
+use ente_store::File as StoreFile;
+use ente_sync::{AlbumSummary, CollectionKind};
 use ente_ui::icons;
 use ente_ui::tokens::{Palette, space, type_};
 use rune::{El, Pixels, col, el, icon, text};
 
 use crate::machine::{
-    HiddenContent, HiddenGateEffect, HiddenGateEvent, HiddenGateState, HiddenItem, HiddenOpsEffect, HiddenOpsEvent,
-    HiddenOpsState, HiddenPasswordEffect, HiddenPasswordEvent, HiddenPasswordState, HiddenViewEffect, HiddenViewEvent,
-    HiddenViewState, PageState, SelectionFile,
+    HiddenGateEffect, HiddenGateEvent, HiddenGateState, HiddenOpsEffect, HiddenOpsEvent, HiddenOpsState,
+    HiddenPasswordEffect, HiddenPasswordEvent, SelectionFile,
 };
-use crate::step::{step_hidden_gate, step_hidden_ops, step_hidden_password, step_hidden_view};
+use crate::step::{step_hidden_gate, step_hidden_ops, step_hidden_password};
+
+/// One hidden file with the membership it was selected through (official `file.collectionID`,
+/// `collection.ts:1326-1346`): Unhide moves exactly that membership.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HiddenItem {
+    pub file: StoreFile,
+    pub collection_id: i64,
+}
+
+/// One user-hidden album card. The default-hidden album is not a card (`reducer.ts:968-972`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HiddenAlbum {
+    pub id: i64,
+    pub name: String,
+    pub file_count: u64,
+    pub cover: Option<i64>,
+    pub owner_id: i64,
+}
+
+/// The card list from `Query::Albums { Hidden }` rows: default-hidden (`CollectionKind::Hidden`)
+/// is dropped, exactly as the official `hideFromCollectionBar` summary is.
+pub fn hidden_albums(rows: &[AlbumSummary]) -> Vec<HiddenAlbum> {
+    rows.iter()
+        .filter(|summary| summary.kind != CollectionKind::Hidden)
+        .map(|summary| HiddenAlbum {
+            id: summary.id,
+            name: summary.name.clone(),
+            file_count: summary.file_count,
+            cover: summary.cover,
+            owner_id: summary.owner_id,
+        })
+        .collect()
+}
+
+/// What the section shows; the shell fills it from `Query::Hidden`, `Query::Albums { Hidden }`
+/// and `AlbumFiles` answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HiddenBody {
+    Loading,
+    Overview {
+        items: Vec<HiddenItem>,
+        total: u64,
+        albums: Vec<HiddenAlbum>,
+    },
+    Album {
+        album: HiddenAlbum,
+        items: Vec<HiddenItem>,
+    },
+    Failed {
+        message: &'static str,
+    },
+}
+
+impl HiddenBody {
+    pub fn items(&self) -> &[HiddenItem] {
+        match self {
+            Self::Loading | Self::Failed { .. } => &[],
+            Self::Overview { items, .. } | Self::Album { items, .. } => items,
+        }
+    }
+
+    pub fn albums(&self) -> &[HiddenAlbum] {
+        match self {
+            Self::Overview { albums, .. } => albums,
+            Self::Loading | Self::Album { .. } | Self::Failed { .. } => &[],
+        }
+    }
+
+    pub fn open_album(&self) -> Option<&HiddenAlbum> {
+        match self {
+            Self::Album { album, .. } => Some(album),
+            Self::Loading | Self::Overview { .. } | Self::Failed { .. } => None,
+        }
+    }
+
+    pub fn total(&self) -> u64 {
+        match self {
+            Self::Loading | Self::Failed { .. } => 0,
+            Self::Overview { total, .. } => *total,
+            Self::Album { items, .. } => items.len() as u64,
+        }
+    }
+
+    /// True when a continuation is unknown to this crate: the shell owns paging.
+    pub fn is_loading(&self) -> bool {
+        matches!(self, Self::Loading)
+    }
+}
 
 /// One destination offered by the Unhide selector (`CollectionSelector.tsx:124-139` lists every
 /// album a move is allowed into).
@@ -25,12 +120,20 @@ pub struct Destination {
     pub name: String,
 }
 
-/// The whole section: view machine, hidden ops, gate and dialog, selection and outboxes.
+/// A navigation the view requests from the host: open one hidden album's file list, or return to
+/// the overview. Data still enters through [`HiddenScreen::set_body`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HiddenNavEffect {
+    OpenAlbum { id: i64 },
+    Back,
+}
+
+/// The whole section: body, hidden ops, gate and dialog, selection, navigation and thumbnails.
 pub struct HiddenScreen {
-    pub view: HiddenViewState,
+    pub body: HiddenBody,
     pub ops: HiddenOpsState,
     pub gate: HiddenGateState,
-    pub password: HiddenPasswordState,
+    pub password: crate::machine::HiddenPasswordState,
     pub selection: Vec<SelectionFile>,
     pub user_id: i64,
     pub destinations: Vec<Destination>,
@@ -38,18 +141,18 @@ pub struct HiddenScreen {
     grid_width: f32,
     pub(crate) rows_version: u64,
     rows_print: (usize, usize),
-    pub outbox_view: Vec<HiddenViewEffect>,
     pub outbox_ops: Vec<HiddenOpsEffect>,
     pub outbox_password: Vec<HiddenPasswordEffect>,
+    pub outbox_nav: Vec<HiddenNavEffect>,
 }
 
 impl HiddenScreen {
     pub fn new(user_id: i64) -> Self {
         Self {
-            view: HiddenViewState::default(),
+            body: HiddenBody::Loading,
             ops: HiddenOpsState::default(),
             gate: HiddenGateState::default(),
-            password: HiddenPasswordState::default(),
+            password: Default::default(),
             selection: Vec::new(),
             user_id,
             destinations: Vec::new(),
@@ -57,35 +160,32 @@ impl HiddenScreen {
             grid_width: 0.0,
             rows_version: 0,
             rows_print: (0, 0),
-            outbox_view: Vec::new(),
             outbox_ops: Vec::new(),
             outbox_password: Vec::new(),
+            outbox_nav: Vec::new(),
         }
     }
 
-    /// Drives the view step; opening/closing an album drops a selection that belonged to the
-    /// previous list (official navigation resets it).
-    pub fn update_view(&mut self, event: HiddenViewEvent) -> Vec<HiddenViewEffect> {
-        let leaves = matches!(
-            event,
-            HiddenViewEvent::OpenAlbum { .. } | HiddenViewEvent::BackRequested
-        );
-        let fx = step_hidden_view(&mut self.view, event);
-        if leaves {
-            self.selection.clear();
-        }
-        let print = (self.view.content.items().len(), self.columns());
+    /// Replace the shown body. Selection survives only for memberships still listed, so a
+    /// refresh of the same list keeps it and switching to another album drops it.
+    pub fn set_body(&mut self, body: HiddenBody) {
+        let live: Vec<SelectionFile> = body
+            .items()
+            .iter()
+            .map(|item| SelectionFile {
+                id: item.file.id,
+                owner_id: item.file.owner_id,
+                collection_id: item.collection_id,
+            })
+            .collect();
+        self.selection.retain(|file| live.contains(file));
+        let print = (body.items().len(), self.columns());
         if print != self.rows_print {
             self.rows_print = print;
             self.rows_version += 1;
         }
+        self.body = body;
         self.prune_thumbs();
-        fx
-    }
-
-    pub fn push_view(&mut self, event: HiddenViewEvent) {
-        let fx = self.update_view(event);
-        self.outbox_view.extend(fx);
     }
 
     /// Drives the real hidden-ops step; a success back to `Idle` clears the selection.
@@ -157,6 +257,14 @@ impl HiddenScreen {
         }
     }
 
+    pub fn open_album(&mut self, id: i64) {
+        self.outbox_nav.push(HiddenNavEffect::OpenAlbum { id });
+    }
+
+    pub fn back(&mut self) {
+        self.outbox_nav.push(HiddenNavEffect::Back);
+    }
+
     pub fn toggle_selection(&mut self, item: &HiddenItem) {
         if let Some(at) = self.selection.iter().position(|f| f.id == item.file.id) {
             self.selection.remove(at);
@@ -182,40 +290,23 @@ impl HiddenScreen {
     }
 
     pub fn error(&self) -> Option<&'static str> {
-        match &self.view.content {
-            HiddenContent::Overview { state }
-                if matches!(state, PageState::FailedFirst | PageState::FailedMore { .. }) =>
-            {
-                Some("Couldn't load Hidden.")
-            }
-            HiddenContent::Album { state, .. }
-                if matches!(state, PageState::FailedFirst | PageState::FailedMore { .. }) =>
-            {
-                Some("Couldn't load this album.")
-            }
-            _ => None,
+        match &self.body {
+            HiddenBody::Failed { message } => Some(message),
+            HiddenBody::Loading | HiddenBody::Overview { .. } | HiddenBody::Album { .. } => None,
         }
     }
 
-    pub fn retry_event(&self) -> Option<HiddenViewEvent> {
-        self.error().map(|_| HiddenViewEvent::RetryRequested)
-    }
-
-    /// Infinite scroll: the continuation for whichever list is showing.
-    pub fn more_event(&self) -> Option<HiddenViewEvent> {
-        let continuation = self.view.content.page().is_some_and(|page| page.next_offset.is_some());
-        if !continuation {
-            return None;
-        }
-        match &self.view.content {
-            HiddenContent::Overview { state } if matches!(state, PageState::Ready { .. }) => {
-                Some(HiddenViewEvent::LoadMoreRequested)
-            }
-            HiddenContent::Album { state, .. } if matches!(state, PageState::Ready { .. }) => {
-                Some(HiddenViewEvent::AlbumLoadMoreRequested)
-            }
-            _ => None,
-        }
+    /// With albums but no files the official section shows only the `Hidden` group
+    /// (`AlbumContentHeader.tsx:100-126`: no items header while `hasAlbums && !hasFiles`).
+    pub fn quiet_overview(&self) -> bool {
+        matches!(
+            &self.body,
+            HiddenBody::Overview {
+                items,
+                albums,
+                ..
+            } if items.is_empty() && !albums.is_empty()
+        )
     }
 
     pub fn resized(&mut self, width: f32) -> bool {
@@ -241,19 +332,18 @@ impl HiddenScreen {
     }
 
     pub fn row_count(&self) -> usize {
-        self.view.content.items().len().div_ceil(self.columns())
+        self.body.items().len().div_ceil(self.columns())
     }
 
-    pub(crate) fn row_range(&self, index: usize) -> Range<usize> {
+    pub fn row_range(&self, index: usize) -> Range<usize> {
         let columns = self.columns();
         let start = index * columns;
-        start..(start + columns).min(self.view.content.items().len())
+        start..(start + columns).min(self.body.items().len())
     }
 
-    pub(crate) fn row_key(&self, index: usize) -> String {
+    pub fn row_key(&self, index: usize) -> String {
         let range = self.row_range(index);
-        self.view
-            .content
+        self.body
             .items()
             .get(range.start)
             .map_or_else(|| format!("row-{index}"), |item| format!("row-{}", item.file.id))
@@ -263,13 +353,13 @@ impl HiddenScreen {
         self.thumbs.insert(id, pixels);
     }
 
-    pub(crate) fn thumb(&self, id: i64) -> Option<&Pixels> {
+    pub fn thumb(&self, id: i64) -> Option<&Pixels> {
         self.thumbs.get(id)
     }
 
     pub fn prune_thumbs(&mut self) {
-        let mut live: HashSet<i64> = self.view.content.items().iter().map(|item| item.file.id).collect();
-        live.extend(self.view.content.albums().iter().filter_map(|album| album.cover));
+        let mut live: HashSet<i64> = self.body.items().iter().map(|item| item.file.id).collect();
+        live.extend(self.body.albums().iter().filter_map(|album| album.cover));
         self.thumbs.prune(&live);
     }
 }
@@ -282,7 +372,7 @@ fn columns_for(width: f32) -> usize {
     (fittable.floor().max(0.0) as usize).max(4)
 }
 
-fn tile_for(width: f32, columns: usize) -> f32 {
+pub(crate) fn tile_for(width: f32, columns: usize) -> f32 {
     let columns = columns.max(1) as f32;
     ((width.max(0.0) - 2.0 * space::GRID_PADDING - (columns - 1.0) * 4.0) / columns).max(1.0)
 }

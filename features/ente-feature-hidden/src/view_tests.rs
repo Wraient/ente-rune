@@ -1,24 +1,20 @@
-//! Hidden view behaviour: the real [`crate::view`] steps over small fixture pages.
-//! These pin user-visible outcomes (filtering, paging, selection membership, secure submit),
-//! not builder wiring.
+//! Hidden view behaviour over the screen model: filtering, navigation intents, selection
+//! membership and the secure password submit. These pin user-visible outcomes, not builder
+//! wiring; paging lives in the shell (H3).
 
 #![forbid(unsafe_code)]
 
 use ente_store::File as StoreFile;
 use ente_sync::{AlbumSort, AlbumSummary, CollectionKind, MutateReply, Share, SourcedFile};
 
-use crate::fixture::{self, USER_ID};
+use crate::fixture::{self, ALBUM_TRAVEL, DEFAULT_HIDDEN, USER_ID};
 use crate::machine::{
-    HiddenContent, HiddenGateEffect, HiddenGateEvent, HiddenGateState, HiddenItem, HiddenOpsEffect, HiddenOpsEvent,
-    HiddenOpsState, HiddenPasswordEvent, HiddenPasswordHint, HiddenPasswordState, HiddenViewEffect, HiddenViewEvent,
-    PageState,
+    HiddenGateEffect, HiddenGateEvent, HiddenGateState, HiddenOpsEffect, HiddenOpsEvent, HiddenOpsState,
+    HiddenPasswordEvent, HiddenPasswordHint, HiddenPasswordShown, SelectionFile,
 };
-use crate::screen::HiddenScreen;
-use crate::step::{step_hidden_password, step_hidden_view};
-use crate::view::hidden_view;
+use crate::screen::{HiddenAlbum, HiddenBody, HiddenItem, HiddenNavEffect, HiddenScreen, hidden_albums};
 
-const DEFAULT_HIDDEN: i64 = 2;
-const ALBUM: i64 = 31;
+const ALBUM_FAMILY: i64 = 32;
 
 fn item(id: i64, collection_id: i64) -> HiddenItem {
     HiddenItem {
@@ -55,264 +51,119 @@ fn summary(id: i64, kind: CollectionKind, name: &str) -> AlbumSummary {
     }
 }
 
-fn albums() -> Vec<AlbumSummary> {
-    vec![
-        summary(DEFAULT_HIDDEN, CollectionKind::Hidden, "Hidden"),
-        summary(ALBUM, CollectionKind::Album, "Travel"),
-        summary(32, CollectionKind::Album, "Family"),
-    ]
+fn album(id: i64, name: &str) -> HiddenAlbum {
+    HiddenAlbum {
+        id,
+        name: name.into(),
+        file_count: 2,
+        cover: None,
+        owner_id: USER_ID,
+    }
 }
 
-fn load_event(attempt: u64) -> HiddenViewEvent {
-    HiddenViewEvent::Loaded {
-        attempt,
-        albums: albums(),
+fn overview() -> HiddenBody {
+    HiddenBody::Overview {
         items: vec![item(1, DEFAULT_HIDDEN), item(2, DEFAULT_HIDDEN)],
         total: 2,
-        next_offset: None,
+        albums: vec![album(ALBUM_TRAVEL, "Travel"), album(ALBUM_FAMILY, "Family")],
     }
 }
 
 fn ready() -> HiddenScreen {
     let mut screen = HiddenScreen::new(USER_ID);
     screen.resized(1170.0);
-    let fx = screen.update_view(HiddenViewEvent::LoadRequested);
-    let attempt = match fx.as_slice() {
-        [HiddenViewEffect::LoadHiddenPage { attempt, offset: 0 }] => *attempt,
-        other => panic!("expected one overview load, got {other:?}"),
-    };
-    screen.update_view(load_event(attempt));
+    screen.set_body(overview());
     screen
 }
 
-fn attempt_of(fx: &[HiddenViewEffect]) -> u64 {
-    match fx {
-        [HiddenViewEffect::LoadHiddenPage { attempt, .. }] | [HiddenViewEffect::LoadAlbumPage { attempt, .. }] => {
-            *attempt
-        }
-        other => panic!("expected one load effect, got {other:?}"),
+fn selector_of(screen: &HiddenScreen) -> u64 {
+    match screen.ops {
+        HiddenOpsState::ChoosingDestination { selector, .. } => selector,
+        _ => panic!("expected the destination selector"),
     }
 }
 
 #[test]
-fn overview_load_filters_the_default_hidden_summary_from_the_cards() {
+fn hidden_album_rows_filter_the_default_hidden_summary() {
+    let rows = [
+        summary(DEFAULT_HIDDEN, CollectionKind::Hidden, "Hidden"),
+        summary(ALBUM_TRAVEL, CollectionKind::Album, "Travel"),
+        summary(33, CollectionKind::Folder, "Folder"),
+        summary(34, CollectionKind::Album, "Archived"),
+    ];
+    let cards = hidden_albums(&rows);
+    assert_eq!(cards.len(), 3);
+    assert!(cards.iter().all(|album| album.id != DEFAULT_HIDDEN));
+    assert_eq!(cards[0].name, "Travel");
+}
+
+#[test]
+fn the_body_exposes_the_list_that_is_showing() {
     let screen = ready();
-    let HiddenContent::Overview { state } = &screen.view.content else {
-        panic!("expected the overview");
-    };
-    let PageState::Ready { data } = state else {
-        panic!("expected a ready overview");
-    };
-    assert_eq!(data.page.items.len(), 2);
-    assert_eq!(data.albums.len(), 2, "CollectionKind::Hidden is not a card");
-    assert!(data.albums.iter().all(|album| album.id != DEFAULT_HIDDEN));
-    assert_eq!(data.albums[0].name, "Travel");
-    assert_eq!(screen.view.content.albums().len(), 2);
+    assert_eq!(screen.body.items().len(), 2);
+    assert_eq!(screen.body.albums().len(), 2);
+    assert_eq!(screen.body.total(), 2);
+    assert_eq!(screen.body.open_album(), None);
+
+    let mut screen = screen;
+    screen.set_body(HiddenBody::Album {
+        album: album(ALBUM_TRAVEL, "Travel"),
+        items: vec![item(7, ALBUM_TRAVEL), item(8, ALBUM_TRAVEL)],
+    });
+    assert_eq!(screen.body.open_album().map(|album| album.id), Some(ALBUM_TRAVEL));
+    assert_eq!(screen.body.items().len(), 2);
+    assert!(screen.body.albums().is_empty());
+    assert_eq!(screen.body.total(), 2);
 }
 
 #[test]
-fn stale_and_foreign_page_answers_change_nothing() {
+fn a_body_refresh_keeps_listed_memberships_and_drops_the_rest() {
     let mut screen = ready();
-    let before = screen.view.clone();
-    screen.update_view(HiddenViewEvent::Loaded {
-        attempt: 99,
-        albums: vec![summary(77, CollectionKind::Album, "Stale")],
-        items: vec![item(9, DEFAULT_HIDDEN)],
-        total: 1,
-        next_offset: None,
+    screen.toggle_selection(&item(1, DEFAULT_HIDDEN));
+    screen.set_body(HiddenBody::Overview {
+        items: vec![item(1, DEFAULT_HIDDEN), item(3, DEFAULT_HIDDEN)],
+        total: 3,
+        albums: Vec::new(),
     });
-    assert_eq!(screen.view, before);
-    screen.update_view(HiddenViewEvent::Failed { attempt: 99 });
-    assert_eq!(screen.view, before);
-}
-
-#[test]
-fn load_more_requests_the_continuation_with_a_fresh_attempt() {
-    let mut screen = ready();
-    let fx = screen.update_view(HiddenViewEvent::LoadMoreRequested);
-    assert!(fx.is_empty(), "no continuation is stored on the ready page");
-    let HiddenContent::Overview { state } = &screen.view.content else {
-        panic!("expected the overview");
-    };
-    assert!(matches!(state, PageState::Ready { .. }));
-
-    // Re-load with a continuation and scroll to the end.
-    let fx = screen.update_view(HiddenViewEvent::LoadRequested);
-    let attempt = attempt_of(&fx);
-    screen.update_view(HiddenViewEvent::Loaded {
-        attempt,
-        albums: albums(),
-        items: vec![item(1, DEFAULT_HIDDEN)],
-        total: 30,
-        next_offset: Some(1),
-    });
-    let fx = screen.update_view(HiddenViewEvent::LoadMoreRequested);
-    let (attempt, offset) = match fx.as_slice() {
-        [HiddenViewEffect::LoadHiddenPage { attempt, offset }] => (*attempt, *offset),
-        other => panic!("expected one continuation load, got {other:?}"),
-    };
-    assert_eq!(offset, 1);
-    assert!(matches!(
-        screen.view.content,
-        HiddenContent::Overview {
-            state: PageState::LoadingMore { .. }
-        }
-    ));
-    // The continuation appends to the shown page once its answer lands.
-    screen.update_view(HiddenViewEvent::Loaded {
-        attempt,
-        albums: albums(),
-        items: vec![item(1, DEFAULT_HIDDEN), item(2, DEFAULT_HIDDEN)],
-        total: 30,
-        next_offset: Some(2),
-    });
-    let HiddenContent::Overview {
-        state: PageState::Ready { data },
-    } = &screen.view.content
-    else {
-        panic!("expected the merged ready page");
-    };
-    assert_eq!(data.page.items.len(), 2);
-    assert_eq!(data.page.next_offset, Some(2));
-}
-
-#[test]
-fn a_failed_continuation_keeps_the_loaded_grid_and_retries_it() {
-    let mut screen = ready();
-    let fx = screen.update_view(HiddenViewEvent::LoadRequested);
-    let attempt = attempt_of(&fx);
-    screen.update_view(HiddenViewEvent::Loaded {
-        attempt,
-        albums: albums(),
-        items: vec![item(1, DEFAULT_HIDDEN)],
-        total: 30,
-        next_offset: Some(1),
-    });
-    let fx = screen.update_view(HiddenViewEvent::LoadMoreRequested);
-    let attempt = attempt_of(&fx);
-    screen.update_view(HiddenViewEvent::Failed { attempt });
-    assert!(matches!(
-        screen.view.content,
-        HiddenContent::Overview {
-            state: PageState::FailedMore { .. }
-        }
-    ));
-    assert_eq!(screen.view.content.items().len(), 1, "shown grid survives");
-    let fx = screen.update_view(HiddenViewEvent::RetryRequested);
     assert_eq!(
-        fx,
-        vec![HiddenViewEffect::LoadHiddenPage {
-            attempt: attempt + 1,
-            offset: 1
+        screen.selection,
+        vec![SelectionFile {
+            id: 1,
+            owner_id: USER_ID,
+            collection_id: DEFAULT_HIDDEN
         }]
     );
+    screen.set_body(HiddenBody::Album {
+        album: album(ALBUM_TRAVEL, "Travel"),
+        items: vec![item(7, ALBUM_TRAVEL)],
+    });
+    assert!(screen.selection.is_empty(), "another list drops the selection");
 }
 
 #[test]
-fn opening_an_album_loads_album_files_and_back_restores_the_overview() {
+fn album_cards_and_back_request_host_navigation() {
     let mut screen = ready();
-    let fx = screen.update_view(HiddenViewEvent::OpenAlbum { id: ALBUM });
-    let (attempt, collection, offset) = match fx.as_slice() {
-        [
-            HiddenViewEffect::LoadAlbumPage {
-                attempt,
-                collection,
-                offset,
-            },
-        ] => (*attempt, *collection, *offset),
-        other => panic!("expected one album-files load, got {other:?}"),
-    };
-    assert_eq!((collection, offset), (ALBUM, 0));
-    assert_eq!(screen.view.content.open_album().map(|album| album.id), Some(ALBUM));
-    assert!(matches!(
-        screen.view.content,
-        HiddenContent::Album {
-            state: PageState::Loading { .. },
-            ..
-        }
-    ));
-    screen.update_view(HiddenViewEvent::AlbumLoaded {
-        attempt,
-        items: vec![item(7, ALBUM), item(8, ALBUM)],
-        total: 2,
-        next_offset: None,
-    });
-    assert_eq!(screen.view.content.items().len(), 2);
-    assert!(
-        screen
-            .view
-            .content
-            .items()
-            .iter()
-            .all(|item| item.collection_id == ALBUM)
+    screen.open_album(ALBUM_TRAVEL);
+    screen.back();
+    assert_eq!(
+        screen.outbox_nav,
+        vec![HiddenNavEffect::OpenAlbum { id: ALBUM_TRAVEL }, HiddenNavEffect::Back]
     );
-
-    screen.update_view(HiddenViewEvent::BackRequested);
-    assert_eq!(screen.view.content.open_album(), None);
-    assert_eq!(screen.view.content.items().len(), 2, "overview restored");
-    assert_eq!(screen.view.content.albums().len(), 2);
-}
-
-#[test]
-fn opening_a_missing_or_stale_card_does_nothing() {
-    let mut screen = ready();
-    let before = screen.view.clone();
-    let fx = screen.update_view(HiddenViewEvent::OpenAlbum { id: 404 });
-    assert!(fx.is_empty());
-    assert_eq!(screen.view, before);
-    let fx = screen.update_view(HiddenViewEvent::OpenAlbum { id: DEFAULT_HIDDEN });
-    assert!(fx.is_empty(), "the default-hidden summary is not a card");
-    assert_eq!(screen.view, before);
-}
-
-#[test]
-fn album_load_more_queries_the_open_album() {
-    let mut screen = ready();
-    let fx = screen.update_view(HiddenViewEvent::OpenAlbum { id: ALBUM });
-    let attempt = attempt_of(&fx);
-    screen.update_view(HiddenViewEvent::AlbumLoaded {
-        attempt,
-        items: vec![item(7, ALBUM)],
-        total: 20,
-        next_offset: Some(1),
-    });
-    let fx = screen.update_view(HiddenViewEvent::AlbumLoadMoreRequested);
-    let (attempt, offset) = match fx.as_slice() {
-        [
-            HiddenViewEffect::LoadAlbumPage {
-                attempt,
-                collection: ALBUM,
-                offset,
-            },
-        ] => (*attempt, *offset),
-        other => panic!("expected one album continuation, got {other:?}"),
-    };
-    assert_eq!(offset, 1);
-    screen.update_view(HiddenViewEvent::AlbumLoaded {
-        attempt,
-        items: vec![item(7, ALBUM), item(8, ALBUM)],
-        total: 20,
-        next_offset: None,
-    });
-    assert_eq!(screen.view.content.items().len(), 2);
+    assert_eq!(fixture::nav_name(HiddenNavEffect::Back), "back");
 }
 
 #[test]
 fn unhide_carries_each_selected_membership_and_opens_the_selector() {
     let mut screen = ready();
-    let selected = item(1, DEFAULT_HIDDEN);
-    screen.toggle_selection(&selected);
+    screen.toggle_selection(&item(1, DEFAULT_HIDDEN));
     screen.request_unhide();
     assert!(matches!(screen.ops, HiddenOpsState::ChoosingDestination { .. }));
-    let selector = match screen.ops {
-        HiddenOpsState::ChoosingDestination { selector, .. } => selector,
-        _ => panic!("expected the selector"),
-    };
+    let selector = selector_of(&screen);
     // A cancelled selector cannot deliver into this one.
     screen.choose_destination(selector + 1, 21);
     assert!(screen.outbox_ops.is_empty());
     screen.choose_destination(selector, 22);
-    let effect = match screen.outbox_ops.as_slice() {
+    let (attempt, collection, files) = match screen.outbox_ops.as_slice() {
         [
             HiddenOpsEffect::UnhideFiles {
                 attempt,
@@ -322,9 +173,9 @@ fn unhide_carries_each_selected_membership_and_opens_the_selector() {
         ] => (*attempt, *collection, files.clone()),
         other => panic!("expected one unhide effect, got {other:?}"),
     };
-    assert_eq!(effect.1, 22);
+    assert_eq!(collection, 22);
     assert_eq!(
-        effect.2,
+        files,
         vec![SourcedFile {
             id: 1,
             collection: DEFAULT_HIDDEN
@@ -333,7 +184,7 @@ fn unhide_carries_each_selected_membership_and_opens_the_selector() {
     assert!(matches!(screen.ops, HiddenOpsState::Pending { .. }));
     // Success clears the selection through the same screen event path.
     screen.update_ops(HiddenOpsEvent::EngineReply(MutateReply::FilesUnhidden {
-        attempt: effect.0,
+        attempt,
         collection: 22,
     }));
     assert!(matches!(screen.ops, HiddenOpsState::Idle { .. }));
@@ -345,31 +196,33 @@ fn hidden_mode_selection_survives_a_cancelled_unhide() {
     let mut screen = ready();
     screen.toggle_selection(&item(1, DEFAULT_HIDDEN));
     screen.request_unhide();
-    let selector = match screen.ops {
-        HiddenOpsState::ChoosingDestination { selector, .. } => selector,
-        _ => panic!("expected the selector"),
-    };
+    let selector = selector_of(&screen);
     screen.push_ops(HiddenOpsEvent::DestinationCancelled { selector });
     assert!(matches!(screen.ops, HiddenOpsState::Idle { .. }));
     assert_eq!(screen.selection.len(), 1, "Cancel keeps the selection");
 }
 
 #[test]
-fn switching_views_drops_the_previous_lists_selection() {
+fn a_failed_unhide_keeps_the_operation_for_retry() {
     let mut screen = ready();
     screen.toggle_selection(&item(1, DEFAULT_HIDDEN));
-    let fx = screen.update_view(HiddenViewEvent::OpenAlbum { id: ALBUM });
-    assert!(screen.selection.is_empty(), "no cross-list unhide");
-    let attempt = attempt_of(&fx);
-    screen.update_view(HiddenViewEvent::AlbumLoaded {
+    screen.request_unhide();
+    let selector = selector_of(&screen);
+    screen.choose_destination(selector, 21);
+    let attempt = match screen.outbox_ops.as_slice() {
+        [HiddenOpsEffect::UnhideFiles { attempt, .. }] => *attempt,
+        _ => panic!("expected one unhide effect"),
+    };
+    screen.update_ops(HiddenOpsEvent::EngineReply(MutateReply::Failed {
         attempt,
-        items: vec![item(7, ALBUM)],
-        total: 1,
-        next_offset: None,
-    });
-    screen.toggle_selection(&item(7, ALBUM));
-    screen.update_view(HiddenViewEvent::BackRequested);
-    assert!(screen.selection.is_empty());
+        reason: ente_sync::MutateFailure::Transient,
+    }));
+    assert!(matches!(screen.ops, HiddenOpsState::Failed { .. }));
+    let fx = screen.update_ops(HiddenOpsEvent::RetryRequested);
+    assert!(matches!(
+        fx.as_slice(),
+        [HiddenOpsEffect::UnhideFiles { attempt: retry, collection: 21, .. }] if *retry == attempt + 1
+    ));
 }
 
 // The password dialog keeps its own secure state; the gate machine owns attempts and the
@@ -412,7 +265,6 @@ fn an_empty_password_submit_shows_required_and_sends_nothing() {
     screen.submit_password();
     assert!(screen.outbox_password.is_empty());
     assert_eq!(screen.password.hint(), HiddenPasswordHint::Required);
-    // The next keystroke dismisses the hint, like formik's next `setFieldValue`.
     screen.push_password(HiddenPasswordEvent::Edited);
     assert_eq!(screen.password.hint(), HiddenPasswordHint::None);
 }
@@ -470,26 +322,25 @@ fn stale_dialog_answers_are_ignored_by_the_gate() {
 }
 
 #[test]
-fn password_steps_are_exhaustive_and_reveal_only_by_an_enum() {
-    let mut state = HiddenPasswordState::default();
-    let fx = step_hidden_password(&mut state, HiddenPasswordEvent::ToggleShown);
-    assert!(fx.is_empty());
-    assert_eq!(state.shown(), crate::machine::HiddenPasswordShown::Shown);
-    let fx = step_hidden_password(&mut state, HiddenPasswordEvent::Dismissed);
-    assert!(fx.is_empty());
-    assert_eq!(state.shown(), crate::machine::HiddenPasswordShown::Hidden);
-    assert_eq!(state.hint(), HiddenPasswordHint::None);
+fn password_reveal_is_an_explicit_enum() {
+    let mut screen = HiddenScreen::new(USER_ID);
+    assert_eq!(screen.password.shown(), HiddenPasswordShown::Hidden);
+    screen.push_password(HiddenPasswordEvent::ToggleShown);
+    assert_eq!(screen.password.shown(), HiddenPasswordShown::Shown);
+    screen.push_password(HiddenPasswordEvent::ToggleShown);
+    assert_eq!(screen.password.shown(), HiddenPasswordShown::Hidden);
 }
 
 #[test]
-fn the_view_step_is_reachable_without_a_screen() {
-    let mut state = crate::machine::HiddenViewState::default();
-    let fx = step_hidden_view(&mut state, HiddenViewEvent::LoadRequested);
-    assert_eq!(fx.len(), 1);
-    let attempt = attempt_of(&fx);
-    let fx = step_hidden_view(&mut state, load_event(attempt));
-    assert!(fx.is_empty());
-    assert_eq!(state.content.albums().len(), 2);
+fn the_loading_and_empty_bodies_render_no_items() {
+    let mut screen = HiddenScreen::new(USER_ID);
+    assert!(screen.body.is_loading());
+    assert_eq!(screen.body.total(), 0);
+    screen.set_body(HiddenBody::Failed {
+        message: "Couldn't load Hidden.",
+    });
+    assert_eq!(screen.error(), Some("Couldn't load Hidden."));
+    assert_eq!(screen.body.items().len(), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -517,7 +368,7 @@ fn dump_init() -> DumpHarness {
 
 fn dump_view(h: &DumpHarness, cx: &mut rune::Cx<DumpHarness>) -> rune::El {
     let p = ente_ui::tokens::Palette::for_dark(cx.system_dark());
-    hidden_view(
+    crate::view::hidden_view(
         &h.screen,
         &p,
         |h: &DumpHarness| &h.screen,
