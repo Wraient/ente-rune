@@ -311,9 +311,7 @@ fn engine_event(s: &mut State, event: EngineEvent, now: f64, tx: &mut Tx) -> boo
                 changed |= answered;
                 return changed;
             }
-            if let Some(answered) =
-                crate::hidden_link::on_query_answer(s, *owner, *ticket, *query, result.clone())
-            {
+            if let Some(answered) = crate::hidden_link::on_query_answer(s, *owner, *ticket, *query, result.clone()) {
                 changed |= answered;
                 return changed;
             }

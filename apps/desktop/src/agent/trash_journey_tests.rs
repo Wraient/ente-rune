@@ -443,7 +443,9 @@ fn hidden_journey_against_mock_library() {
         &mut driver,
         &serde_json::json!({ "cmd": "tap", "key": "hidden-dest-42" }),
     );
-    wait_until(&mut driver, "unhidden photos return to All", |s| s["gallery"]["items"] == 3);
+    wait_until(&mut driver, "unhidden photos return to All", |s| {
+        s["gallery"]["items"] == 3
+    });
     wait_until(&mut driver, "hidden list empties", |s| s["hidden"]["items"] == 0);
     wait_idle(&mut driver);
     let state = snapshot(&mut driver);

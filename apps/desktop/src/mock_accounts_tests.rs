@@ -571,7 +571,12 @@ fn route(
         } else {
             Vec::new()
         };
-        let collection_id: i64 = request.split("collectionID=").nth(1).and_then(|v| v.split(['&', ' ']).next()).and_then(|v| v.parse().ok()).unwrap_or(0);
+        let collection_id: i64 = request
+            .split("collectionID=")
+            .nth(1)
+            .and_then(|v| v.split(['&', ' ']).next())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
         match (method, path) {
             ("GET", "/collections/v2") => {
                 if let Some(lib) = &bodies.trash_lib {
@@ -741,9 +746,10 @@ fn route(
                 .to_string(),
             )
         }
-        ("GET", "/users/session-validity/v2") => {
-            ("200 OK", serde_json::json!({"keyAttributes": bodies.key_attributes}).to_string())
-        }
+        ("GET", "/users/session-validity/v2") => (
+            "200 OK",
+            serde_json::json!({"keyAttributes": bodies.key_attributes}).to_string(),
+        ),
         ("POST", "/users/logout") => ("200 OK", "{}".into()),
         _ => ("404 Not Found", "{\"code\":\"NOT_FOUND\"}".into()),
     }

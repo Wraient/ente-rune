@@ -43,11 +43,20 @@ const LOAD_FAILED: &str = "Couldn't load Hidden.";
 /// One query the link sent and still owes an answer for.
 #[derive(Clone, Debug, PartialEq)]
 enum PendingKind {
-    Albums { offset: usize },
-    HiddenFiles { offset: usize },
-    AlbumFiles { album: HiddenAlbum, offset: usize },
+    Albums {
+        offset: usize,
+    },
+    HiddenFiles {
+        offset: usize,
+    },
+    AlbumFiles {
+        album: HiddenAlbum,
+        offset: usize,
+    },
     /// Source-album resolution for one gallery Hide selection file.
-    FileDetails { file: ente_feature_gallery::selection::SelectionFile },
+    FileDetails {
+        file: ente_feature_gallery::selection::SelectionFile,
+    },
 }
 
 /// What the showing section is still paging in. `Idle` once its body is set.
@@ -219,8 +228,7 @@ pub(crate) fn on_password_verified(s: &mut State, attempt: u64, ok: bool) -> boo
         now_micros: now,
     });
     // A success enters Hidden fresh; a failure only moves the dialog's hint.
-    apply_gate_effects(s, effects, true)
-        || matches!(s.hidden.gate, HiddenGateState::Prompting { .. })
+    apply_gate_effects(s, effects, true) || matches!(s.hidden.gate, HiddenGateState::Prompting { .. })
 }
 
 /// Send one page/details query; `false` when no engine owns it or the send
@@ -285,10 +293,7 @@ fn start_album(s: &mut State, album: HiddenAlbum) {
     };
     if !send_query(
         s,
-        PendingKind::AlbumFiles {
-            album,
-            offset: 0,
-        },
+        PendingKind::AlbumFiles { album, offset: 0 },
         Query::AlbumFiles {
             collection: album.id,
             limit: HIDDEN_PAGE,
@@ -318,12 +323,11 @@ fn finish_overview(s: &mut State, files: Vec<ente_store::File>, albums: Vec<Albu
         .map(|file| HiddenItem { file, collection_id })
         .collect();
     let total = items.len() as u64;
-    s.hidden
-        .set_body(HiddenBody::Overview {
-            items,
-            total,
-            albums: hidden_albums(&albums),
-        });
+    s.hidden.set_body(HiddenBody::Overview {
+        items,
+        total,
+        albums: hidden_albums(&albums),
+    });
 }
 
 /// One owned query answer; `None` for another consumer's (caller falls through).
@@ -461,12 +465,7 @@ fn on_hidden_page(s: &mut State, offset: usize, result: Result<QueryAnswer, Quer
     true
 }
 
-fn on_album_page(
-    s: &mut State,
-    album: HiddenAlbum,
-    offset: usize,
-    result: Result<QueryAnswer, QueryFailure>,
-) -> bool {
+fn on_album_page(s: &mut State, album: HiddenAlbum, offset: usize, result: Result<QueryAnswer, QueryFailure>) -> bool {
     let Ok(QueryAnswer::Files(page)) = result else {
         fail_load(s);
         return true;
@@ -486,10 +485,7 @@ fn on_album_page(
         };
         if !send_query(
             s,
-            PendingKind::AlbumFiles {
-                album,
-                offset: next,
-            },
+            PendingKind::AlbumFiles { album, offset: next },
             Query::AlbumFiles {
                 collection: album.id,
                 limit: HIDDEN_PAGE,
@@ -592,10 +588,10 @@ fn drain_password(s: &mut State) -> bool {
     for effect in std::mem::take(&mut s.hidden.outbox_password) {
         let HiddenPasswordEffect::VerifyPassword { attempt, password } = effect;
         changed = true;
-        let sent = s
-            .engine()
-            .cloned()
-            .is_some_and(|e| e.send(Command::Account(AccountRequest::VerifyPassword { attempt, password })).is_ok());
+        let sent = s.engine().cloned().is_some_and(|e| {
+            e.send(Command::Account(AccountRequest::VerifyPassword { attempt, password }))
+                .is_ok()
+        });
         if !sent {
             let now = now_micros(s);
             let _ = s.hidden.update_gate(HiddenGateEvent::ReauthAnswered {
@@ -767,9 +763,5 @@ pub(crate) fn scenes() -> Vec<crate::Scene> {
     macro_rules! run {
         ($f:ident, $names:expr, [$($i:tt),+]) => { vec![$(( $names[$i], $f::<$i> as fn(&mut crate::State) ),)+] };
     }
-    run!(
-        hidden_scene_apply,
-        SCENES,
-        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-    )
+    run!(hidden_scene_apply, SCENES, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
 }

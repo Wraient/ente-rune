@@ -445,12 +445,7 @@ fn shortcuts(s: &State, p: &Palette) -> Option<El> {
                 .key("sidebar-shortcuts")
                 .w_full()
                 .gap(4.0)
-                .child(nav_entry(
-                    p,
-                    "sidebar-hidden",
-                    "Hidden",
-                    SidebarEvent::NavigateHidden,
-                ))
+                .child(nav_entry(p, "sidebar-hidden", "Hidden", SidebarEvent::NavigateHidden))
                 .child(nav_entry(
                     p,
                     "sidebar-archive",

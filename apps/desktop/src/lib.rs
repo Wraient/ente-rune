@@ -772,12 +772,9 @@ fn card(s: &State, p: &Palette, width: Width) -> El {
             |s: &State| &s.archive,
             |s: &mut State| &mut s.archive,
         ),
-        Section::Hidden => ente_feature_hidden::hidden_view(
-            &s.hidden,
-            p,
-            |s: &State| &s.hidden,
-            |s: &mut State| &mut s.hidden,
-        ),
+        Section::Hidden => {
+            ente_feature_hidden::hidden_view(&s.hidden, p, |s: &State| &s.hidden, |s: &mut State| &mut s.hidden)
+        }
         _ => col().key("placeholder").grow(1.0).min_h(0.0).w_full().center().child(
             text(format!("{}: coming in a later slice", s.section.title()))
                 .font(type_::BODY)
