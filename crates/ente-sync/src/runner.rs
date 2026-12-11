@@ -184,7 +184,7 @@ impl Runner {
             }
             Command::Account(request) => {
                 let session = self.scheduler.session().cloned();
-                crate::account::handle(session, &self.events, request);
+                crate::account::handle(session, &self.events, &request);
             }
             Command::Viewer(command) => self.viewer_command(command),
             Command::Auth {

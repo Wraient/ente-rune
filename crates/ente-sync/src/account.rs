@@ -32,10 +32,13 @@ impl std::fmt::Debug for AccountRequest {
 }
 
 /// Dispatches one account request to its single terminal answer.
-pub(crate) fn handle(_session: Option<Arc<Client>>, events: &Events, request: AccountRequest) {
+pub(crate) fn handle(_session: Option<Arc<Client>>, events: &Events, request: &AccountRequest) {
     match request {
         AccountRequest::VerifyPassword { attempt, .. } => {
-            events.push(crate::Event::PasswordVerified { attempt, ok: false });
+            events.push(crate::Event::PasswordVerified {
+                attempt: *attempt,
+                ok: false,
+            });
         }
     }
 }
