@@ -100,6 +100,9 @@ fn sync_done_during_a_synced_reload_reloads_again_after_it_completes() {
     // into a replacement load as its first page.
     let fx = step(&mut m, sync_done());
     assert!(fx.is_empty(), "marking SyncedAgain emits nothing: {fx:?}");
+    // The shell's post-restore ReloadTimeline coalesces the same way: while a
+    // load (and its single outstanding page) is in flight it changes nothing.
+    assert!(step(&mut m, GalleryEvent::ReloadTimeline).is_empty());
     assert!(
         matches!(&m.feed, FeedState::Loading { purpose: Purpose::SyncedAgain, offset, pages, .. } if *offset == PAGE && pages.len() == PAGE)
     );
