@@ -222,8 +222,7 @@ fn engine_event(s: &mut State, event: EngineEvent, now: f64, tx: &mut Tx) -> boo
         changed |= crate::upload_link::on_reply(s, reply, tx);
         return changed;
     }
-    // Trash/Archive link answers: mutation replies and its page queries. Foreign
-    // owners fall through to their own consumers below.
+    // Trash/Archive link answers; foreign owners fall through below.
     match &event {
         EngineEvent::Mutate(reply) => {
             changed |= crate::trash_link::on_mutate(s, *reply);

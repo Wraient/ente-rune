@@ -1,7 +1,5 @@
-//! Gallery-originated file-ops dialogs over the gallery grid: the screens render their
-//! own from the same states; this shell copy exists because that builder is
-//! feature-private. MiniDialog shape, official copy at `82415edd`: Move to trash
-//! (`translation.json:215-218`), generic failure (`:32-33,338,1134`).
+//! Gallery file-ops dialogs (shell copy of the feature-private MiniDialog shape):
+//! official copy at `82415edd`, `translation.json:215-218` and `:32-33,338,1134`.
 
 use ente_feature_trash::machine::{ConfirmKind, FileOpsEvent, FileOpsState};
 use ente_ui::icons;
