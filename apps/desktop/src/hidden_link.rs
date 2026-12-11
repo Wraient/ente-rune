@@ -628,6 +628,7 @@ fn advance_hide(s: &mut State) -> bool {
                 Query::FileDetails { file: file.id },
             );
             if !sent {
+                log::warn!("hidden: hide source resolution could not be sent; selection kept for retry");
                 s.hidden_link.hide = HideResolve::Idle;
                 return true;
             }

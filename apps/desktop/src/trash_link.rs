@@ -695,6 +695,7 @@ pub(crate) fn state_json(s: &State) -> serde_json::Value {
             "ops": variant_name(&s.hidden.ops),
             "items": s.hidden.body.items().len(), "total": s.hidden.body.total(),
             "selected": s.hidden.selection.len(),
+            "hide_resolving": s.hidden_link.is_resolving_hide(),
         },
     })
 }
