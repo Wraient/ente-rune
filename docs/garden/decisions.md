@@ -911,9 +911,13 @@ failed count read after committed stages leaves the ledger in place, so a same-g
 retry still probes its ids and can publish the restores, while the gallery receives the
 sync error and retries.
 
-A committing sync refreshes a `Live` gallery (2026-12-11): `SyncDone` in `Live`,
-in `Failed { SyncedTimeline }`, or mid-synced-reload now starts (or restarts) the
-synced timeline load instead of being a no-op, because two gaps compounded — no sync
+A committing sync refreshes a `Live` gallery (2026-12-11): `SyncDone` in `Live`
+or in `Failed { SyncedTimeline }` now starts the synced timeline load instead of
+being a no-op, and mid-reload it marks the load to reload again on completion
+(`Purpose::SyncedAgain`) rather than restarting it — timeline answers are
+untagged, so a restarted load could accept the in-flight load's stale page as
+its first page, while finishing the current load keeps the single outstanding
+page request paired. Two gaps compounded — no sync
 followed an upload (the pump never writes the replica; only a restart's startup sync
 pulled the uploaded files), and the gallery ignored the `SyncDone` of any sync it had
 not itself started via `Syncing`. The runner now requests a reconcile sync when upload

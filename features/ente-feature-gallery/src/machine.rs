@@ -110,6 +110,11 @@ pub enum Purpose {
     Cached,
     /// After `SyncDone`: the final list for this session.
     Synced,
+    /// A synced load is in flight and another sync committed during it: finish this
+    /// load, then immediately load again. The in-flight load keeps the single
+    /// outstanding page request (timeline answers are untagged), so no stale page
+    /// can be accepted into a replacement load.
+    SyncedAgain,
 }
 
 /// Which stage failed when `FeedState::Failed` is active, so Retry acts explicitly.

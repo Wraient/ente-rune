@@ -84,7 +84,7 @@ fn sync_done_while_live_reloads_and_the_new_file_appears() {
 }
 
 #[test]
-fn sync_done_during_a_synced_reload_restarts_the_load() {
+fn sync_done_during_a_synced_reload_reloads_again_after_it_completes() {
     let mut m = live_model(&[2, 1]);
     step(&mut m, sync_done());
     // A full first page buffers 1000 rows and asks for the next offset.
@@ -94,16 +94,39 @@ fn sync_done_during_a_synced_reload_restarts_the_load() {
         matches!(&m.feed, FeedState::Loading { purpose: Purpose::Synced, offset, pages, .. } if *offset == PAGE && pages.len() == PAGE)
     );
 
-    // A second sync commits while the reload is still paging: restart from 0 so the
-    // buffered pre-commit pages cannot leak into the final list.
+    // A second sync commits while the reload is still paging. The load is marked
+    // SyncedAgain, not restarted: its buffered pages and the single outstanding
+    // page request stay paired, so the old short tail below cannot be accepted
+    // into a replacement load as its first page.
     let fx = step(&mut m, sync_done());
+    assert!(fx.is_empty(), "marking SyncedAgain emits nothing: {fx:?}");
     assert!(
-        matches!(&m.feed, FeedState::Loading { purpose: Purpose::Synced, offset: 0, pages, .. } if pages.is_empty())
+        matches!(&m.feed, FeedState::Loading { purpose: Purpose::SyncedAgain, offset, pages, .. } if *offset == PAGE && pages.len() == PAGE)
+    );
+
+    // The old load's short tail completes it — but the feed does not settle Live
+    // on that pre-commit list; the follow-up load starts at offset 0 instead.
+    let fx = step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::Timeline(vec![file(4_000, 1_500)])),
+    );
+    assert!(
+        matches!(
+            &m.feed,
+            FeedState::Loading {
+                purpose: Purpose::Synced,
+                offset: 0,
+                pages,
+                ..
+            } if pages.is_empty()
+        ),
+        "completion of a SyncedAgain load starts the follow-up load: {:?}",
+        m.feed
     );
     assert!(
         fx.iter()
             .any(|e| matches!(e, GalleryEffect::LoadTimeline { offset: 0 })),
-        "the restarted load re-reads from offset 0: {fx:?}"
+        "the follow-up load re-reads from offset 0: {fx:?}"
     );
     step(
         &mut m,
