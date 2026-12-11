@@ -157,14 +157,19 @@ pub(crate) struct TrashLink {
     next_ticket: u64,
     pending_queries: Vec<(QueryTicket, PendingQuery)>,
     entered: Entered,
-    /// A restore/unarchive succeeded; reload All once its reconcile sync lands.
-    /// Tombstones only cover removals this session saw, so a photo that left
-    /// before this run would otherwise stay missing from All until restart.
-    reload_gallery_on_sync: bool,
-    /// A `SyncDone` arrived while that reload was pending. The tick-fired
-    /// reload waits for it: firing on the reply alone would read the replica
-    /// before the reconcile sync committed the restore.
-    reload_sync_seen: bool,
+    reload: AllReload,
+}
+
+/// The All-reload after a restore/unarchive. Tombstones only cover removals this
+/// session saw, so a photo that left before this run would stay missing from All
+/// until restart. Firing on the reply alone would read the replica before the
+/// reconcile sync committed the restore, so the reload waits for a `SyncDone`.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum AllReload {
+    #[default]
+    Idle,
+    AwaitingSync,
+    SyncLanded,
 }
 
 impl TrashLink {
@@ -201,8 +206,7 @@ fn refuse_pending(s: &mut State) {
     s.trash_link.state = LinkState::Idle;
     s.trash_link.queue.clear();
     s.trash_link.pending_queries.clear();
-    s.trash_link.reload_gallery_on_sync = false;
-    s.trash_link.reload_sync_seen = false;
+    s.trash_link.reload = AllReload::Idle;
     let refused = |attempt: u64| MutateReply::Refused {
         attempt,
         reason: ente_sync::MutateRefusal::Closed,
@@ -385,8 +389,7 @@ fn returns_to_all(ops: &FileOpsState, reply: &MutateReply) -> bool {
 /// re-arms the sync gate: an earlier `SyncDone` does not cover this reply's
 /// own reconcile sync.
 fn arm_gallery_reload(s: &mut State) {
-    s.trash_link.reload_gallery_on_sync = true;
-    s.trash_link.reload_sync_seen = false;
+    s.trash_link.reload = AllReload::AwaitingSync;
 }
 
 /// Route one terminal reply to the issuing machine. On success the file-ops machine
@@ -563,9 +566,8 @@ fn drain_archive_view(s: &mut State) -> bool {
 /// poll (once that load settles `Live`) or sync instead of being consumed by
 /// a stale read. One-shot: the flag clears as the reload starts.
 pub(crate) fn fire_gallery_reload_if_ready(s: &mut State) -> bool {
-    if s.trash_link.reload_gallery_on_sync && s.trash_link.reload_sync_seen && s.gallery.model.feed == FeedState::Live {
-        s.trash_link.reload_gallery_on_sync = false;
-        s.trash_link.reload_sync_seen = false;
+    if s.trash_link.reload == AllReload::SyncLanded && s.gallery.model.feed == FeedState::Live {
+        s.trash_link.reload = AllReload::Idle;
         return s.gallery.handle(GalleryEvent::ReloadTimeline, None);
     }
     false
@@ -587,10 +589,10 @@ pub(crate) fn on_sync_done(s: &mut State) -> bool {
         }
         _ => false,
     };
-    if s.trash_link.reload_gallery_on_sync {
-        s.trash_link.reload_sync_seen = true;
+    if s.trash_link.reload != AllReload::Idle {
+        s.trash_link.reload = AllReload::SyncLanded;
     }
-    if s.trash_link.reload_gallery_on_sync
+    if s.trash_link.reload == AllReload::SyncLanded
         && matches!(
             s.gallery.model.feed,
             FeedState::Failed {
@@ -599,8 +601,7 @@ pub(crate) fn on_sync_done(s: &mut State) -> bool {
             }
         )
     {
-        s.trash_link.reload_gallery_on_sync = false;
-        s.trash_link.reload_sync_seen = false;
+        s.trash_link.reload = AllReload::Idle;
         changed |= s.gallery.handle(GalleryEvent::ReloadTimeline, None);
     } else {
         changed |= fire_gallery_reload_if_ready(s);
