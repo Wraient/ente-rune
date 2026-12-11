@@ -911,6 +911,22 @@ failed count read after committed stages leaves the ledger in place, so a same-g
 retry still probes its ids and can publish the restores, while the gallery receives the
 sync error and retries.
 
+A committing sync refreshes a `Live` gallery (2026-12-11): `SyncDone` in `Live`
+or in `Failed { SyncedTimeline }` now starts the synced timeline load instead of
+being a no-op, and mid-reload it marks the load to reload again on completion
+(`Purpose::SyncedAgain`) rather than restarting it — timeline answers are
+untagged, so a restarted load could accept the in-flight load's stale page as
+its first page, while finishing the current load keeps the single outstanding
+page request paired. Two gaps compounded — no sync
+followed an upload (the pump never writes the replica; only a restart's startup sync
+pulled the uploaded files), and the gallery ignored the `SyncDone` of any sync it had
+not itself started via `Syncing`. The runner now requests a reconcile sync when upload
+replies drain with a server-changing finish (`Uploaded`/`AddedToCollection`), exactly
+as a successful mutation already did; the scheduler coalesces repeats. The reload
+keeps the shown items (and scroll) until it completes, and a fixture library never
+reloads on engine syncs. No periodic pull is added, so remote changes still wait for
+the next sync that runs for another reason.
+
 Paired in-memory SQLite fixture on 2026-12-04, debug test profile, one collection with
 100,000 memberships, archiving it in one stage: before this round 491.6 ms and 99,999
 reported ids (every membership enumerated, then 100k per-id probes before and after);

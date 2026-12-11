@@ -131,15 +131,28 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
         // Sync skips undecryptable items via `Error { operation: Operation::Sync }` before `SyncDone`;
         // still reload the timeline so every readable synced item becomes visible. Tombstones stay
         // for cross-sync restores; they retire on reload completion, `take`, or generation change.
-        EngineEvent::SyncDone(_) => {
-            if matches!(
-                m.feed,
-                FeedState::Syncing
-                    | FeedState::Failed {
-                        phase: FailedPhase::Sync,
-                        ..
-                    }
-            ) {
+        //
+        // A sync that committed while the feed sits `Live` (an upload's reconcile sync, a
+        // mutation's, or any later sync bringing remote changes) refreshes the shown timeline
+        // the same way: the reload keeps the current items until it completes, so the scroll
+        // anchor does not move. This matches the official app, whose gallery re-pulls after
+        // every upload (`postUploadAction`, web/apps/photos/src/components/Upload.tsx:1014-1017
+        // at rev 82415edd) and dispatches the pulled files unconditionally
+        // (`use-gallery-library.ts:71-89`). A `SyncDone` landing mid-reload marks the
+        // load `SyncedAgain` instead of restarting it: timeline answers carry no
+        // attempt tag, and the in-flight load owns the single outstanding page
+        // request, so discarding its buffered pages could accept a stale page into
+        // the replacement load and finish with only that page. Finishing the current
+        // load first keeps request/answer pairing intact; the follow-up load then
+        // reads the post-commit replica. `Loading { Cached }` is left alone — its
+        // completion starts a sync whose `SyncDone` reloads. A fixture library is not
+        // the replica, so its `Live` never reloads on engine syncs.
+        EngineEvent::SyncDone(_) => match &m.feed {
+            FeedState::Syncing
+            | FeedState::Failed {
+                phase: FailedPhase::Sync,
+                ..
+            } => {
                 let was_failed = matches!(m.feed, FeedState::Failed { .. });
                 m.feed = FeedState::Loading {
                     purpose: Purpose::Synced,
@@ -152,7 +165,35 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
                     fx.push(GalleryEffect::Rebuild);
                 }
             }
-        }
+            FeedState::Live => {
+                if m.source() == crate::machine::Source::Engine {
+                    super::begin_synced_timeline_load(m, fx);
+                }
+            }
+            FeedState::Failed {
+                phase: FailedPhase::SyncedTimeline,
+                ..
+            } => super::begin_synced_timeline_load(m, fx),
+            FeedState::Loading {
+                purpose: Purpose::Synced,
+                ..
+            } => {
+                if let FeedState::Loading { purpose, .. } = &mut m.feed {
+                    *purpose = Purpose::SyncedAgain;
+                }
+            }
+            FeedState::Connecting
+            | FeedState::SignedOut
+            | FeedState::Loading {
+                purpose: Purpose::Cached | Purpose::SyncedAgain,
+                ..
+            }
+            | FeedState::Failed {
+                phase: FailedPhase::Connect | FailedPhase::CachedTimeline | FailedPhase::Logout,
+                ..
+            }
+            | FeedState::DecoderUnavailable(_) => {}
+        },
         EngineEvent::ThumbnailReady {
             id,
             generation,
@@ -206,7 +247,7 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
                 ) => Some(FailedPhase::CachedTimeline),
                 (
                     FeedState::Loading {
-                        purpose: Purpose::Synced,
+                        purpose: Purpose::Synced | Purpose::SyncedAgain,
                         ..
                     },
                     Operation::Timeline,
@@ -294,25 +335,30 @@ fn timeline(m: &mut Model, files: Vec<File>, fx: &mut Vec<GalleryEffect>) {
     // A completed reload replaces the list: tombstones from the interrupted sync are stale.
     m.tombstones.clear(m.tiles.generation());
     let present: HashSet<i64> = m.items.iter().map(|i| i.id).collect();
-    m.feed = match purpose {
+    // A load marked `SyncedAgain` (a sync committed during it) immediately loads
+    // again instead of settling `Live` on the pre-commit list; its items stay
+    // shown until that follow-up load completes.
+    let synced = matches!(purpose, Purpose::Synced | Purpose::SyncedAgain);
+    match purpose {
         Purpose::Cached => {
             fx.push(GalleryEffect::Sync {
                 generation: m.tiles.generation(),
             });
-            FeedState::Syncing
+            m.feed = FeedState::Syncing;
         }
-        Purpose::Synced => FeedState::Live,
-    };
+        Purpose::Synced => m.feed = FeedState::Live,
+        Purpose::SyncedAgain => super::begin_synced_timeline_load(m, fx),
+    }
     relayout(m, fx);
     // Live timeline reloads reconcile on measured layouts via `TimelineViewport` (keeping `Resting`
     // intact and clearing only visible `Failed` entries when synced) before admitting new requests;
     // `Retain` is only the unmeasured-layout (or pre-`VisibleRows`, no-entries) fallback.
-    if !reconcile_timeline_viewport(m, purpose == Purpose::Synced, fx) {
+    if !reconcile_timeline_viewport(m, synced, fx) {
         step_tiles(
             m,
             TileEvent::Retain {
                 present,
-                clear_failed: purpose == Purpose::Synced,
+                clear_failed: synced,
             },
             fx,
         );

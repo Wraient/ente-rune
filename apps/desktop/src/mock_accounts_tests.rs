@@ -8,7 +8,6 @@ use ente_core::b64;
 use sha2::{Digest, Sha256};
 use srp::ServerG4096;
 use std::io::{BufRead, Read, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// A keyring that always fails (headless), so the engine uses its test fallback.
@@ -360,9 +359,11 @@ impl MockAccounts {
             remove: remove_body,
             collection,
             trash_lib,
-            endpoint: format!("http://{address}"),
-            next_object: AtomicU64::new(1),
-            next_file: AtomicU64::new(9001),
+            uploads: matches!(sync, MockSync::UploadAlbum).then(|| {
+                Arc::new(Mutex::new(crate::mock_upload_tests::UploadLib::new(format!(
+                    "http://{address}"
+                ))))
+            }),
         };
         let srp = Arc::new(Mutex::new(MockSrp::default()));
         let seen_srp = srp.clone();
@@ -524,9 +525,9 @@ struct MockBodies {
     /// The one owned album for `MockSync::UploadAlbum` (id 42, owner 77).
     collection: serde_json::Value,
     trash_lib: Option<Arc<Mutex<crate::mock_trash_tests::TrashLib>>>,
-    endpoint: String,
-    next_object: AtomicU64,
-    next_file: AtomicU64,
+    /// Upload-album state in `UploadAlbum` mode (`mock_upload_tests`): object urls,
+    /// created files echoed on the next files diff.
+    uploads: Option<Arc<Mutex<crate::mock_upload_tests::UploadLib>>>,
 }
 
 #[expect(clippy::too_many_arguments)] // reason: one stateless router over the fixture's request fields
@@ -581,6 +582,11 @@ fn route(
                     };
                     return ("200 OK", body);
                 }
+                if let Some(lib) = &bodies.uploads
+                    && path == "/collections/v2/diff"
+                {
+                    return ("200 OK", crate::mock_upload_tests::files_diff(lib, since));
+                }
                 return ("200 OK", r#"{"diff":[],"hasMore":false}"#.into());
             }
             _ => {}
@@ -591,31 +597,10 @@ fn route(
         {
             return response;
         }
-        if sync == MockSync::UploadAlbum {
-            // Upload object routes (nothing persisted).
-            let object_url = |bodies: &MockBodies| {
-                let n = bodies.next_object.fetch_add(1, Ordering::Relaxed);
-                (format!("obj-{n}"), format!("{}/objects/obj-{n}", bodies.endpoint))
-            };
-            match (method, path) {
-                ("GET", "/files/upload-urls") => {
-                    let (key, url) = object_url(bodies);
-                    let body = serde_json::json!({"urls": [{"objectKey": key, "url": url}]});
-                    return ("200 OK", body.to_string());
-                }
-                ("POST", "/files/upload-url") => {
-                    let (key, url) = object_url(bodies);
-                    let body = serde_json::json!({"objectKey": key, "url": url});
-                    return ("200 OK", body.to_string());
-                }
-                ("POST", "/files") => {
-                    let id = bodies.next_file.fetch_add(1, Ordering::Relaxed);
-                    return ("200 OK", serde_json::json!({"id": id}).to_string());
-                }
-                ("POST", "/collections/add-files") => return ("200 OK", "{}".into()),
-                ("PUT", p) if p.starts_with("/objects/") => return ("200 OK", "{}".into()),
-                _ => {}
-            }
+        if let Some(lib) = &bodies.uploads
+            && let Some(response) = crate::mock_upload_tests::upload_route(lib, method, path, payload)
+        {
+            return response;
         }
     }
     const EMAIL: &str = "fixture@example.com";

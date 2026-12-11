@@ -30,6 +30,8 @@ mod chrome;
 mod mock_accounts_tests;
 #[cfg(any(test, debug_assertions, feature = "tooling"))]
 mod mock_trash_tests;
+#[cfg(any(test, debug_assertions, feature = "tooling"))]
+mod mock_upload_tests;
 pub mod options;
 mod report;
 #[cfg(test)]
