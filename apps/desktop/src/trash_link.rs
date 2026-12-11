@@ -18,8 +18,7 @@ use ente_sync::{
 use crate::sidebar::SidebarIntent;
 use crate::{Section, State};
 
-/// Trash page size: the producer accounts bytes itself and always returns a real
-/// `next_offset`, so any limit is safe; 200 keeps first paint short.
+/// Trash page size (producer returns real offsets; 200 keeps first paint short).
 pub(crate) const TRASH_PAGE: usize = 200;
 
 /// Archive page size: byte-cap-safe worst case (512-byte titles) under
@@ -195,7 +194,7 @@ fn refuse_pending(s: &mut State) {
     }
 }
 
-/// The signed-in user for the owner filter: gallery's record, then the auth session.
+/// The signed-in user for the owner filter: gallery record, then auth session.
 fn user_id(s: &State) -> Option<i64> {
     s.gallery.model.user_id.or_else(|| match s.auth.auth() {
         ente_feature_auth::AuthState::SignedIn(session) => Some(session.user_id),
@@ -203,8 +202,7 @@ fn user_id(s: &State) -> Option<i64> {
     })
 }
 
-/// Field-for-field mapping between the gallery's and trash's selection types (features
-/// never depend on each other; the shell maps, AGENTS.md tiers).
+/// Map the gallery's selection type to trash's (features never depend on each other).
 fn map_selection(files: &[ente_feature_gallery::selection::SelectionFile]) -> Vec<SelectionFile> {
     files
         .iter()
@@ -370,7 +368,7 @@ fn route_reply(s: &mut State, reply: MutateReply) -> bool {
     }
 }
 
-/// Send one page query and remember its ticket; a refused send fails the page now.
+/// Send one page query; a refused send fails the page now.
 fn send_query(s: &mut State, screen: PagedScreen, attempt: u64, offset: usize) -> bool {
     let (Some(engine), Some(owner)) = (s.engine().cloned(), s.trash_link.owner) else {
         return page_failed(s, screen, attempt);
@@ -410,17 +408,7 @@ fn page_failed(s: &mut State, screen: PagedScreen, attempt: u64) -> bool {
     true
 }
 
-/// How an archive answer continues paging: no total/next offset exists, so a full page
-/// probes one more and a short page ends the list; `total` is the cumulative count.
-fn archive_continuation(returned: usize, already_loaded: usize) -> (u64, Option<usize>) {
-    (
-        (already_loaded + returned) as u64,
-        (returned >= ARCHIVE_PAGE).then_some(already_loaded + returned),
-    )
-}
-
-/// One `Event::QueryAnswer` for this link's owner (wiring intercept): `None` when the
-/// answer is another consumer's, so the caller falls through to its own handler.
+/// One owned query answer; `None` for another consumer's (caller falls through).
 pub(crate) fn on_query_answer(
     s: &mut State,
     owner: QueryOwner,
@@ -447,7 +435,10 @@ pub(crate) fn on_query_answer(
             true
         }
         (PagedScreen::Archive, Ok(QueryAnswer::Files(files))) => {
-            let (total, next_offset) = archive_continuation(files.len(), s.archive.view.items().len());
+            // No total/next offset exists: a full page probes one more, a short page ends.
+            let loaded = s.archive.view.items().len();
+            let total = (loaded + files.len()) as u64;
+            let next_offset = (files.len() >= ARCHIVE_PAGE).then_some(loaded + files.len());
             s.archive.push_view(ArchiveViewEvent::PageLoaded {
                 attempt: pending.attempt,
                 items: files,
@@ -513,8 +504,7 @@ pub(crate) fn on_sync_done(s: &mut State) -> bool {
     }
 }
 
-/// Refresh restore destinations from the albums selector options while a choice is
-/// open (upload's selector order, `upload_shell::album_options`).
+/// Refresh restore destinations from albums selector options while a choice is open.
 fn refresh_destinations(s: &mut State) {
     let options = crate::upload_shell::album_options(s);
     if options.is_empty() {
@@ -532,9 +522,7 @@ fn refresh_destinations(s: &mut State) {
     }
 }
 
-/// The per-poll tick (from `wiring::app_poll`, beside the upload link): sidebar
-/// intents, screen entry, gallery intents, screen outboxes, destinations, serializer
-/// pump. Without an engine only navigation runs.
+/// Per-poll tick: sidebar intents, screen entry, gallery intents, outboxes, pump.
 pub(crate) fn tick(s: &mut State) -> bool {
     let mut changed = false;
     for intent in s.sidebar.take_intents() {
@@ -595,8 +583,7 @@ pub(crate) fn tick(s: &mut State) -> bool {
     changed
 }
 
-/// Readiness for Trash/Archive: fixture scenes (no engine) are ready at once; live
-/// screens settle when their page chain rests with nothing outstanding.
+/// Readiness: fixture scenes ready at once; live screens settle when chain rests.
 pub(crate) fn section_ready(s: &State) -> bool {
     if s.engine().is_none() {
         return true;
@@ -624,8 +611,7 @@ pub(crate) fn section_ready(s: &State) -> bool {
         && !matches!(s.trash_link.state, LinkState::InFlight { .. })
 }
 
-/// Redacted agent-driver summary fields (counts + one days-left sample; variant names
-/// come from `Debug`, ample for a driver summary and stable across state growth).
+/// Redacted agent-driver summary fields (counts + one days-left sample).
 pub(crate) fn state_json(s: &State) -> serde_json::Value {
     fn variant_name(v: impl std::fmt::Debug) -> String {
         let text = format!("{v:?}");
