@@ -9,7 +9,6 @@
 //! fixed file key, so opened keys and re-wraps round-trip through the real engine.
 
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use ente_core::b64;
 use ente_core::crypto::{Key, blob, secretbox};
@@ -49,8 +48,9 @@ pub struct TrashLib {
 
 impl TrashLib {
     pub fn new() -> Self {
-        let collection_key = Key::try_from_slice(&COLLECTION_KEY).expect("fixed key");
-        let file_key = Key::try_from_slice(&FILE_KEY).expect("fixed key");
+        let collection_key =
+            Key::try_from_slice(&COLLECTION_KEY).unwrap_or_else(|e| panic!("fixed collection key: {e:?}"));
+        let file_key = Key::try_from_slice(&FILE_KEY).unwrap_or_else(|e| panic!("fixed file key: {e:?}"));
         let wrapped = secretbox::encrypt(&FILE_KEY, &collection_key);
         let mut files = Vec::new();
         for (index, id) in [101_i64, 102, 103].iter().enumerate() {
@@ -60,8 +60,8 @@ impl TrashLib {
                 "creationTime": 1_700_000_000_000_000_i64,
             })
             .to_string();
-            let metadata = blob::encrypt(plain.as_bytes(), &file_key).expect("fixture blob");
-            let file_blob = blob::encrypt(&[], &file_key).expect("fixture blob");
+            let metadata = blob::encrypt(plain.as_bytes(), &file_key).unwrap_or_else(|e| panic!("fixture blob: {e:?}"));
+            let file_blob = blob::encrypt(&[], &file_key).unwrap_or_else(|e| panic!("fixture blob: {e:?}"));
             let (metadata_data, metadata_header) = (metadata.encrypted_data, metadata.decryption_header);
             let file_header = file_blob.decryption_header;
             files.push(LibFile {
@@ -110,17 +110,14 @@ impl TrashLib {
 }
 
 fn now_micros() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_micros() as i64)
-        .unwrap_or(1_700_000_000_000_000)
+    crate::startup::wall_now().as_microsecond()
 }
 
 /// Files-diff page: every file changed since `since`, trashed and deleted ones as
 /// `isDeleted` (how the server reports a membership deletion), so the replica drops
 /// them from the files table and the timeline reload cannot resurrect them.
 pub fn files_diff(lib: &Arc<Mutex<TrashLib>>, since: i64) -> String {
-    let lib = lib.lock().expect("trash lib lock");
+    let lib = lib.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let diff: Vec<serde_json::Value> = lib
         .files
         .iter()
@@ -132,7 +129,7 @@ pub fn files_diff(lib: &Arc<Mutex<TrashLib>>, since: i64) -> String {
 
 /// Trash-diff page: one entry per transition since `since` for ever-trashed files.
 pub fn trash_diff(lib: &Arc<Mutex<TrashLib>>, since: i64) -> String {
-    let lib = lib.lock().expect("trash lib lock");
+    let lib = lib.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let diff: Vec<serde_json::Value> = lib
         .files
         .iter()
@@ -155,7 +152,7 @@ pub fn trash_diff(lib: &Arc<Mutex<TrashLib>>, since: i64) -> String {
 /// reconcile sync observes it through the diffs above. Unknown routes fall through.
 pub fn mutate(lib: &Arc<Mutex<TrashLib>>, method: &str, path: &str, payload: &str) -> Option<(&'static str, String)> {
     let body: serde_json::Value = serde_json::from_str(payload).unwrap_or(serde_json::Value::Null);
-    let mut lib = lib.lock().expect("trash lib lock");
+    let mut lib = lib.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     match (method, path) {
         ("POST", "/files/trash") => {
             let items = body["items"].as_array().cloned().unwrap_or_default();
@@ -190,7 +187,7 @@ pub fn mutate(lib: &Arc<Mutex<TrashLib>>, method: &str, path: &str, payload: &st
         ("POST", "/trash/empty") => {
             let cutoff = body["lastUpdatedAt"].as_i64().unwrap_or(0);
             let mut stamps = Vec::new();
-            for file in lib.files.iter() {
+            for file in &lib.files {
                 if file.state == LibState::Trashed && file.trashed_at <= cutoff {
                     stamps.push(file.id);
                 }

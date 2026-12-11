@@ -204,7 +204,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
         }
         if out.mock_album || out.mock_trash {
             let flag = if out.mock_trash { "--mock-trash" } else { "--mock-album" };
-            return Err(format!("{flag} needs --agent").into());
+            return Err(format!("{flag} needs --agent"));
         }
         if out.profile_dir.is_some() {
             return Err("--profile-dir needs --agent".into());

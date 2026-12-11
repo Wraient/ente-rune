@@ -10,10 +10,7 @@ use std::collections::VecDeque;
 fn archive_page_worst_case_fits_the_byte_cap() {
     let worst = ARCHIVE_PAGE * (std::mem::size_of::<ente_store::File>() + 512);
     assert!(worst <= MAX_PAGE_BYTES, "worst case {worst} over cap {MAX_PAGE_BYTES}");
-    assert!(
-        ARCHIVE_PAGE < ente_sync::MAX_QUERY_PAGE,
-        "must not blindly use the row cap"
-    );
+    const { assert!(ARCHIVE_PAGE < ente_sync::MAX_QUERY_PAGE) }
 }
 
 #[test]
@@ -80,7 +77,7 @@ fn entered_on_mount_fires_once_per_entry() {
 #[test]
 fn registered_scenes_match_the_fixture_lists() {
     let names: Vec<&str> = scenes().iter().map(|(name, _)| *name).collect();
-    let mut expected: Vec<&str> = fixture::SCENES_TRASH.iter().copied().collect();
+    let mut expected: Vec<&str> = fixture::SCENES_TRASH.to_vec();
     expected.extend(fixture::SCENES_ARCHIVE.iter().copied());
     assert_eq!(names, expected);
     assert_eq!(fixture::all_scenes().len(), names.len());

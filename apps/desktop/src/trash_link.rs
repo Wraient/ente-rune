@@ -157,7 +157,7 @@ pub(crate) struct TrashLink {
 }
 
 /// Adopt the engine; machines left pending by the old one get a refused reply.
-pub(crate) fn link_engine(s: &mut State, engine: EngineHandle) {
+pub(crate) fn link_engine(s: &mut State, engine: &EngineHandle) {
     s.trash_link.owner = Some(engine.query_owner());
     s.trash_link.generation = engine.worker_generation();
     s.trash_link.next_ticket = 0;
@@ -250,10 +250,10 @@ fn to_request(effect: &FileOpsEffect) -> MutateRequest {
 /// Step the gallery-originated file-ops machine and queue its send effects.
 pub(crate) fn step_gallery_ops(s: &mut State, event: FileOpsEvent) -> bool {
     let effects = step_file_ops(&mut s.gallery_ops, event);
-    submit_effects(s, MutateTarget::GalleryOps, effects)
+    submit_effects(s, MutateTarget::GalleryOps, &effects)
 }
 
-fn submit_effects(s: &mut State, target: MutateTarget, effects: Vec<FileOpsEffect>) -> bool {
+fn submit_effects(s: &mut State, target: MutateTarget, effects: &[FileOpsEffect]) -> bool {
     effects
         .iter()
         .fold(false, |changed, e| changed | submit(s, target, to_request(e)))
@@ -573,9 +573,9 @@ pub(crate) fn tick(s: &mut State) -> bool {
         }
     }
     let trash_ops = std::mem::take(&mut s.trash.outbox_ops);
-    changed |= submit_effects(s, MutateTarget::TrashOps, trash_ops);
+    changed |= submit_effects(s, MutateTarget::TrashOps, &trash_ops);
     let archive_ops = std::mem::take(&mut s.archive.outbox_ops);
-    changed |= submit_effects(s, MutateTarget::ArchiveOps, archive_ops);
+    changed |= submit_effects(s, MutateTarget::ArchiveOps, &archive_ops);
     changed |= drain_trash_view(s);
     changed |= drain_archive_view(s);
     refresh_destinations(s);
@@ -615,7 +615,7 @@ pub(crate) fn section_ready(s: &State) -> bool {
 pub(crate) fn state_json(s: &State) -> serde_json::Value {
     fn variant_name(v: impl std::fmt::Debug) -> String {
         let text = format!("{v:?}");
-        match text.find(|c| c == ' ' || c == '{') {
+        match text.find([' ', '{']) {
             Some(at) => text[..at].to_string(),
             None => text,
         }
