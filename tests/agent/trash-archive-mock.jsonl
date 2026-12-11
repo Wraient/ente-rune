@@ -1,0 +1,86 @@
+# Trash/Archive journey over the stateful loopback mock (slice T4): select two photos
+# and Move to trash, open Trash (days-left), Restore one to album 42, Delete
+# permanently the other, Archive the remaining photo, Unarchive it, back in All.
+# Run: ENTE_TEST_PASSWORD=... ENTE_TEST_EMAIL=... ENTE_TEST_CODE=... \
+#   scripts/agent-drive --mock --mock-trash --clock real \
+#   tests/agent/trash-archive-mock.jsonl
+# Secrets travel only as type_env names; the transcript never carries values.
+
+{"cmd": "wait", "for": {"key": "auth-email-screen"}, "timeout_ms": 60000}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "tap", "key": "auth-email"}
+{"cmd": "type_env", "var": "ENTE_TEST_EMAIL"}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "tap", "key": "auth-primary"}
+{"cmd": "wait", "for": {"key": "auth-code-screen"}, "timeout_ms": 60000, "expect": {"state": {"auth": "EmailCode"}}}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "type_env", "var": "ENTE_TEST_CODE"}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "wait", "for": {"key": "auth-password-screen"}, "timeout_ms": 60000}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "tap", "key": "auth-password"}
+{"cmd": "type_env", "var": "ENTE_TEST_PASSWORD"}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "tap", "key": "auth-primary"}
+{"cmd": "wait", "for": {"key": "root"}, "timeout_ms": 60000, "expect": {"state": {"auth": "SignedIn"}}}
+{"cmd": "wait", "for": {"key": "tile-select-103"}, "timeout_ms": 60000}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000, "expect": {"state": {"gallery": {"items": 3}}}}
+{"cmd": "tap", "key": "tile-select-103"}
+{"cmd": "tap", "key": "tile-select-102"}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000, "expect": {"state": {"gallery_selection": 2}}}
+{"cmd": "tap", "key": "gallery-selection-trash"}
+{"cmd": "wait", "for": {"key": "gallery-ops-confirm-confirm"}, "timeout_ms": 60000}
+{"cmd": "tap", "key": "gallery-ops-confirm-confirm"}
+{"cmd": "snap"}
+{"cmd": "snap"}
+{"cmd": "snap"}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000, "expect": {"state": {"gallery": {"items": 1}}}}
+{"cmd": "tap", "key": "nav-toggle"}
+{"cmd": "wait", "for": {"key": "sidebar-trash"}, "timeout_ms": 60000}
+{"cmd": "tap", "key": "sidebar-trash"}
+{"cmd": "wait", "for": {"key": "trash-tile-103"}, "timeout_ms": 60000}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000, "expect": {"state": {"section": "Trash", "trash": {"items": 2, "days_left": "in 30 days"}}}}
+{"cmd": "tap", "key": "trash-tile-103"}
+{"cmd": "tap", "key": "trash-restore"}
+{"cmd": "wait", "for": {"key": "ops-dest-42"}, "timeout_ms": 60000}
+{"cmd": "tap", "key": "ops-dest-42"}
+{"cmd": "snap"}
+{"cmd": "snap"}
+{"cmd": "snap"}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000, "expect": {"state": {"trash": {"items": 1}}}}
+{"cmd": "tap", "key": "trash-tile-102"}
+{"cmd": "tap", "key": "trash-delete"}
+{"cmd": "wait", "for": {"key": "ops-confirm-confirm"}, "timeout_ms": 60000}
+{"cmd": "tap", "key": "ops-confirm-confirm"}
+{"cmd": "snap"}
+{"cmd": "snap"}
+{"cmd": "snap"}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000, "expect": {"state": {"trash": {"items": 0}}}}
+{"cmd": "tap", "key": "rail-photos"}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000, "expect": {"state": {"gallery": {"items": 2}}}}
+{"cmd": "tap", "key": "tile-select-101"}
+{"cmd": "tap", "key": "gallery-selection-archive"}
+{"cmd": "snap"}
+{"cmd": "snap"}
+{"cmd": "snap"}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000, "expect": {"state": {"gallery": {"items": 1}}}}
+{"cmd": "wait", "for": {"key": "sidebar-archive"}, "timeout_ms": 60000}
+{"cmd": "tap", "key": "sidebar-archive"}
+{"cmd": "wait", "for": {"key": "archive-tile-101"}, "timeout_ms": 60000}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000, "expect": {"state": {"section": "Archive", "archive": {"items": 1}}}}
+{"cmd": "tap", "key": "archive-tile-101"}
+{"cmd": "tap", "key": "archive-unarchive"}
+{"cmd": "snap"}
+{"cmd": "snap"}
+{"cmd": "snap"}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000, "expect": {"state": {"archive": {"items": 0}}}}
+{"cmd": "tap", "key": "rail-photos"}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000, "expect": {"state": {"gallery": {"items": 2}}}}
+{"cmd": "state"}

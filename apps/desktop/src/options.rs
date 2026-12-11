@@ -20,6 +20,9 @@ pub struct Options {
     /// `--mock-album`: the mock serves one owned album and the upload object
     /// routes, so a `drop_files` journey can upload end to end.
     pub mock_album: bool,
+    /// `--mock-trash`: the mock serves album 42 with three synced photos and the
+    /// trash/archive mutation routes, so a trash journey runs end to end.
+    pub mock_trash: bool,
     /// `--profile-dir DIR`: engine data/cache/scratch under DIR instead of the profile.
     pub profile_dir: Option<PathBuf>,
     /// `--run-dir DIR`: evidence directory for the transcript, snaps and dumps.
@@ -37,7 +40,7 @@ pub struct Options {
     pub rune: Vec<String>,
 }
 
-pub const USAGE: &str = "ente-desktop [--fixture N] [--bench [OUT.json]] [--report] [--agent [--mock [--mock-items N] [--mock-album] | --profile-dir DIR] [--run-dir DIR] [--clock virtual|real] [--size WxH] [--scale S] [--theme light|dark]] [rune flags; --scene/--snap use --fixture or an empty synthetic gallery, never the account engine; --help lists them]";
+pub const USAGE: &str = "ente-desktop [--fixture N] [--bench [OUT.json]] [--report] [--agent [--mock [--mock-items N] [--mock-album] [--mock-trash] | --profile-dir DIR] [--run-dir DIR] [--clock virtual|real] [--size WxH] [--scale S] [--theme light|dark]] [rune flags; --scene/--snap use --fixture or an empty synthetic gallery, never the account engine; --help lists them]";
 
 impl Options {
     /// Whether Rune's forwarded flags select a named scene or a headless run (`--snap`,
@@ -138,6 +141,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
                 out.mock_items = Some(parse_count(&mut args, "--mock-items")?);
             }
             "--mock-album" => out.mock_album = true,
+            "--mock-trash" => out.mock_trash = true,
             "--clock" => {
                 let which = args.next().ok_or("--clock needs virtual or real")?;
                 match which.as_str() {
@@ -201,6 +205,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
         if out.mock_album {
             return Err("--mock-album needs --agent".into());
         }
+        if out.mock_trash {
+            return Err("--mock-trash needs --agent".into());
+        }
         if out.profile_dir.is_some() {
             return Err("--profile-dir needs --agent".into());
         }
@@ -210,6 +217,12 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
         if saw_clock {
             return Err("--clock needs --agent".into());
         }
+    }
+    if out.mock_trash && !out.mock {
+        return Err("--mock-trash needs --mock".into());
+    }
+    if out.mock_trash && (out.mock_album || out.mock_items.is_some()) {
+        return Err("--mock-trash cannot combine with --mock-album or --mock-items".into());
     }
     if out.mock_album && !out.mock {
         // Without --mock the flag would silently do nothing while the

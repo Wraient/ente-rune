@@ -343,7 +343,14 @@ fn sync_done_clears_tombstones() {
             trash: 0,
         })),
     );
-    assert_eq!(m.tombstones.len(), 0, "SyncDone retires the sync's tombstones");
+    assert_eq!(
+        m.tombstones.len(),
+        1,
+        "tombstones survive SyncDone so a later sync's restore still finds them"
+    );
+    // The SyncDone reload owns the final list: completing it retires the tombstones.
+    step(&mut m, GalleryEvent::Engine(EngineEvent::Timeline(vec![])));
+    assert_eq!(m.tombstones.len(), 0, "the completed reload retires tombstones");
 }
 
 #[test]

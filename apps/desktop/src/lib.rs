@@ -28,6 +28,8 @@ mod boot_tests;
 mod chrome;
 #[cfg(any(test, debug_assertions, feature = "tooling"))]
 mod mock_accounts_tests;
+#[cfg(any(test, debug_assertions, feature = "tooling"))]
+mod mock_trash_tests;
 pub mod options;
 mod report;
 #[cfg(test)]
@@ -197,8 +199,7 @@ pub struct State {
     pub(crate) upload_drop_over: bool,
     pub auth: LoginView,
     pub viewer: ente_feature_viewer::view::ViewerView,
-    /// Trash/Archive screens and their engine link (`trash_link`); gallery-originated
-    /// file ops run on `gallery_ops` with dialogs from `trash_dialog`.
+    /// Trash/Archive screens + link; gallery file ops run on `gallery_ops`.
     pub trash: ente_feature_trash::view::TrashScreen,
     pub archive: ente_feature_trash::view::ArchiveScreen,
     pub gallery_ops: ente_feature_trash::FileOpsState,

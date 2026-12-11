@@ -320,6 +320,33 @@ fn a_failed_count_read_keeps_the_ledger_for_the_retry() -> Result<()> {
 }
 
 #[test]
+fn a_finished_sync_keeps_removed_ids_for_a_later_restore() -> Result<()> {
+    // Cross-sync restores (un-trash commits in its own sync, which removes nothing):
+    // the removal ledger must survive `finish` so the next stage still probes the ids.
+    let events = test_events();
+    let store = Arc::new(Mutex::new(replica_with_file(1)?));
+    let ledger = Arc::new(Mutex::new(replica::RemovalLedger::default()));
+    lock(&ledger).record(3, vec![1]);
+    replica::publish_sync_done(&events, &ledger, 3, || {
+        Ok(ente_store::Counts {
+            collections: 1,
+            files: 1,
+            trash: 0,
+        })
+    })?;
+    assert_eq!(lock(&ledger).tracked(), [1], "finish must keep same-generation ids");
+    replica::report_stage(&events, store.as_ref(), &ledger, 3, Vec::new())?;
+    assert!(
+        lock(&events.queue)
+            .iter()
+            .any(|e| matches!(e, Event::FilesRestored { ids, .. } if ids == &[1])),
+        "later restore did not publish"
+    );
+    assert!(lock(&ledger).tracked().is_empty(), "visible ids retire on the probe");
+    Ok(())
+}
+
+#[test]
 fn ledger_resets_with_the_generation_and_stops_tracking_after_overflow() {
     let mut ledger = replica::RemovalLedger::default();
     assert!(matches!(ledger.record(3, vec![7]), replica::Recorded::Ids(ids) if ids == [7]));

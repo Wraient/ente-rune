@@ -104,7 +104,9 @@ impl Driver {
                 .ok_or("--mock needs ENTE_TEST_PASSWORD in the environment")?;
             crate::mock_accounts_tests::once_mock_keyring();
             // `expose` borrows only for this call; the stored `Secret` keeps owning it.
-            let server = if options.mock_album {
+            let server = if options.mock_trash {
+                crate::mock_accounts_tests::MockAccounts::start_with_trash_library(password.expose())
+            } else if options.mock_album {
                 crate::mock_accounts_tests::MockAccounts::start_with_upload_album(password.expose())
             } else if options.mock_items.is_some() {
                 crate::mock_accounts_tests::MockAccounts::start_with_empty_library(password.expose())
