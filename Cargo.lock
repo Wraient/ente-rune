@@ -1532,7 +1532,12 @@ dependencies = [
 name = "ente-feature-hidden"
 version = "0.1.0"
 dependencies = [
+ "ente-media",
+ "ente-store",
  "ente-sync",
+ "ente-ui",
+ "rune",
+ "zeroize",
 ]
 
 [[package]]

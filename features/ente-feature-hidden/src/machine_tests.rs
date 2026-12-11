@@ -355,9 +355,5 @@ fn engine_unhide_retry_after_partial_progress_finishes_remaining() {}
 fn engine_unhide_moves_to_destination() {}
 
 #[test]
-#[ignore = "H2: Hidden screens over Query::Hidden and Albums{Hidden}"]
-fn hidden_screens_page_and_offer_unhide() {}
-
-#[test]
 #[ignore = "H3: shell wiring, gate dialog, serialized mutation routing"]
 fn shell_wires_gate_and_ops() {}

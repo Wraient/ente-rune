@@ -8,6 +8,11 @@
 //! (`gallery/media/use-selection-shortcuts.ts:62`), Ctrl/Cmd+A selects all
 //! (`use-selection-shortcuts.ts:63-68`).
 //!
+//! The bar's Hide action is offered by All, album and search views
+//! (`utils/file-actions.ts:87,99,165,179`); its intent moves to the hidden-ops machine in the
+//! shell (features never depend on each other). The hidden section's own Unhide action lives
+//! in `ente-feature-hidden`.
+//!
 //! The machine owns no I/O: `step` returns effects the caller runs. Action-bar
 //! presses emit intent effects carrying [`SelectionFile`]s (id + owner); the
 //! trash machine owns the owner filter (design doc, "Only owned files").
@@ -88,6 +93,9 @@ pub enum SelectionEvent {
     ActionMoveToTrash,
     /// Action bar: archive the selection.
     ActionArchive,
+    /// Action bar: hide the selection (All, album and search views,
+    /// `utils/file-actions.ts:87,99,165,179`).
+    ActionHide,
     /// The timeline changed: prune gone files and a gone anchor.
     ItemsChanged,
 }
@@ -100,6 +108,8 @@ pub enum SelectionEffect {
     MoveToTrash { files: Vec<SelectionFile> },
     /// Host intent: archive these files.
     Archive { files: Vec<SelectionFile> },
+    /// Host intent: hide these files through the hidden-ops machine.
+    Hide { files: Vec<SelectionFile> },
 }
 
 impl SelectionState {
@@ -335,6 +345,7 @@ pub fn step(state: &mut SelectionState, event: SelectionEvent, items: &[Item]) -
         (false, SelectionEvent::ClearRequested) => {}
         (false, SelectionEvent::ActionMoveToTrash) => {}
         (false, SelectionEvent::ActionArchive) => {}
+        (false, SelectionEvent::ActionHide) => {}
         (false, SelectionEvent::ItemsChanged) => {}
         (true, SelectionEvent::TilePressed { id, shift } | SelectionEvent::CheckboxPressed { id, shift }) => {
             let index = index_map(items);
@@ -377,6 +388,9 @@ pub fn step(state: &mut SelectionState, event: SelectionEvent, items: &[Item]) -
         (true, SelectionEvent::ActionArchive) => {
             fx.push(SelectionEffect::Archive { files: files.clone() });
         }
+        (true, SelectionEvent::ActionHide) => {
+            fx.push(SelectionEffect::Hide { files: files.clone() });
+        }
         (true, SelectionEvent::ItemsChanged) => {
             let before = (files.len(), anchor);
             let selected = id_set(&files);
@@ -395,4 +409,33 @@ pub fn step(state: &mut SelectionState, event: SelectionEvent, items: &[Item]) -
     }
     *state = finish(files, anchor);
     fx
+}
+
+#[cfg(test)]
+mod hide_tests {
+    use super::*;
+    use crate::FileKind;
+    use jiff::civil::Date;
+
+    fn item(id: i64) -> Item {
+        Item {
+            id,
+            owner_id: 7,
+            creation_time: 0,
+            day: Date::constant(2024, 1, 1),
+            kind: FileKind::Image,
+        }
+    }
+
+    /// All, album and search share this bar, so the one selecting state stands for all three
+    /// (`utils/file-actions.ts:87,99,165,179`). Idle presses emit nothing.
+    #[test]
+    fn hide_is_offered_while_selecting() {
+        let items = [item(1), item(2)];
+        let mut state = SelectionState::None;
+        assert!(step(&mut state, SelectionEvent::ActionHide, &items).is_empty());
+        step(&mut state, SelectionEvent::SelectAll, &items);
+        let fx = step(&mut state, SelectionEvent::ActionHide, &items);
+        assert!(matches!(fx.as_slice(), [SelectionEffect::Hide { files }] if files.len() == 2));
+    }
 }

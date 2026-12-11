@@ -1,9 +1,12 @@
 //! Pure transitions for both machines: every state × event pair named,
 //! unhandled pairs return no effects and change nothing.
 
+use zeroize::Zeroizing;
+
 use crate::machine::{
     AUTH_WINDOW_MICROS, HiddenGateEffect, HiddenGateEvent, HiddenGateState, HiddenOpsEffect, HiddenOpsEvent,
-    HiddenOpsState, PendingOp, ReplyClass, classify, effect_for, mint, owned_files,
+    HiddenOpsState, HiddenPasswordEffect, HiddenPasswordEvent, HiddenPasswordHint, HiddenPasswordPhase,
+    HiddenPasswordShown, HiddenPasswordState, PendingOp, ReplyClass, classify, effect_for, mint, owned_files,
 };
 
 /// Enters `Pending` with its effect, or restores when no attempt can be minted.
@@ -310,5 +313,69 @@ pub fn step_hidden_ops(state: &mut HiddenOpsState, event: HiddenOpsEvent) -> Vec
                 vec![]
             }
         },
+    }
+}
+
+#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
+pub fn step_hidden_password(state: &mut HiddenPasswordState, event: HiddenPasswordEvent) -> Vec<HiddenPasswordEffect> {
+    use HiddenPasswordPhase as P;
+    match event {
+        HiddenPasswordEvent::Edited => {
+            if state.phase == P::Editing {
+                state.hint = HiddenPasswordHint::None;
+            }
+            vec![]
+        }
+        HiddenPasswordEvent::ToggleShown => {
+            if state.phase == P::Editing {
+                state.shown = match state.shown {
+                    HiddenPasswordShown::Hidden => HiddenPasswordShown::Shown,
+                    HiddenPasswordShown::Shown => HiddenPasswordShown::Hidden,
+                };
+                state.edit.set_revealed(state.shown == HiddenPasswordShown::Shown);
+            }
+            vec![]
+        }
+        HiddenPasswordEvent::Submitted { attempt } => {
+            if state.phase != P::Editing {
+                return vec![];
+            }
+            if state.edit.text.is_empty() {
+                state.hint = HiddenPasswordHint::Required;
+                return vec![];
+            }
+            state.phase = P::Verifying;
+            state.hint = HiddenPasswordHint::None;
+            // Official keeps the form value on a failed verify (`verify-master-password.ts`
+            // sets a field error; the input keeps its text). The copy is zeroized when the
+            // engine request drops; the secure editor keeps the original for correction.
+            vec![HiddenPasswordEffect::VerifyPassword {
+                attempt,
+                password: Zeroizing::new(state.edit.text.clone()),
+            }]
+        }
+        HiddenPasswordEvent::Answered { ok } => {
+            if state.phase != P::Verifying {
+                return vec![];
+            }
+            state.phase = P::Editing;
+            if ok {
+                state.edit.clear();
+                state.shown = HiddenPasswordShown::Hidden;
+                state.edit.set_revealed(false);
+                state.hint = HiddenPasswordHint::None;
+            } else {
+                state.hint = HiddenPasswordHint::Incorrect;
+            }
+            vec![]
+        }
+        HiddenPasswordEvent::Dismissed | HiddenPasswordEvent::Reset => {
+            state.edit.clear();
+            state.shown = HiddenPasswordShown::Hidden;
+            state.edit.set_revealed(false);
+            state.hint = HiddenPasswordHint::None;
+            state.phase = P::Editing;
+            vec![]
+        }
     }
 }

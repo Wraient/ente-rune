@@ -6,6 +6,8 @@
 //! act at once (`CollectionHeader.tsx:486-502`).
 
 use ente_sync::{MutateReply, SourcedFile};
+use rune::TextEdit;
+use zeroize::Zeroizing;
 
 /// Next attempt plus successor; `None` at exhaustion (0 is never minted).
 pub(crate) fn mint(next: u64) -> Option<(u64, u64)> {
@@ -203,5 +205,112 @@ pub(crate) fn classify(reply: MutateReply, attempt: u64, op: &PendingOp) -> Opti
         | R::TrashEmptied { .. }
         | R::Restored { .. }
         | R::FileVisibilitySet { .. } => None,
+    }
+}
+
+/// Reveal state of the re-authentication password field (official `showPassword`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HiddenPasswordShown {
+    #[default]
+    Hidden,
+    Shown,
+}
+
+/// The field's inline hint (`Required` / `Incorrect password`, `translation.json:43,1201`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HiddenPasswordHint {
+    #[default]
+    None,
+    Required,
+    Incorrect,
+}
+
+/// The dialog's phase. `Verifying` disables the field and both buttons until the engine's
+/// `PasswordVerified` answers (`SingleInputForm.tsx` disables while `isSubmitting`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HiddenPasswordPhase {
+    #[default]
+    Editing,
+    Verifying,
+}
+
+/// Password dialog state. The buffer is Rune's secure [`TextEdit`] (wiped, masked, no a11y text,
+/// OS secure keyboard; `rune-edit/src/secure.rs:50-86`) and lives only here, never in a gate
+/// state/event/effect.
+pub struct HiddenPasswordState {
+    pub(crate) edit: TextEdit,
+    pub(crate) shown: HiddenPasswordShown,
+    pub(crate) hint: HiddenPasswordHint,
+    pub(crate) phase: HiddenPasswordPhase,
+}
+
+impl Default for HiddenPasswordState {
+    fn default() -> Self {
+        Self {
+            edit: TextEdit::new("").secure(),
+            shown: HiddenPasswordShown::Hidden,
+            hint: HiddenPasswordHint::None,
+            phase: HiddenPasswordPhase::Editing,
+        }
+    }
+}
+
+impl HiddenPasswordState {
+    /// Preset the secure buffer (fixture scenes and tests only; real typing goes through Rune).
+    pub fn set_password(&mut self, password: &str) {
+        self.edit.replace_text(password);
+        self.hint = HiddenPasswordHint::None;
+        self.phase = HiddenPasswordPhase::Editing;
+    }
+
+    pub fn hint(&self) -> HiddenPasswordHint {
+        self.hint
+    }
+
+    pub fn shown(&self) -> HiddenPasswordShown {
+        self.shown
+    }
+
+    pub fn phase(&self) -> HiddenPasswordPhase {
+        self.phase
+    }
+
+    pub fn is_verifying(&self) -> bool {
+        self.phase == HiddenPasswordPhase::Verifying
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HiddenPasswordEvent {
+    Edited,
+    ToggleShown,
+    /// Submit under the gate's live attempt; sends a zeroizing copy and keeps the typed text
+    /// for correction, as official's form value survives a failed verify.
+    Submitted {
+        attempt: u64,
+    },
+    /// The engine's `PasswordVerified` answer for the live attempt.
+    Answered {
+        ok: bool,
+    },
+    Dismissed,
+    /// A new prompt opens: empty the buffer, hide the value and clear the phase.
+    Reset,
+}
+
+pub enum HiddenPasswordEffect {
+    /// The shell sends `Command::Account(AccountRequest::VerifyPassword { attempt, password })`.
+    VerifyPassword { attempt: u64, password: Zeroizing<String> },
+}
+
+impl std::fmt::Debug for HiddenPasswordEffect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::VerifyPassword { attempt, .. } => f
+                .debug_struct("VerifyPassword")
+                .field("attempt", attempt)
+                .field("password", &"[REDACTED]")
+                .finish(),
+        }
     }
 }
