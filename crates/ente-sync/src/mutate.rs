@@ -191,7 +191,7 @@ pub(crate) async fn execute(
 
 /// Retryable statuses and transport failures are worth retrying unchanged;
 /// everything else is permanent. Raw server text never leaves this module.
-fn classify(error: ente_core::http::Error) -> MutateFailure {
+fn classify(error: &ente_core::http::Error) -> MutateFailure {
     if error.is_retryable() || error.is_connect() || error.is_timeout() {
         MutateFailure::Transient
     } else {
@@ -206,8 +206,12 @@ async fn request(session: &Client, put: bool, path: &str, body: &Value) -> Resul
     } else {
         session.api.post(path)
     };
-    let response = builder.json(body).send().await.map_err(classify)?;
-    response.error_for_code().await.map(|_| ()).map_err(classify)
+    let response = builder.json(body).send().await.map_err(|error| classify(&error))?;
+    response
+        .error_for_code()
+        .await
+        .map(|_| ())
+        .map_err(|error| classify(&error))
 }
 
 /// One authenticated POST answering its JSON body (collection creation,
@@ -219,10 +223,10 @@ async fn post_json(session: &Client, path: &str, body: &Value) -> Result<Value, 
         .json(body)
         .send()
         .await
-        .map_err(classify)?
+        .map_err(|error| classify(&error))?
         .error_for_code()
         .await
-        .map_err(classify)?
+        .map_err(|error| classify(&error))?
         .json()
         .await
         .map_err(|_| MutateFailure::Permanent)

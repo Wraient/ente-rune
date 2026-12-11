@@ -770,7 +770,7 @@ async fn transient_fail_closed_and_stale_attempts_post_nothing() -> Result<()> {
 }
 #[tokio::test(flavor = "current_thread")]
 async fn mutation_during_running_sync_queues_reconcile_sync() -> Result<()> {
-    let (_dir, _world, mock, mut runner) = setup(vec![200])?;
+    let (_dir, _world, _mock, mut runner) = setup(vec![200])?;
     runner.apply(EngineEvent::SyncRequested).await;
     let req = MutateRequest::MoveToTrash {
         attempt: 32,

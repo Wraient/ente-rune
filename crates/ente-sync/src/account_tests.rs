@@ -25,11 +25,11 @@ struct ValidityMock {
     origin: String,
     hits: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<Result<()>>>,
+    thread: Option<std::thread::JoinHandle<anyhow::Result<()>>>,
 }
 
 impl ValidityMock {
-    fn start(status: u16, body: String) -> Result<Self> {
+    fn start(status: u16, body: String) -> anyhow::Result<Self> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let origin = format!("http://{}", listener.local_addr()?);
@@ -97,7 +97,7 @@ fn test_events() -> Events {
     }
 }
 
-fn client(origin: &str) -> Result<Arc<Client>> {
+fn client(origin: &str) -> anyhow::Result<Arc<Client>> {
     Ok(Arc::new(Client {
         session: Session::new(
             ApiConfig::new(origin.into()),
@@ -131,7 +131,7 @@ fn verify(attempt: u64, password: &str) -> AccountRequest {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn right_password_verifies_and_wrong_password_does_not() -> Result<()> {
+async fn right_password_verifies_and_wrong_password_does_not() -> anyhow::Result<()> {
     let generated = generate_keys_with_strength("correct-horse-battery", KeyDerivationStrength::Interactive)
         .map_err(anyhow::Error::from)?;
     let body = json!({
@@ -167,7 +167,7 @@ async fn right_password_verifies_and_wrong_password_does_not() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn verify_fails_closed_without_a_session_or_on_a_server_error() -> Result<()> {
+async fn verify_fails_closed_without_a_session_or_on_a_server_error() -> anyhow::Result<()> {
     let mock = ValidityMock::start(500, "{}".into())?;
     let events = test_events();
     handle(Some(client(&mock.origin)?), &events, verify(5, "any-password")).await;
