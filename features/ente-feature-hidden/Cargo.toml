@@ -1,0 +1,14 @@
+[package]
+name = "ente-feature-hidden"
+description = "Hidden photos/albums UI: explicit HiddenGate and HiddenOps state machines over the engine mutate contract."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ente-sync.workspace = true
+
+[lints]
+workspace = true

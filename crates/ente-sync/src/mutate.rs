@@ -1,15 +1,20 @@
-//! Write commands for library mutations: trash, permanent delete, restore and
-//! visibility (archive). One terminal [`MutateReply`] per admitted request,
+//! Write commands for library mutations: trash, permanent delete, restore,
+//! visibility (archive, hidden) and hide/unhide file moves. One terminal
+//! [`MutateReply`] per admitted request,
 //! echoing the caller-minted attempt; only that reply applies.
 //! Official endpoints at rev `82415edd`: `POST /files/trash` (`collection.ts:786`),
 //! `POST /trash/delete` (`:804`), `POST /trash/empty` (`trash.ts:147`), `POST /collections/restore-files`
 //! (`collection.ts:425`), `PUT` magic-metadata (`file.ts:90`, `collection.ts:1071,1123`). File ids only.
 
-/// Visibility a mutation can set; `Hidden` is deliberately absent (out of scope).
+/// Visibility a mutation can set (`ItemVisibility`, `file-metadata.ts:56`):
+/// 0 visible, 1 archived, 2 hidden. File *hiding* (`hideFiles`,
+/// `collection.ts:1320`) moves memberships and does not set this on the
+/// file; album hiding and the viewer visibility update do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LibraryVisibility {
     Visible,
     Archived,
+    Hidden,
 }
 
 /// One library mutation. `attempt` is caller-minted and echoed verbatim by the
@@ -28,17 +33,34 @@ pub enum MutateRequest {
         collection: i64,
         files: Vec<i64>,
     },
-    /// Set individually archived/visible on files (`/files/magic-metadata`).
+    /// Set individually archived/visible/hidden on files (`/files/magic-metadata`).
     SetFileVisibility {
         attempt: u64,
         files: Vec<i64>,
         visibility: LibraryVisibility,
     },
-    /// Set archived/visible on one album (owned or sharee magic-metadata route).
+    /// Set archived/visible/hidden on one album (owned or sharee route).
     SetCollectionVisibility {
         attempt: u64,
         collection: i64,
         visibility: LibraryVisibility,
+    },
+    /// Hide files (`hideFiles`, `collection.ts:1320`): each owned membership
+    /// moves to the default-hidden collection (`/collections/move-files`,
+    /// keys re-wrapped); a membership in a shared collection is removed
+    /// (`/collections/v3/remove-files`, `collection.ts:916`). The engine
+    /// resolves the destination (find-or-create the user's default-hidden
+    /// album) and every source collection from the replica; callers send
+    /// owned file ids only.
+    HideFiles { attempt: u64, files: Vec<i64> },
+    /// Unhide files: move each file from its hidden membership(s) to
+    /// `collection` (`moveToCollection`, `collection.ts:439`), clearing any
+    /// legacy own-file hidden visibility. The engine groups files by their
+    /// replica membership collections; callers send owned file ids only.
+    UnhideFiles {
+        attempt: u64,
+        collection: i64,
+        files: Vec<i64>,
     },
 }
 
@@ -50,7 +72,9 @@ impl MutateRequest {
             | Self::EmptyTrash { attempt, .. }
             | Self::Restore { attempt, .. }
             | Self::SetFileVisibility { attempt, .. }
-            | Self::SetCollectionVisibility { attempt, .. } => *attempt,
+            | Self::SetCollectionVisibility { attempt, .. }
+            | Self::HideFiles { attempt, .. }
+            | Self::UnhideFiles { attempt, .. } => *attempt,
         }
     }
 }
@@ -80,6 +104,8 @@ pub enum MutateReply {
     Restored { attempt: u64, collection: i64 },
     FileVisibilitySet { attempt: u64 },
     CollectionVisibilitySet { attempt: u64, collection: i64 },
+    FilesHidden { attempt: u64 },
+    FilesUnhidden { attempt: u64, collection: i64 },
     Failed { attempt: u64, reason: MutateFailure },
     Refused { attempt: u64, reason: MutateRefusal },
 }
@@ -93,6 +119,8 @@ impl MutateReply {
             | Self::Restored { attempt, .. }
             | Self::FileVisibilitySet { attempt }
             | Self::CollectionVisibilitySet { attempt, .. }
+            | Self::FilesHidden { attempt }
+            | Self::FilesUnhidden { attempt, .. }
             | Self::Failed { attempt, .. }
             | Self::Refused { attempt, .. } => *attempt,
         }
@@ -172,6 +200,7 @@ fn visibility_value(visibility: LibraryVisibility) -> i64 {
     match visibility {
         LibraryVisibility::Visible => 0,
         LibraryVisibility::Archived => 1,
+        LibraryVisibility::Hidden => 2,
     }
 }
 
@@ -415,6 +444,10 @@ async fn run(
                 collection: *collection,
             })
         }
+        // H1 lands the move-files/remove-files execution (default-hidden
+        // find-or-create, per-source grouping, key re-wrap like Restore);
+        // until then every hide/unhide fails closed and syncs nothing.
+        MutateRequest::HideFiles { .. } | MutateRequest::UnhideFiles { .. } => permanent(),
     }
 }
 
