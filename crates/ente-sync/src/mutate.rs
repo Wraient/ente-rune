@@ -17,6 +17,15 @@ pub enum LibraryVisibility {
     Hidden,
 }
 
+/// One selected file with the collection it was selected in: its viewed
+/// membership. Hide/unhide move exactly this membership (official
+/// `EnteFile.collectionID`), never every membership the file has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourcedFile {
+    pub id: i64,
+    pub collection: i64,
+}
+
 /// One library mutation. `attempt` is caller-minted and echoed verbatim by the
 /// reply. Engine batches at 1,000 (`file.ts:19`); a failure stops later batches.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,22 +54,24 @@ pub enum MutateRequest {
         collection: i64,
         visibility: LibraryVisibility,
     },
-    /// Hide files (`hideFiles`, `collection.ts:1320`): each owned membership
-    /// moves to the default-hidden collection (`/collections/move-files`,
-    /// keys re-wrapped); a membership in a shared collection is removed
-    /// (`/collections/v3/remove-files`, `collection.ts:916`). The engine
-    /// resolves the destination (find-or-create the user's default-hidden
-    /// album) and every source collection from the replica; callers send
-    /// owned file ids only.
-    HideFiles { attempt: u64, files: Vec<i64> },
-    /// Unhide files: move each file from its hidden membership(s) to
-    /// `collection` (`moveToCollection`, `collection.ts:439`), clearing any
-    /// legacy own-file hidden visibility. The engine groups files by their
-    /// replica membership collections; callers send owned file ids only.
+    /// Hide files (`hideFiles`, `collection.ts:1326-1346`): grouped by viewed
+    /// source (`SourcedFile.collection`); default-hidden group skipped
+    /// (`:1329`). Owned source moves to default-hidden
+    /// (`/collections/move-files`, re-wrapped); shared removed
+    /// (`collection.ts:816`). Exactly the carried membership moves. The
+    /// engine MUST make replay safe: a group whose membership is already
+    /// at the destination is skipped (never an error), a failure stops
+    /// later groups, and committed groups stay committed — so a caller
+    /// retry resending every original membership finishes only the rest.
+    HideFiles { attempt: u64, files: Vec<SourcedFile> },
+    /// Unhide files (`moveToCollection`, `collection.ts:439`): per carried
+    /// source, move to `collection`; same replay obligation as `HideFiles`
+    /// (already-there groups skip, failures stop later groups); clear
+    /// legacy own-hidden visibility.
     UnhideFiles {
         attempt: u64,
         collection: i64,
-        files: Vec<i64>,
+        files: Vec<SourcedFile>,
     },
 }
 

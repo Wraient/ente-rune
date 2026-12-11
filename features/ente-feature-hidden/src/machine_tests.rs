@@ -1,16 +1,26 @@
 //! Transition pins for both machines; ignored stubs name the slices that land
 //! the engine execution (H1), screens (H2) and shell wiring (H3).
 
-use ente_sync::{LibraryVisibility, MutateFailure, MutateReply};
+use ente_sync::{MutateFailure, MutateReply, SourcedFile};
 
 use crate::machine::{
     AUTH_WINDOW_MICROS, HiddenGateEffect, HiddenGateEvent, HiddenGateState, HiddenOpsEffect, HiddenOpsEvent,
-    HiddenOpsState, PendingOp, SelectionFile,
+    HiddenOpsState, MAX_HIDDEN_SELECTION, PendingOp, SelectionFile,
 };
 use crate::step::{step_hidden_gate, step_hidden_ops};
 
 fn sel(ids: &[i64], owner: i64) -> Vec<SelectionFile> {
-    ids.iter().map(|&id| SelectionFile { id, owner_id: owner }).collect()
+    ids.iter()
+        .map(|&id| SelectionFile {
+            id,
+            owner_id: owner,
+            collection_id: 100,
+        })
+        .collect()
+}
+
+fn sourced(id: i64, collection: i64) -> SourcedFile {
+    SourcedFile { id, collection }
 }
 
 #[test]
@@ -181,13 +191,24 @@ fn gate_dismiss_relocks_exit_keeps_window_session_end_clears() {
 fn hide_files_filters_to_owned_and_sends_only_owned_files() {
     let mut s = HiddenOpsState::default();
     let mut files = sel(&[1, 2], 7);
-    files.push(SelectionFile { id: 3, owner_id: 8 });
+    files.push(SelectionFile {
+        id: 3,
+        owner_id: 8,
+        collection_id: 100,
+    });
+    // Same file viewed in two albums stays two sourced memberships: hide
+    // moves exactly the membership each selection row names.
+    files.push(SelectionFile {
+        id: 1,
+        owner_id: 7,
+        collection_id: 200,
+    });
     let fx = step_hidden_ops(&mut s, HiddenOpsEvent::HideFilesRequested { files, user_id: 7 });
     assert_eq!(
         fx,
         vec![HiddenOpsEffect::HideFiles {
             attempt: 1,
-            files: vec![1, 2]
+            files: vec![sourced(1, 100), sourced(2, 100), sourced(1, 200)]
         }]
     );
     let fx = step_hidden_ops(
@@ -218,6 +239,15 @@ fn empty_owned_selection_is_a_noop_everywhere() {
 }
 
 #[test]
+fn oversized_selection_refuses_whole_instead_of_truncating() {
+    let mut s = HiddenOpsState::default();
+    let files = sel(&vec![1; MAX_HIDDEN_SELECTION + 1], 7);
+    let fx = step_hidden_ops(&mut s, HiddenOpsEvent::HideFilesRequested { files, user_id: 7 });
+    assert_eq!(fx, vec![HiddenOpsEffect::OversizedSelection]);
+    assert_eq!(s, HiddenOpsState::Idle { next_attempt: 1 });
+}
+
+#[test]
 fn unhide_waits_for_destination_then_sends_it() {
     let mut s = HiddenOpsState::default();
     let fx = step_hidden_ops(
@@ -231,7 +261,7 @@ fn unhide_waits_for_destination_then_sends_it() {
     assert_eq!(
         s,
         HiddenOpsState::ChoosingDestination {
-            files: vec![5],
+            files: vec![sourced(5, 100)],
             selector: 1,
             next_attempt: 2
         }
@@ -248,7 +278,7 @@ fn unhide_waits_for_destination_then_sends_it() {
     assert_eq!(
         s,
         HiddenOpsState::ChoosingDestination {
-            files: vec![5],
+            files: vec![sourced(5, 100)],
             selector: 1,
             next_attempt: 2
         }
@@ -265,37 +295,7 @@ fn unhide_waits_for_destination_then_sends_it() {
         vec![HiddenOpsEffect::UnhideFiles {
             attempt: 2,
             collection: 42,
-            files: vec![5]
-        }]
-    );
-}
-
-#[test]
-fn album_hide_unhide_send_hidden_and_visible() {
-    let mut s = HiddenOpsState::default();
-    let fx = step_hidden_ops(&mut s, HiddenOpsEvent::HideAlbumRequested { collection: 9 });
-    assert_eq!(
-        fx,
-        vec![HiddenOpsEffect::SetCollectionVisibility {
-            attempt: 1,
-            collection: 9,
-            visibility: LibraryVisibility::Hidden
-        }]
-    );
-    step_hidden_ops(
-        &mut s,
-        HiddenOpsEvent::EngineReply(MutateReply::CollectionVisibilitySet {
-            attempt: 1,
-            collection: 9,
-        }),
-    );
-    let fx = step_hidden_ops(&mut s, HiddenOpsEvent::UnhideAlbumRequested { collection: 9 });
-    assert_eq!(
-        fx,
-        vec![HiddenOpsEffect::SetCollectionVisibility {
-            attempt: 2,
-            collection: 9,
-            visibility: LibraryVisibility::Visible
+            files: vec![sourced(5, 100)]
         }]
     );
 }
@@ -304,7 +304,9 @@ fn album_hide_unhide_send_hidden_and_visible() {
 fn stale_and_foreign_replies_change_nothing_failed_retries_fresh() {
     let mut s = HiddenOpsState::Pending {
         attempt: 4,
-        op: PendingOp::HideFiles { files: vec![1] },
+        op: PendingOp::HideFiles {
+            files: vec![sourced(1, 100)],
+        },
         next_attempt: 5,
     };
     for reply in [
@@ -331,7 +333,7 @@ fn stale_and_foreign_replies_change_nothing_failed_retries_fresh() {
         fx,
         vec![HiddenOpsEffect::HideFiles {
             attempt: 5,
-            files: vec![1]
+            files: vec![sourced(1, 100)]
         }]
     );
 }
@@ -339,6 +341,14 @@ fn stale_and_foreign_replies_change_nothing_failed_retries_fresh() {
 #[test]
 #[ignore = "H1: engine move-files execution behind a mock server"]
 fn engine_hide_moves_owned_memberships_to_default_hidden() {}
+
+#[test]
+#[ignore = "H1: mock-server fixture: first source moves, second fails; Retry finishes only the rest"]
+fn engine_hide_retry_after_partial_progress_finishes_remaining() {}
+
+#[test]
+#[ignore = "H1: mock-server fixture: same partial-progress replay for UnhideFiles"]
+fn engine_unhide_retry_after_partial_progress_finishes_remaining() {}
 
 #[test]
 #[ignore = "H1: engine unhide groups by source and clears legacy own-hidden"]

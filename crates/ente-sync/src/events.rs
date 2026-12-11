@@ -164,6 +164,7 @@ impl Events {
                         | Event::ThumbnailsOverloaded { .. }
                         | Event::QueryAnswer { .. }
                         | Event::Mutate(_)
+                        | Event::PasswordVerified { .. }
                 )
             };
             let is_auth = |e: &Event| matches!(e, Event::AuthChanged(_));

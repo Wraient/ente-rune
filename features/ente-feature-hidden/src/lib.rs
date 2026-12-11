@@ -1,6 +1,4 @@
-//! Hidden photos/albums flows over the mutate contract: [`machine`] types,
-//! [`step`] transitions. Views and shell wiring land in H2/H3
-//! (`docs/design/hidden.md`).
+//! Hidden flows over the mutate contract (`docs/design/hidden.md`).
 
 #![forbid(unsafe_code)]
 
@@ -12,6 +10,6 @@ mod machine_tests;
 
 pub use machine::{
     AUTH_WINDOW_MICROS, HiddenGateEffect, HiddenGateEvent, HiddenGateState, HiddenOpsEffect, HiddenOpsEvent,
-    HiddenOpsState, PendingOp, SelectionFile,
+    HiddenOpsState, MAX_HIDDEN_SELECTION, PendingOp, SelectionFile,
 };
 pub use step::{step_hidden_gate, step_hidden_ops};

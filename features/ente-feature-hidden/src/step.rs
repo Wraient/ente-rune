@@ -1,11 +1,9 @@
 //! Pure transitions for both machines: every state × event pair named,
 //! unhandled pairs return no effects and change nothing.
 
-use ente_sync::LibraryVisibility;
-
 use crate::machine::{
     AUTH_WINDOW_MICROS, HiddenGateEffect, HiddenGateEvent, HiddenGateState, HiddenOpsEffect, HiddenOpsEvent,
-    HiddenOpsState, PendingOp, ReplyClass, classify, effect_for, mint, owned_ids,
+    HiddenOpsState, PendingOp, ReplyClass, classify, effect_for, mint, owned_files,
 };
 
 /// Enters `Pending` with its effect, or restores when no attempt can be minted.
@@ -32,6 +30,27 @@ fn start_pending(
     }
 }
 
+/// Opens the prompt on a fresh attempt, or restores when none can be minted.
+fn start_prompting(
+    state: &mut HiddenGateState,
+    next_attempt: u64,
+    restore: impl FnOnce() -> HiddenGateState,
+) -> Vec<HiddenGateEffect> {
+    match mint(next_attempt) {
+        Some((attempt, after)) => {
+            *state = HiddenGateState::Prompting {
+                attempt,
+                next_attempt: after,
+            };
+            vec![HiddenGateEffect::RequestReauth { attempt }]
+        }
+        None => {
+            *state = restore();
+            vec![]
+        }
+    }
+}
+
 /// Every pair named; unhandled pairs change nothing.
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub fn step_hidden_gate(state: &mut HiddenGateState, event: HiddenGateEvent) -> Vec<HiddenGateEffect> {
@@ -42,19 +61,7 @@ pub fn step_hidden_gate(state: &mut HiddenGateState, event: HiddenGateEvent) -> 
         s @ S::Locked { next_attempt } => match event {
             // `already_inside` is honored only in `Unlocked`: while Locked the
             // flag is never trusted, so entry always prompts (fail closed).
-            E::EnterRequested { .. } => match mint(next_attempt) {
-                Some((attempt, after)) => {
-                    *state = S::Prompting {
-                        attempt,
-                        next_attempt: after,
-                    };
-                    vec![HiddenGateEffect::RequestReauth { attempt }]
-                }
-                None => {
-                    *state = s;
-                    vec![]
-                }
-            },
+            E::EnterRequested { .. } => start_prompting(state, next_attempt, || s),
             E::ReauthAnswered { .. } | E::ReauthDismissed { .. } | E::ExitRequested | E::SessionEnded => {
                 *state = s;
                 vec![]
@@ -116,22 +123,10 @@ pub fn step_hidden_gate(state: &mut HiddenGateState, event: HiddenGateEvent) -> 
                     };
                     vec![HiddenGateEffect::EnterHidden]
                 } else {
-                    match mint(next_attempt) {
-                        Some((attempt, after)) => {
-                            *state = S::Prompting {
-                                attempt,
-                                next_attempt: after,
-                            };
-                            vec![HiddenGateEffect::RequestReauth { attempt }]
-                        }
-                        None => {
-                            *state = S::Unlocked {
-                                authenticated_at,
-                                next_attempt,
-                            };
-                            vec![]
-                        }
-                    }
+                    start_prompting(state, next_attempt, || S::Unlocked {
+                        authenticated_at,
+                        next_attempt,
+                    })
                 }
             }
             E::ReauthAnswered { .. } | E::ReauthDismissed { .. } => {
@@ -166,17 +161,24 @@ pub fn step_hidden_ops(state: &mut HiddenOpsState, event: HiddenOpsEvent) -> Vec
     let old = std::mem::take(state);
     match old {
         s @ S::Idle { next_attempt } => match event {
-            E::HideFilesRequested { files, user_id } => {
-                let files = owned_ids(&files, user_id);
-                if files.is_empty() {
+            E::HideFilesRequested { files, user_id } => match owned_files(&files, user_id) {
+                Err(()) => {
+                    *state = s;
+                    vec![HiddenOpsEffect::OversizedSelection]
+                }
+                Ok(files) if files.is_empty() => {
                     *state = s;
                     vec![]
-                } else {
-                    start_pending(state, next_attempt, PendingOp::HideFiles { files }, || s)
                 }
-            }
+                Ok(files) => start_pending(state, next_attempt, PendingOp::HideFiles { files }, || s),
+            },
             E::UnhideFilesRequested { files, user_id } => {
-                let files = owned_ids(&files, user_id);
+                let owned = owned_files(&files, user_id);
+                if owned.is_err() {
+                    *state = s;
+                    return vec![HiddenOpsEffect::OversizedSelection];
+                }
+                let files = owned.unwrap_or_default();
                 *state = if files.is_empty() {
                     s
                 } else {
@@ -191,26 +193,8 @@ pub fn step_hidden_ops(state: &mut HiddenOpsState, event: HiddenOpsEvent) -> Vec
                 };
                 vec![]
             }
-            E::HideAlbumRequested { collection } => start_pending(
-                state,
-                next_attempt,
-                PendingOp::SetAlbumVisibility {
-                    collection,
-                    visibility: LibraryVisibility::Hidden,
-                },
-                || s,
-            ),
-            E::UnhideAlbumRequested { collection } => start_pending(
-                state,
-                next_attempt,
-                PendingOp::SetAlbumVisibility {
-                    collection,
-                    visibility: LibraryVisibility::Visible,
-                },
-                || s,
-            ),
             E::DestinationChosen { .. }
-            | E::DestinationCancelled
+            | E::DestinationCancelled { .. }
             | E::EngineReply(..)
             | E::RetryRequested
             | E::FailureDismissed => {
@@ -247,14 +231,20 @@ pub fn step_hidden_ops(state: &mut HiddenOpsState, event: HiddenOpsEvent) -> Vec
                     })
                 }
             }
-            E::DestinationCancelled => {
-                *state = S::Idle { next_attempt };
+            E::DestinationCancelled { selector: cancelled } => {
+                *state = if cancelled == selector {
+                    S::Idle { next_attempt }
+                } else {
+                    S::ChoosingDestination {
+                        files,
+                        selector,
+                        next_attempt,
+                    }
+                };
                 vec![]
             }
             E::HideFilesRequested { .. }
             | E::UnhideFilesRequested { .. }
-            | E::HideAlbumRequested { .. }
-            | E::UnhideAlbumRequested { .. }
             | E::EngineReply(..)
             | E::RetryRequested
             | E::FailureDismissed => {
@@ -291,10 +281,8 @@ pub fn step_hidden_ops(state: &mut HiddenOpsState, event: HiddenOpsEvent) -> Vec
             },
             E::HideFilesRequested { .. }
             | E::UnhideFilesRequested { .. }
-            | E::HideAlbumRequested { .. }
-            | E::UnhideAlbumRequested { .. }
             | E::DestinationChosen { .. }
-            | E::DestinationCancelled
+            | E::DestinationCancelled { .. }
             | E::RetryRequested
             | E::FailureDismissed => {
                 *state = S::Pending {
@@ -306,6 +294,8 @@ pub fn step_hidden_ops(state: &mut HiddenOpsState, event: HiddenOpsEvent) -> Vec
             }
         },
         S::Failed { op, next_attempt } => match event {
+            // Resending the original op is safe: the engine contract
+            // (mutate.rs) skips groups already at the destination.
             E::RetryRequested => start_pending(state, next_attempt, op.clone(), || S::Failed { op, next_attempt }),
             E::FailureDismissed => {
                 *state = S::Idle { next_attempt };
@@ -313,10 +303,8 @@ pub fn step_hidden_ops(state: &mut HiddenOpsState, event: HiddenOpsEvent) -> Vec
             }
             E::HideFilesRequested { .. }
             | E::UnhideFilesRequested { .. }
-            | E::HideAlbumRequested { .. }
-            | E::UnhideAlbumRequested { .. }
             | E::DestinationChosen { .. }
-            | E::DestinationCancelled
+            | E::DestinationCancelled { .. }
             | E::EngineReply(..) => {
                 *state = S::Failed { op, next_attempt };
                 vec![]
