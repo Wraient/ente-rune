@@ -10,10 +10,7 @@ use rune::{Color, El, col, el, icon, row, text};
 
 use crate::State;
 
-/// The gallery ops dialog, if the machine awaits the user: a confirmation (Move to
-/// trash from the gallery bar) or the failure panel. Archive acts at once upstream, so
-/// it never dialogues here; Delete permanently is handled identically if it ever
-/// originates from the gallery.
+/// The gallery ops dialog when the machine awaits the user (confirm or failure).
 pub(crate) fn gallery_ops_dialog(s: &State, p: &Palette) -> Option<El> {
     match &s.gallery_ops {
         FileOpsState::Confirming { kind, files, .. } => {
@@ -62,8 +59,7 @@ pub(crate) fn gallery_ops_dialog(s: &State, p: &Palette) -> Option<El> {
     }
 }
 
-/// The centered MiniDialog-shaped panel (440 pt, `MiniDialog.tsx:184-210`): Esc and
-/// outside press dismiss through the same event as the dismiss button.
+/// Centered MiniDialog-shaped panel (440 pt, `MiniDialog.tsx:184-210`).
 #[expect(clippy::too_many_arguments)] // reason: one dialog builder's plain props, mirroring the feature's panel
 fn panel(
     key: &str,

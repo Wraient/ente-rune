@@ -22,10 +22,8 @@ use crate::{Section, State};
 /// `next_offset`, so any limit is safe; 200 keeps first paint short.
 pub(crate) const TRASH_PAGE: usize = 200;
 
-/// Archive page size: answers carry no total/next offset and the producer byte-caps
-/// pages by truncating the tail (`cap_files`), which would desync offsets. This limit
-/// keeps the worst case (512-byte titles) under `MAX_PAGE_BYTES`: full = probe more,
-/// short = exhausted. Pinned by test against both constants.
+/// Archive page size: byte-cap-safe worst case (512-byte titles) under
+/// `MAX_PAGE_BYTES`, so full = probe more and short = exhausted. Pinned by test.
 pub(crate) const ARCHIVE_PAGE: usize = ente_sync::MAX_PAGE_BYTES / (std::mem::size_of::<ente_store::File>() + 512);
 
 /// Which machine issued a mutation; attempt counters are per-machine, so replies route
@@ -116,8 +114,7 @@ struct PendingQuery {
     attempt: u64,
 }
 
-/// Section shown last tick, for mount detection. Entering Trash/Archive sends its
-/// first `LoadRequested`; rail Home is the back path (`AlbumsNavigation.tsx:171,176`).
+/// Section shown last tick, for mount detection (`AlbumsNavigation.tsx:171,176`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Entered {
     #[default]
@@ -127,7 +124,7 @@ pub(crate) enum Entered {
 }
 
 /// Mount transitions: `Some(screen)` exactly when this tick entered it.
-pub(crate) fn mount_step(prev: Entered, section: Section) -> (Entered, Option<PagedScreen>) {
+pub(crate) fn entered_on_mount(prev: Entered, section: Section) -> (Entered, Option<PagedScreen>) {
     let now = match section {
         Section::Trash => Entered::Trash,
         Section::Archive => Entered::Archive,
@@ -147,10 +144,8 @@ pub(crate) fn mount_step(prev: Entered, section: Section) -> (Entered, Option<Pa
     (now, entered)
 }
 
-/// Shell-side link state: serializer, page queries in flight, screen entry. Engine
-/// identities are allocated at link time, like the albums overview's. (Screen
-/// thumbnails are not fed yet: tiles draw their fill until a thumb-feed follow-up
-/// binds handles through `Screen::set_thumb`; see the ledger gap.)
+/// Shell-side link state: serializer, page queries, screen entry. Screen thumbnails
+/// are not fed yet (ledger gap; tiles draw their fill).
 #[derive(Default)]
 pub(crate) struct TrashLink {
     state: LinkState,
@@ -549,10 +544,9 @@ pub(crate) fn tick(s: &mut State) -> bool {
         };
         changed = true;
     }
-    let (entered, mount) = mount_step(s.trash_link.entered, s.section);
+    let (entered, mount) = entered_on_mount(s.trash_link.entered, s.section);
     s.trash_link.entered = entered;
-    // Without an engine (fixture scenes) no query can answer, so entry must not start
-    // a load: the scene's prebuilt screen stays exactly as staged.
+    // Without an engine (fixture scenes) entry must not start a load.
     if let Some(screen) = mount.filter(|_| s.engine().is_some()) {
         changed = true;
         match screen {
@@ -563,8 +557,7 @@ pub(crate) fn tick(s: &mut State) -> bool {
     if s.engine().is_none() {
         return changed;
     }
-    // Live screens track the signed-in user and shell clock; fixture scenes keep their
-    // staged values, so now-relative labels stay stable for the golden baselines.
+    // Live screens track user + clock; fixture scenes keep staged values (stable labels).
     let user = user_id(s);
     if let Some(user) = user {
         s.trash.user_id = user;

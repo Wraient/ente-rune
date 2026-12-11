@@ -560,13 +560,11 @@ pub(crate) fn validate_expect(expect: &serde_json::Value) -> Result<(), String> 
                     }
                 }
                 for key in ["trash", "archive"] {
-                    if let Some(screen) = state.get(key) {
-                        let screen = screen
-                            .as_object()
-                            .ok_or_else(|| format!("expect.state.{key} must be an object"))?;
-                        if screen.is_empty() {
-                            return Err(format!("expect.state.{key} must not be empty"));
-                        }
+                    if state
+                        .get(key)
+                        .is_some_and(|v| !v.as_object().is_some_and(|o| !o.is_empty()))
+                    {
+                        return Err(format!("expect.state.{key} must be a non-empty object"));
                     }
                 }
             }
@@ -585,9 +583,8 @@ pub(crate) fn validate_expect(expect: &serde_json::Value) -> Result<(), String> 
     Ok(())
 }
 
-/// Whether a key is exactly one OTP/code box (`auth-code-0` … `auth-code-5`).
-/// The parent `auth-code-screen` shares the prefix but is not a box: matching it
-/// would redact the heading and controls.
+/// Whether a key is exactly one OTP/code box (`auth-code-0` … `auth-code-5`);
+/// the parent screen key shares the prefix but is not a box.
 pub(crate) fn is_otp_box_key(key: &str) -> bool {
     matches!(
         key,

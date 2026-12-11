@@ -182,10 +182,8 @@ impl RemovalLedger {
     }
 
     pub(crate) fn finish(&mut self, generation: u64) {
-        // Keep the tracked ids for this generation: a restore committed by a later
-        // sync (e.g. un-trashing, whose own sync removes nothing) must still probe
-        // them and publish `FilesRestored`. Ids retire when the probe finds them
-        // visible again or the generation moves on (`begin`); overflow alone resets.
+        // Keep same-generation ids: a later sync's restore must still probe them and
+        // publish `FilesRestored`; they retire on the probe or generation change.
         self.begin(generation);
         self.overflowed = false;
     }

@@ -1,6 +1,6 @@
 //! Link-machine pins for slice T4 wiring; expanded with the journey slice tests.
 
-use super::trash_link::{ARCHIVE_PAGE, LinkEvent, LinkState, MutateTarget, link_step, mount_step, scenes};
+use super::trash_link::{ARCHIVE_PAGE, LinkEvent, LinkState, MutateTarget, entered_on_mount, link_step, scenes};
 use crate::Section;
 use ente_feature_trash::fixture;
 use ente_sync::{MAX_PAGE_BYTES, MutateRequest};
@@ -64,16 +64,16 @@ fn serializer_sends_one_then_releases_in_order() {
 }
 
 #[test]
-fn mount_step_fires_once_per_entry() {
+fn entered_on_mount_fires_once_per_entry() {
     use super::trash_link::PagedScreen;
-    let (now, entered) = mount_step(super::trash_link::Entered::Elsewhere, Section::Trash);
+    let (now, entered) = entered_on_mount(super::trash_link::Entered::Elsewhere, Section::Trash);
     assert_eq!(entered, Some(PagedScreen::Trash));
     assert_eq!(now, super::trash_link::Entered::Trash);
-    let (_, again) = mount_step(now, Section::Trash);
+    let (_, again) = entered_on_mount(now, Section::Trash);
     assert_eq!(again, None, "staying put does not reload");
-    let (_, back) = mount_step(now, Section::Photos);
+    let (_, back) = entered_on_mount(now, Section::Photos);
     assert_eq!(back, None);
-    let (_, archive) = mount_step(super::trash_link::Entered::Trash, Section::Archive);
+    let (_, archive) = entered_on_mount(super::trash_link::Entered::Trash, Section::Archive);
     assert_eq!(archive, Some(PagedScreen::Archive));
 }
 

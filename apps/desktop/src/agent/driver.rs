@@ -1,9 +1,6 @@
 //! `ente-desktop --agent`: the real app on a headless runtime, driven by JSON lines.
-//!
-//! The engine starts on the driver thread, links into the gallery, and `Runtime::frame`
-//! drains its events through `app_poll`. `--clock virtual` pumps the virtual clock;
-//! `--clock real` paces frames by wall time for real-account smoke runs.
-//! Secrets enter only through `type_env`, from variables snapshotted once at startup.
+//! `--clock virtual` pumps the virtual clock; `--clock real` paces by wall time.
+//! Secrets enter only through `type_env`, snapshotted once at startup.
 
 use std::collections::HashMap;
 
