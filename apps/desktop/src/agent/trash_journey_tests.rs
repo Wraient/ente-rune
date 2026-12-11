@@ -330,3 +330,128 @@ fn restore_after_restart_returns_photo_to_all() {
         "restored photo is back in All"
     );
 }
+
+/// Slice H3 agent journey against the stateful mock library (`--mock-trash`,
+/// extended with move/remove-files, collection creation and
+/// session-validity): hide two photos from All (they leave All without a
+/// restart), enter Hidden through the password gate (a wrong password is
+/// refused in place, the right one opens), see them listed, unhide them to
+/// album 42, and land back in All with both photos.
+#[test]
+fn hidden_journey_against_mock_library() {
+    let (mut driver, _dir) = session_trash();
+    sign_in(&mut driver);
+    wait_idle(&mut driver);
+    assert_eq!(snapshot(&mut driver)["gallery"]["items"], 3, "mock library synced");
+
+    // Hide 103 and 102 from All; both leave All once the sync reconciles.
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "tile-select-103" }),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "tile-select-102" }),
+    );
+    wait_idle(&mut driver);
+    assert_eq!(snapshot(&mut driver)["gallery_selection"], 2);
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "gallery-selection-hide" }),
+    );
+    wait_until(&mut driver, "hidden photos leave All", |s| s["gallery"]["items"] == 1);
+    wait_idle(&mut driver);
+    let state = snapshot(&mut driver);
+    assert_eq!(state["gallery"]["items"], 1, "two hidden leave All: {state}");
+    assert_eq!(state["hidden"]["ops"], "Idle", "hide settled: {state}");
+
+    // Open Hidden from the sidebar; the gate prompts before any load.
+    run(&mut driver, &serde_json::json!({ "cmd": "tap", "key": "nav-toggle" }));
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "wait", "for": { "key": "sidebar-hidden" }, "timeout_ms": 60_000 }),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "sidebar-hidden" }),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "wait", "for": { "key": "hidden-password-input" }, "timeout_ms": 60_000 }),
+    );
+    let state = snapshot(&mut driver);
+    assert_eq!(state["section"], "Hidden", "{state}");
+    assert_eq!(state["hidden"]["gate"], "Prompting", "{state}");
+
+    // A wrong password keeps the gate prompting with the incorrect hint.
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "hidden-password-input" }),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "type", "text": "wrong-password" }),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "hidden-password-submit" }),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "wait", "for": { "text": "Incorrect password" }, "timeout_ms": 60_000 }),
+    );
+    assert_eq!(snapshot(&mut driver)["hidden"]["gate"], "Prompting");
+
+    // Clear the wrong text (14 chars), paste the account password, submit.
+    for _ in 0.."wrong-password".len() {
+        run(&mut driver, &serde_json::json!({ "cmd": "key", "name": "Backspace" }));
+    }
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "type_env", "var": "ENTE_TEST_PASSWORD" }),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "hidden-password-submit" }),
+    );
+    wait_until(&mut driver, "hidden items listed", |s| s["hidden"]["items"] == 2);
+    wait_idle(&mut driver);
+    let state = snapshot(&mut driver);
+    assert_eq!(state["hidden"]["gate"], "Unlocked", "{state}");
+    assert_eq!(state["hidden"]["items"], 2, "{state}");
+
+    // Unhide both to album 42 through the destination selector.
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "hidden-check-103" }),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "hidden-check-102" }),
+    );
+    wait_idle(&mut driver);
+    assert_eq!(snapshot(&mut driver)["hidden"]["selected"], 2);
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "hidden-unhide" }),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "wait", "for": { "key": "hidden-dest-42" }, "timeout_ms": 60_000 }),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "hidden-dest-42" }),
+    );
+    wait_until(&mut driver, "unhidden photos return to All", |s| s["gallery"]["items"] == 3);
+    wait_until(&mut driver, "hidden list empties", |s| s["hidden"]["items"] == 0);
+    wait_idle(&mut driver);
+    let state = snapshot(&mut driver);
+    assert_eq!(state["gallery"]["items"], 3, "both back in All: {state}");
+    assert_eq!(state["hidden"]["items"], 0, "{state}");
+
+    // Back in All without a restart.
+    run(&mut driver, &serde_json::json!({ "cmd": "tap", "key": "rail-photos" }));
+    wait_idle(&mut driver);
+    assert_eq!(snapshot(&mut driver)["gallery"]["items"], 3);
+}

@@ -101,6 +101,20 @@ impl HiddenLink {
     }
 }
 
+/// The gallery bar's action availability: disabled while any mutation the
+/// shared serializer or the hidden ops machine holds is in flight.
+pub(crate) fn bar_actions(s: &State) -> ente_feature_gallery::selection::SelectionActions {
+    use ente_feature_gallery::selection::SelectionActions;
+    if matches!(s.gallery_ops, ente_feature_trash::FileOpsState::Pending { .. })
+        || matches!(s.hidden.ops, HiddenOpsState::Pending { .. })
+        || s.hidden_link.is_resolving_hide()
+    {
+        SelectionActions::Pending
+    } else {
+        SelectionActions::Ready
+    }
+}
+
 impl Default for Load {
     fn default() -> Self {
         Load::Idle

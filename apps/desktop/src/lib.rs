@@ -95,7 +95,6 @@ use ente_feature_gallery::calendar_clock::{self, MidnightEffect, MidnightEvent, 
 use ente_feature_gallery::dates::Calendar;
 use ente_feature_gallery::machine::GalleryEvent;
 use ente_feature_gallery::scrubber::Overlays;
-use ente_feature_gallery::selection::SelectionActions;
 use ente_feature_upload::{UploadPanel, UploadUiEffect, UploadUiState};
 #[cfg(test)]
 use ente_sync::Config;
@@ -745,16 +744,8 @@ fn card(s: &State, p: &Palette, width: Width) -> El {
             };
             // The link holds one mutation in flight and the file-ops machine ignores new
             // requests while `Pending`; render the bar's actions disabled instead of letting a
-            // second press do nothing. A hidden hide in flight (resolving its
-            // source albums, or with the engine) disables the bar the same way.
-            let actions = if matches!(s.gallery_ops, ente_feature_trash::FileOpsState::Pending { .. })
-                || matches!(s.hidden.ops, ente_feature_hidden::HiddenOpsState::Pending { .. })
-                || s.hidden_link.is_resolving_hide()
-            {
-                SelectionActions::Pending
-            } else {
-                SelectionActions::Ready
-            };
+            // second press do nothing. A hidden hide in flight disables the bar the same way.
+            let actions = hidden_link::bar_actions(s);
             ente_feature_gallery::view::view(
                 &s.gallery,
                 p,
