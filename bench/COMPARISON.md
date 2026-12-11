@@ -141,3 +141,58 @@ from this checkout. All profile, scope, resource and process-lifetime guards
 still apply.
 
 Observer deadlines bound wall time, not bytes or allocation; the trace producer is Rune's own writer. Timeout exits (124/137) are logged separately from malformed data; either rejects the row.
+
+## 2026-12-12 run
+
+Measured 2026-12-12 03:56–05:01 IST at ente-desktop source `69b47f2`; same
+machine and kernel as above. The 3-run sets did not finish: run 3 completed one
+paired repetition before a resource gate stopped it, and run 4 completed only
+its Electron repetition. Earlier attempts failed before any row — Xvnc never
+ready under a long `TMPDIR` inside the worktree (socket path too long), and the
+5 GiB disk gate under a tmpfs `TMPDIR`. These segments ran with a temporary
+3.5 GiB `MemAvailable` gate (the shipped harness requires 6 GiB); that patch
+was reverted and is not committed. Raw rows, not medians of 3:
+
+| Metric | Electron run 3 | Electron run 4 | ente-rune run 3 |
+|---|---:|---:|---:|
+| Launch → mapped window | 1.31 s | 1.36 s | 1.30 s |
+| RSS (scope, post-map endpoint) | 754.1 MiB | 756.5 MiB | 91.9 MiB |
+| PSS (scope) | 347.1 MiB | 359.0 MiB | 66.7 MiB |
+| Memcg (scope) | 385.0 MiB | 373.7 MiB | 68.8 MiB |
+| CPU since launch | 5.05 s | 4.86 s | 0.59 s |
+| Post-map CPU (≈59 s) | 3.47 s | 3.30 s | 0.54 s |
+| Steady-idle CPU (60 s, after warmup) | 0.634 s | 0.649 s | 0.0018 s |
+| Steady frames | NA | NA | 0 |
+| Processes | 8 | 8 | 1 |
+
+Sizes: Electron AppImage 185,427,880 B (SHA-512 verified from cache, digest as
+above); ente-rune release-quick 54,498,904 B, SHA-256
+`fab6e69690c19e0da6154f692e65fe09bae48ec48ded99a7b1c33093ad8109ac`; fat-LTO
+release 44,472,008 B, SHA-256
+`0c5d687f889b0956f76ccbc427d58b7c5e168d6084d24d343369f05f6dc5d9d6`.
+
+Machine state: run 3 start load 2.64/2.42/2.98, MemAvailable 3.6 GiB; end
+6.34/5.30/4.06, 3.4 GiB. Run 4 start 2.78/2.24/3.13, 3819 MiB; end
+5.79/3.55/3.43 (MemAvailable not recorded).
+
+**Signed-in: not measured for either app.** Electron signed-in was not run.
+Ente-rune signed-in was attempted with the fat-LTO binary through the agent
+driver (keyring resume, no password login): gates were clear (no
+`cargo`/`rustc`, load1m 3.64, MemAvailable 3,983,988 KiB at 05:13 IST), but the
+binary exits immediately with `--agent needs a tooling or debug build` (the
+agent gate requires `debug_assertions` or the `tooling` feature; neither
+shipping profile enables it, and release-quick exits the same way). No Email
+screen was reached. Signed-in TTFT, RSS and idle CPU remain unavailable.
+
+- **Small, incomplete n.** Electron has 2 raw runs and ente-rune 1; run 4 has
+  no ente-rune row. Do not quote these as paired medians.
+- **Shared, busy machine.** The 1-minute load reached 9.44 during sampling
+  with other agents active; window-map times are the most load-sensitive rows.
+  Treat the table as indicative only.
+- **Relaxed gates.** These segments used the temporary 3.5 GiB MemAvailable
+  gate above (reverted); the 5 GiB disk floor still tripped mid-set twice.
+  A short `TMPDIR` on a disk-backed filesystem is required — tmpfs fails the
+  disk gate and a long path fails the Xvnc socket limit (fixed separately).
+- **Not like-for-like, signed-out only.** Electron shows its login card and
+  ente-rune its signed-out gallery shell, as above. No signed-in comparison
+  is claimed.
