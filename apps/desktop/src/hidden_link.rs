@@ -27,8 +27,8 @@ use ente_feature_hidden::{
 };
 use ente_feature_trash::FileOpsEvent;
 use ente_sync::{
-    AlbumSection, AlbumSummary, CollectionKind, Command, EngineHandle, MutateRefusal, MutateReply, MutateRequest,
-    Query, QueryAnswer, QueryFailure, QueryOwner, QueryRequest, QueryTicket,
+    AccountRequest, AlbumSection, AlbumSummary, CollectionKind, Command, EngineHandle, MutateRefusal, MutateReply,
+    MutateRequest, Query, QueryAnswer, QueryFailure, QueryOwner, QueryRequest, QueryTicket,
 };
 
 use crate::trash_link::user_id;
@@ -291,11 +291,12 @@ fn start_album(s: &mut State, album: HiddenAlbum) {
         files: Vec::new(),
         album: album.clone(),
     };
+    let collection = album.id;
     if !send_query(
         s,
         PendingKind::AlbumFiles { album, offset: 0 },
         Query::AlbumFiles {
-            collection: album.id,
+            collection,
             limit: HIDDEN_PAGE,
             offset: 0,
         },
@@ -366,7 +367,7 @@ fn on_albums_page(s: &mut State, offset: usize, result: Result<QueryAnswer, Quer
     }
     let load = std::mem::replace(&mut s.hidden_link.load, Load::Idle);
     let Load::Overview {
-        mut files,
+        files,
         mut albums,
         files_done,
         ..
@@ -483,11 +484,12 @@ fn on_album_page(s: &mut State, album: HiddenAlbum, offset: usize, result: Resul
             album: album.clone(),
             files,
         };
+        let collection = album.id;
         if !send_query(
             s,
             PendingKind::AlbumFiles { album, offset: next },
             Query::AlbumFiles {
-                collection: album.id,
+                collection,
                 limit: HIDDEN_PAGE,
                 offset: next,
             },
@@ -689,6 +691,11 @@ pub(crate) fn tick(s: &mut State) -> bool {
     if s.section != Section::Hidden && matches!(s.hidden.gate, HiddenGateState::Prompting { .. }) {
         let _ = s.hidden.update_gate(HiddenGateEvent::ExitRequested);
         changed = true;
+    }
+    // Fixture scenes stage outboxes no engine will read (their pending and
+    // verifying bodies must render as staged, as on Trash/Archive).
+    if s.engine().is_none() {
+        return changed;
     }
     let ops = std::mem::take(&mut s.hidden.outbox_ops);
     changed |= submit_effects(s, &ops);
