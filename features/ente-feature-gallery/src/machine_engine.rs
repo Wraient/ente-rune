@@ -131,15 +131,23 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
         // Sync skips undecryptable items via `Error { operation: Operation::Sync }` before `SyncDone`;
         // still reload the timeline so every readable synced item becomes visible. Tombstones stay
         // for cross-sync restores; they retire on reload completion, `take`, or generation change.
-        EngineEvent::SyncDone(_) => {
-            if matches!(
-                m.feed,
-                FeedState::Syncing
-                    | FeedState::Failed {
-                        phase: FailedPhase::Sync,
-                        ..
-                    }
-            ) {
+        //
+        // A sync that committed while the feed sits `Live` (an upload's reconcile sync, a
+        // mutation's, or any later sync bringing remote changes) refreshes the shown timeline
+        // the same way: the reload keeps the current items until it completes, so the scroll
+        // anchor does not move. This matches the official app, whose gallery re-pulls after
+        // every upload (`postUploadAction`, web/apps/photos/src/components/Upload.tsx:1014-1017
+        // at rev 82415edd) and dispatches the pulled files unconditionally
+        // (`use-gallery-library.ts:71-89`). A `SyncDone` landing mid-reload restarts the load:
+        // the buffered pages predate that commit. `Loading { Cached }` is left alone — its
+        // completion starts a sync whose `SyncDone` reloads. A fixture library is not the
+        // replica, so its `Live` never reloads on engine syncs.
+        EngineEvent::SyncDone(_) => match &m.feed {
+            FeedState::Syncing
+            | FeedState::Failed {
+                phase: FailedPhase::Sync,
+                ..
+            } => {
                 let was_failed = matches!(m.feed, FeedState::Failed { .. });
                 m.feed = FeedState::Loading {
                     purpose: Purpose::Synced,
@@ -152,7 +160,31 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
                     fx.push(GalleryEffect::Rebuild);
                 }
             }
-        }
+            FeedState::Live => {
+                if m.source() == crate::machine::Source::Engine {
+                    super::begin_synced_timeline_load(m, fx);
+                }
+            }
+            FeedState::Failed {
+                phase: FailedPhase::SyncedTimeline,
+                ..
+            } => super::begin_synced_timeline_load(m, fx),
+            FeedState::Loading {
+                purpose: Purpose::Synced,
+                ..
+            } => super::begin_synced_timeline_load(m, fx),
+            FeedState::Connecting
+            | FeedState::SignedOut
+            | FeedState::Loading {
+                purpose: Purpose::Cached,
+                ..
+            }
+            | FeedState::Failed {
+                phase: FailedPhase::Connect | FailedPhase::CachedTimeline | FailedPhase::Logout,
+                ..
+            }
+            | FeedState::DecoderUnavailable(_) => {}
+        },
         EngineEvent::ThumbnailReady {
             id,
             generation,

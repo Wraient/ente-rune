@@ -120,7 +120,7 @@ pub(crate) async fn run(
     loop {
         let backlog = lock(&runner.events.queue).len();
         runner.apply(EngineEvent::Pump { backlog }).await;
-        runner.drain_upload();
+        runner.drain_upload().await;
         let wake = tokio::select! {
             _ = &mut stopped => Wake::Stop,
             () = runner.events.drained.notified() => Wake::Drained,
@@ -299,7 +299,7 @@ impl Runner {
             // Fire and forget: the job answers through its own channel; the pool bounds threads.
             // A saturated lane refuses (drops) the job, so queued captures stay bounded.
             Command::Blocking(job) => self.feature_job(job),
-            Command::Upload(command) => self.upload_command(command),
+            Command::Upload(command) => self.upload_command(command).await,
             Command::Logout => {
                 self.shutdown_upload();
                 self.apply(EngineEvent::SignOut).await;

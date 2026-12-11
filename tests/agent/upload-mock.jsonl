@@ -56,3 +56,10 @@
 {"cmd": "wait", "for": {"key": "upload"}, "timeout_ms": 60000, "expect": {"state": {"upload": {"state": "Idle"}}}}
 {"cmd": "wait", "for": "idle", "timeout_ms": 60000}
 {"cmd": "state", "expect": {"state": {"auth": "SignedIn", "upload": {"state": "Idle"}}}}
+
+# The uploaded photo lands in All in the same session (no restart): the post-upload
+# reconcile sync commits the created file (the mock echoes it on the next files
+# diff) and the Live gallery reloads on SyncDone. Regression journey for the
+# 2026-12-11 stale-All bug; without the fix no tile ever appears and this times out.
+{"cmd": "wait", "for": {"key_prefix": "tile-"}, "timeout_ms": 120000, "expect": {"state": {"gallery": {"items": 1}}}}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000, "expect": {"state": {"gallery": {"items": 1}}}}

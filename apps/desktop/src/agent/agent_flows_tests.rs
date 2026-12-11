@@ -544,3 +544,98 @@ fn hit_lands_on_the_target_and_its_containers() {
     assert!(!hit_lands("card/button", "card/other"));
     assert!(!hit_lands("t600", "auth-signout-dialog/col/#0"));
 }
+
+/// A driver session against the upload-album mock (one owned album, upload routes,
+/// created files echoed on the next files diff), with no fixture reseed.
+fn session_upload_album() -> (Driver, tempfile::TempDir) {
+    use std::collections::HashMap;
+
+    crate::mock_accounts_tests::once_mock_keyring();
+    let dir = tempfile::tempdir().unwrap();
+    let mock = crate::mock_accounts_tests::MockAccounts::start_with_upload_album("hunter2-agent-sentinel").unwrap();
+    let endpoint = mock.endpoint();
+    let mut secrets: HashMap<String, ente_feature_auth::Secret> = HashMap::new();
+    secrets.insert(
+        "ENTE_TEST_EMAIL".into(),
+        ente_feature_auth::Secret::new("fixture@example.com".into()),
+    );
+    secrets.insert("ENTE_TEST_CODE".into(), ente_feature_auth::Secret::new("123456".into()));
+    secrets.insert(
+        "ENTE_TEST_PASSWORD".into(),
+        ente_feature_auth::Secret::new("hunter2-agent-sentinel".into()),
+    );
+    let config = ente_sync::Config {
+        endpoint,
+        data_dir: dir.path().join("data"),
+        cache_dir: dir.path().join("cache"),
+        thumbnail_cache_bytes: 1024 * 1024,
+        plaintext_session_fallback: true,
+    };
+    let run_dir = dir.path().join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let driver = Driver::start_for_test(config, Some(mock), None, secrets, &run_dir).unwrap();
+    (driver, dir)
+}
+
+/// The 2026-12-11 bug, end to end over the loopback mock: drop a photo, upload it
+/// to the album, and it shows in All in the same session — no restart. The upload's
+/// reconcile sync commits the created file to the replica and the Live gallery
+/// reloads on `SyncDone`. (Mock only; never the real account.)
+#[test]
+fn uploaded_photo_appears_in_all_without_a_restart() {
+    let (mut driver, _dir) = session_upload_album();
+    sign_in(&mut driver);
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 120_000}),
+    );
+    let reply = run(&mut driver, &serde_json::json!({"cmd": "state"}));
+    assert_eq!(
+        reply["state"]["gallery"]["items"], 0,
+        "empty library at sign-in: {reply}"
+    );
+
+    let photo = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../features/ente-feature-viewer/tests/fixtures/fit.jpg"
+    );
+    let reply = run(&mut driver, &serde_json::json!({"cmd": "drop_files", "paths": [photo]}));
+    assert_eq!(reply["dropped"], 1);
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": {"key": "upload-albums"}, "timeout_ms": 60_000}),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "tap", "key": "upload-album-42"}),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": {"key": "upload-dismiss"}, "timeout_ms": 60_000, "expect": {"state": {"upload": {"state": "Done", "collection": 42}}}}),
+    );
+    run(&mut driver, &serde_json::json!({"cmd": "tap", "key": "upload-dismiss"}));
+
+    // Poll state until the post-upload sync + reload lands the photo in All.
+    let mut landed = false;
+    for _ in 0..400 {
+        driver.pump();
+        let reply = run(&mut driver, &serde_json::json!({"cmd": "state"}));
+        if reply["state"]["gallery"]["items"] == 1 {
+            landed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        landed,
+        "uploaded photo never appeared in All: {:?}",
+        run(&mut driver, &serde_json::json!({"cmd": "state"}))
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({"cmd": "wait", "for": "idle", "timeout_ms": 60_000}),
+    );
+    let reply = run(&mut driver, &serde_json::json!({"cmd": "state"}));
+    assert_eq!(reply["state"]["gallery"]["items"], 1, "one photo in All: {reply}");
+    assert_eq!(reply["state"]["upload"]["state"], "Idle", "panel dismissed: {reply}");
+}

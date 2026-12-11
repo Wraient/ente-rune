@@ -641,3 +641,7 @@ mod removal_tests;
 #[cfg(test)]
 #[path = "machine_property_tests.rs"]
 mod property_tests;
+
+#[cfg(test)]
+#[path = "machine_sync_refresh_tests.rs"]
+mod sync_refresh_tests;
