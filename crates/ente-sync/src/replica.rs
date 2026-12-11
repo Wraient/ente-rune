@@ -182,8 +182,9 @@ impl RemovalLedger {
     }
 
     pub(crate) fn finish(&mut self, generation: u64) {
+        // Keep same-generation ids: a later sync's restore must still probe them and
+        // publish `FilesRestored`; they retire on the probe or generation change.
         self.begin(generation);
-        self.ids.clear();
         self.overflowed = false;
     }
 }

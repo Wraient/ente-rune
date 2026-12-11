@@ -1,9 +1,6 @@
 //! `ente-desktop --agent`: the real app on a headless runtime, driven by JSON lines.
-//!
-//! The engine starts on the driver thread, links into the gallery, and `Runtime::frame`
-//! drains its events through `app_poll`. `--clock virtual` pumps the virtual clock;
-//! `--clock real` paces frames by wall time for real-account smoke runs.
-//! Secrets enter only through `type_env`, from variables snapshotted once at startup.
+//! `--clock virtual` pumps the virtual clock; `--clock real` paces by wall time.
+//! Secrets enter only through `type_env`, snapshotted once at startup.
 
 use std::collections::HashMap;
 
@@ -104,7 +101,9 @@ impl Driver {
                 .ok_or("--mock needs ENTE_TEST_PASSWORD in the environment")?;
             crate::mock_accounts_tests::once_mock_keyring();
             // `expose` borrows only for this call; the stored `Secret` keeps owning it.
-            let server = if options.mock_album {
+            let server = if options.mock_trash {
+                crate::mock_accounts_tests::MockAccounts::start_with_trash_library(password.expose())
+            } else if options.mock_album {
                 crate::mock_accounts_tests::MockAccounts::start_with_upload_album(password.expose())
             } else if options.mock_items.is_some() {
                 crate::mock_accounts_tests::MockAccounts::start_with_empty_library(password.expose())
@@ -209,6 +208,7 @@ impl Driver {
         rt.update(|s, _| {
             s.gallery.link_engine(engine.handle());
             s.albums.link_engine(engine.handle(), engine.handle().query_owner());
+            crate::trash_link::link_engine(s, &engine.handle());
         });
         let mut driver = Self {
             rt,

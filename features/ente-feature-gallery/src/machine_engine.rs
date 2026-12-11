@@ -129,10 +129,9 @@ pub(super) fn handle_engine(m: &mut Model, event: EngineEvent, fx: &mut Vec<Gall
         }
         EngineEvent::Timeline(files) => timeline(m, files, fx),
         // Sync skips undecryptable items via `Error { operation: Operation::Sync }` before `SyncDone`;
-        // still reload the timeline so every readable synced item becomes visible. The reload owns
-        // the final list, so every tombstone from this sync is retired now.
+        // still reload the timeline so every readable synced item becomes visible. Tombstones stay
+        // for cross-sync restores; they retire on reload completion, `take`, or generation change.
         EngineEvent::SyncDone(_) => {
-            m.tombstones.clear(m.tiles.generation());
             if matches!(
                 m.feed,
                 FeedState::Syncing

@@ -1,9 +1,7 @@
 //! In-process loopback mock of the accounts API for wiring tests.
 //!
-//! Never connects to the Ente service. The login path is the email-OTT one: no SRP
-//! attributes (404), OTT send, code verify returning fixture key attributes encrypted with
-//! the test password, and a non-retryable SRP-setup rejection (the vendored flow logs it and
-//! continues). Sync routes answer 404; these tests assert the auth flow, not sync.
+//! Never connects to the Ente service. Email-OTT login path only; sync routes answer
+//! 404 unless a `MockSync` library mode serves them.
 
 use ente_accounts::auth::{KeyDerivationStrength, generate_keys_with_strength};
 use ente_core::b64;
@@ -13,8 +11,7 @@ use std::io::{BufRead, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-/// A keyring that always fails like a headless machine, so the engine takes its durable
-/// plaintext test fallback. The real OS keyring is never touched.
+/// A keyring that always fails (headless), so the engine uses its test fallback.
 struct NoKeyring;
 struct BrokenCredential {
     user: String,
@@ -59,8 +56,7 @@ impl keyring::credential::CredentialApi for BrokenCredential {
     }
 
     fn delete_credential(&self) -> keyring::Result<()> {
-        // This profile never saved a keyring credential, so a delete finds nothing. A
-        // delete failure would make every logout retry fail at credential cleanup.
+        // No saved credential: a delete failure would fail every logout retry.
         record_deleted_user(&self.user);
         Err(keyring::Error::NoEntry)
     }
@@ -77,10 +73,8 @@ pub(crate) fn once_mock_keyring() {
     });
 }
 
-/// The fixture is for a handful of login requests; a regression that loops requests must
-/// fail loudly instead of retaining an unbounded history.
-/// Fixture SRP attributes: login goes straight to the password form, and the
-/// account-recovery OTT leg still verifies the email.
+/// The fixture serves a handful of logins; a request loop must fail loudly.
+/// SRP attributes: login goes straight to the password form.
 const SRP_ATTRIBUTES: &str = r#"{"attributes":{"srpUserID":"00000000-0000-0000-0000-000000000000","srpSalt":"Zml4dHVyZQ==","memLimit":67108864,"opsLimit":2,"kekSalt":"Zml4dHVyZQ==","isEmailMFAEnabled":false}}"#;
 const MAX_REQUESTS: usize = 256;
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
@@ -88,11 +82,8 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// files up to one 20 MiB chunk plus overhead.
 const MAX_OBJECT_PUT_BYTES: usize = 32 * 1024 * 1024;
 
-/// Fixture second-factor mode for the loopback accounts mock. `Totp` answers a fixed
-/// code, `Expired` ends the 2FA session, `PasskeyOnly` advertises a passkey
-/// challenge with no TOTP factor, and `Both` advertises both factors. Passkey
-/// modes answer `get-token` with 400 (still pending) until `verified` flips,
-/// then 200 with the unlocked fixture response.
+/// Fixture second-factor mode: `Totp` fixed code, `Expired` ends the session,
+/// `PasskeyOnly`/`Both` advertise passkey challenges (400 until `verified`).
 // reason: 2FA helpers are test-only; the `--agent` mock uses only the email-OTT path.
 #[cfg_attr(not(test), allow(dead_code))]
 pub enum SecondFactorMode {
@@ -114,8 +105,7 @@ pub enum SecondFactorMode {
     },
 }
 
-/// Test-controlled response gate. The mock waits (bounded) until the test has
-/// observed the pending UI state, so the tests need no wall-clock sleeps.
+/// Test-controlled response gate: bounded wait, so tests need no sleeps.
 #[derive(Default)]
 pub struct TotpGate {
     open: Mutex<bool>,
@@ -218,10 +208,8 @@ fn srp_proofs(srp_user_id: &str, srp_salt: &str, srp_verifier: &str, srp_a: &str
     (b, client_proof, m2.finalize().to_vec())
 }
 
-/// What the loopback sync routes serve. The default 404s every sync route, which is what
-/// the auth wiring tests assert (a signed-in gallery shows the sync failure). The empty
-/// library lets gallery-content scenarios run: collections, diffs and trash all answer
-/// successfully with no rows, so the engine's sync completes and stays quiet.
+/// What the loopback sync routes serve: `Fail` 404s sync (auth tests assert the
+/// failure); the library modes answer successful diffs so sync completes quietly.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MockSync {
     Fail,
@@ -229,6 +217,9 @@ pub enum MockSync {
     /// Empty library plus one owned album and the upload object routes, so a
     /// `drop_files` journey can upload end to end (`--mock-album`).
     UploadAlbum,
+    /// Album 42 with three synced photos plus the trash/archive mutation routes
+    /// (`--mock-trash`; state in `mock_trash_tests`).
+    TrashLibrary,
 }
 
 impl MockAccounts {
@@ -244,6 +235,11 @@ impl MockAccounts {
     /// Serve the accounts API, one owned album, and the upload routes.
     pub fn start_with_upload_album(password: &str) -> std::io::Result<Self> {
         Self::start_with(password, MockSync::UploadAlbum, None)
+    }
+
+    /// Serve album 42 with three synced photos and the trash/archive mutations.
+    pub fn start_with_trash_library(password: &str) -> std::io::Result<Self> {
+        Self::start_with(password, MockSync::TrashLibrary, None)
     }
 
     // reason: 2FA entry is test-only; the `--agent` mock uses only the email-OTT path.
@@ -343,8 +339,7 @@ impl MockAccounts {
             "token": b64::encode_url_safe(&[9u8; 32]),
         })
         .to_string();
-        // The upload-journey album: a fixed collection key wrapped under the
-        // account master key, so sync stores it and the pump can lease it.
+        // Upload-journey album: fixed collection key wrapped under the master key.
         let master = ente_core::crypto::Key::try_from_slice(&master_key).map_err(std::io::Error::other)?;
         let wrapped = ente_core::crypto::secretbox::encrypt(&[3u8; 32], &master);
         let collection = serde_json::json!({
@@ -356,12 +351,15 @@ impl MockAccounts {
             "keyDecryptionNonce": b64::encode(wrapped.nonce.as_bytes()),
             "updationTime": 1_700_000_000_000_000_i64,
         });
+        let trash_lib = matches!(sync, MockSync::TrashLibrary)
+            .then(|| Arc::new(Mutex::new(crate::mock_trash_tests::TrashLib::new())));
         let bodies = MockBodies {
             verify: verify_body,
             totp: totp_body,
             recovery: recovery_body,
             remove: remove_body,
             collection,
+            trash_lib,
             endpoint: format!("http://{address}"),
             next_object: AtomicU64::new(1),
             next_file: AtomicU64::new(9001),
@@ -525,6 +523,7 @@ struct MockBodies {
     remove: String,
     /// The one owned album for `MockSync::UploadAlbum` (id 42, owner 77).
     collection: serde_json::Value,
+    trash_lib: Option<Arc<Mutex<crate::mock_trash_tests::TrashLib>>>,
     endpoint: String,
     next_object: AtomicU64,
     next_file: AtomicU64,
@@ -541,7 +540,10 @@ fn route(
     srp: &Arc<Mutex<MockSrp>>,
     srp_updates: &Arc<Mutex<Vec<serde_json::Value>>>,
 ) -> (&'static str, String) {
-    if matches!(sync, MockSync::EmptyLibrary | MockSync::UploadAlbum) {
+    if matches!(
+        sync,
+        MockSync::EmptyLibrary | MockSync::UploadAlbum | MockSync::TrashLibrary
+    ) {
         let mut parts = request.split_whitespace();
         let method = parts.next().unwrap_or_default();
         let path = parts.next().unwrap_or_default().split('?').next().unwrap_or_default();
@@ -558,27 +560,39 @@ fn route(
             })
             .and_then(|value| value.parse().ok())
             .unwrap_or(0);
-        let album: Vec<serde_json::Value> =
-            if sync == MockSync::UploadAlbum && bodies.collection["updationTime"].as_i64().unwrap_or(0) > since {
-                vec![bodies.collection.clone()]
-            } else {
-                Vec::new()
-            };
+        let album: Vec<serde_json::Value> = if matches!(sync, MockSync::UploadAlbum | MockSync::TrashLibrary)
+            && bodies.collection["updationTime"].as_i64().unwrap_or(0) > since
+        {
+            vec![bodies.collection.clone()]
+        } else {
+            Vec::new()
+        };
         match (method, path) {
             ("GET", "/collections/v2") => {
                 return ("200 OK", serde_json::json!({"collections": album}).to_string());
             }
-            // Files diff per collection and trash diff: this mock library
-            // holds no synced files.
+            // Files diff per collection and trash diff (empty unless TrashLibrary).
             ("GET", "/collections/v2/diff" | "/trash/v2/diff") => {
+                if let Some(lib) = &bodies.trash_lib {
+                    let body = if path == "/trash/v2/diff" {
+                        crate::mock_trash_tests::trash_diff(lib, since)
+                    } else {
+                        crate::mock_trash_tests::files_diff(lib, since)
+                    };
+                    return ("200 OK", body);
+                }
                 return ("200 OK", r#"{"diff":[],"hasMore":false}"#.into());
             }
             _ => {}
         }
+        if sync == MockSync::TrashLibrary
+            && let Some(lib) = &bodies.trash_lib
+            && let Some(response) = crate::mock_trash_tests::mutate(lib, method, path, payload)
+        {
+            return response;
+        }
         if sync == MockSync::UploadAlbum {
-            // Upload object routes for the journey pump: pooled URL minting,
-            // object PUTs, file creation and collection linking. Bodies are
-            // consumed by the loop's capped read; nothing is persisted.
+            // Upload object routes (nothing persisted).
             let object_url = |bodies: &MockBodies| {
                 let n = bodies.next_object.fetch_add(1, Ordering::Relaxed);
                 (format!("obj-{n}"), format!("{}/objects/obj-{n}", bodies.endpoint))

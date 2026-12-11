@@ -9,7 +9,7 @@ use super::protocol::drag_step_pos;
 /// The full mock sign-in on a `--mock-items` session: email, the auto-submitting
 /// 6-digit code (no primary tap: the paste submits), password, then the seeded
 /// grid. Taps land after `idle` so async arrivals cannot shift coordinates.
-fn sign_in(driver: &mut Driver) {
+pub(crate) fn sign_in(driver: &mut Driver) {
     wait_screen(driver, "auth-email-screen");
     run(driver, &serde_json::json!({"cmd": "tap", "key": "auth-email"}));
     run(

@@ -18,6 +18,8 @@ mod protocol;
 #[cfg(test)]
 mod protocol_tests;
 mod seed;
+#[cfg(test)]
+mod trash_journey_tests;
 mod upload;
 
 use crate::options::Options;

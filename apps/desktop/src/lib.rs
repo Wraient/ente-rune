@@ -28,6 +28,8 @@ mod boot_tests;
 mod chrome;
 #[cfg(any(test, debug_assertions, feature = "tooling"))]
 mod mock_accounts_tests;
+#[cfg(any(test, debug_assertions, feature = "tooling"))]
+mod mock_trash_tests;
 pub mod options;
 mod report;
 #[cfg(test)]
@@ -40,6 +42,10 @@ mod sidebar_tests;
 #[cfg(test)]
 mod sign_out_screen_tests;
 mod startup;
+mod trash_dialog;
+mod trash_link;
+#[cfg(test)]
+mod trash_link_tests;
 mod upload_link;
 #[cfg(test)]
 mod upload_link_tests;
@@ -93,7 +99,7 @@ use ente_sync::EngineHandle;
 use ente_ui::tokens::{Palette, auth::AuthPalette, radius, space, type_};
 #[cfg(test)]
 use options::Options;
-use rune::{App, AppSpec, Cx, El, KeyEvent, PowerEvent, Tx, Waker, col, el, text};
+use rune::{App, AppSpec, Cx, El, PowerEvent, Tx, Waker, col, el, text};
 
 use report::Report;
 use wiring::{app_poll, ready};
@@ -109,6 +115,8 @@ pub enum Section {
     Links,
     Map,
     Settings,
+    Trash,
+    Archive,
 }
 
 impl Section {
@@ -121,6 +129,8 @@ impl Section {
             Section::Links => "rail-links",
             Section::Map => "rail-map",
             Section::Settings => "rail-settings",
+            Section::Trash => "rail-trash",
+            Section::Archive => "rail-archive",
         }
     }
 
@@ -134,6 +144,8 @@ impl Section {
             Section::Links => "Links",
             Section::Map => "Map",
             Section::Settings => "Settings",
+            Section::Trash => "Trash",
+            Section::Archive => "Archive",
         }
     }
 
@@ -187,6 +199,11 @@ pub struct State {
     pub(crate) upload_drop_over: bool,
     pub auth: LoginView,
     pub viewer: ente_feature_viewer::view::ViewerView,
+    /// Trash/Archive screens + link; gallery file ops run on `gallery_ops`.
+    pub trash: ente_feature_trash::view::TrashScreen,
+    pub archive: ente_feature_trash::view::ArchiveScreen,
+    pub gallery_ops: ente_feature_trash::FileOpsState,
+    pub(crate) trash_link: trash_link::TrashLink,
     /// Whether the viewer screen is mounted (see [`ViewerMount`]).
     pub viewer_mount: ViewerMount,
     /// The viewer's pending wake.
@@ -279,6 +296,10 @@ impl State {
             upload: UploadPanel::new(),
             upload_effects: Vec::new(),
             upload_drop_over: false,
+            trash: ente_feature_trash::view::TrashScreen::new(0, 0),
+            archive: ente_feature_trash::view::ArchiveScreen::new(0, 0),
+            gallery_ops: ente_feature_trash::FileOpsState::default(),
+            trash_link: trash_link::TrashLink::default(),
             auth: LoginView::default(),
             viewer: ente_feature_viewer::view::ViewerView::default(),
             viewer_mount: ViewerMount::Hidden,
@@ -358,23 +379,6 @@ impl Default for State {
         state.auth = fixture_login();
         state
     }
-}
-
-/// `Esc` while the auth tree shows and nothing inside it has focus. The card's
-/// `on_key_preview` (`features/ente-feature-auth/src/screen.rs`) only runs for
-/// a focused subtree, so unfocused screens would swallow it; Rune routes keys
-/// no focused handler consumed here, and every key while nothing has focus
-/// (rune rev `45e2375`, `crates/rune/src/runtime/input/keys.rs` `route_key`),
-/// so this never double-fires with the preview. An open viewer gets keys first
-/// through the same unfocused fallback; the feature owns their mapping.
-pub(crate) fn auth_esc(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.root() == Root::Viewer {
-        return s.viewer.key(ev, tx);
-    }
-    if s.root() == Root::Auth {
-        return ente_feature_auth::screen::esc_unfocused(&mut s.auth, ev, tx);
-    }
-    false
 }
 
 /// The signed-in fixture session scenes and headless runs start from.
@@ -520,6 +524,7 @@ pub fn spec() -> AppSpec<State> {
             s.auth = LoginView::new(AuthState::Email(EmailField::empty()));
         }),
     ];
+    scenes.extend(trash_link::scenes());
     scenes.extend(auth_scenes::scenes());
     scenes.extend(viewer_scenes::scenes());
     scenes.extend(upload_scenes::scenes());
@@ -546,7 +551,7 @@ pub fn spec() -> AppSpec<State> {
             s.report.set_waker(&effective);
         }),
         poll: Some(app_poll),
-        on_key: Some(auth_esc),
+        on_key: Some(wiring::auth_esc),
         ..AppSpec::new("Ente Photos", space::WINDOW, State::default, view)
     }
 }
@@ -663,6 +668,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(panel) = upload_panel(s, &p, dark, window) {
         root = root.child(panel);
     }
+    if s.section == Section::Photos
+        && let Some(dialog) = trash_dialog::gallery_ops_dialog(s, &p)
+    {
+        root = root.child(dialog);
+    }
     root
 }
 
@@ -733,6 +743,15 @@ fn card(s: &State, p: &Palette, width: Width) -> El {
             |s: &State| &s.albums,
             |s: &mut State| &mut s.albums,
             width,
+        ),
+        Section::Trash => {
+            ente_feature_trash::view::trash_view(&s.trash, p, |s: &State| &s.trash, |s: &mut State| &mut s.trash)
+        }
+        Section::Archive => ente_feature_trash::view::archive_view(
+            &s.archive,
+            p,
+            |s: &State| &s.archive,
+            |s: &mut State| &mut s.archive,
         ),
         _ => col().key("placeholder").grow(1.0).min_h(0.0).w_full().center().child(
             text(format!("{}: coming in a later slice", s.section.title()))

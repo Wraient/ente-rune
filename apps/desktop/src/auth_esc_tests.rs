@@ -1,4 +1,4 @@
-//! App-level `Esc` routing pins (`auth_esc` in `lib.rs`).
+//! App-level `Esc` routing pins (`auth_esc` in `wiring.rs`).
 //!
 //! Three properties the shell contract needs: one `Esc` dispatches exactly one
 //! `Back`, a held-key repeat dispatches none, and `Esc` while `Root::Main` is
@@ -98,6 +98,43 @@ fn held_escape_repeat_is_ignored() {
         }
         other => panic!("held Escape must leave PasskeyWaiting alone, got {other:?}"),
     }
+}
+
+/// Unfocused `Esc` clears the Trash and Archive selections too (PR #185
+/// review: the shell route only handled `Section::Photos`). Without the
+/// Trash/Archive arms both selections survive the key.
+#[test]
+fn escape_clears_trash_and_archive_selections() {
+    use ente_feature_auth::AuthState;
+    use ente_feature_trash::machine::SelectionFile;
+    let mut rt = headless_auth_rt();
+    rt.state.auth = LoginView::new(AuthState::SignedIn(ente_feature_auth::SignedInSession {
+        user_id: 7,
+        resumed: true,
+        storage: None,
+    }));
+    let key = || rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    };
+    let file = SelectionFile { id: 101, owner_id: 7 };
+
+    rt.state.section = Section::Trash;
+    rt.state.trash.toggle_selection(file);
+    rt.frame(1.0 / 60.0);
+    rt.key(key());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.trash.selection.is_empty(), "Escape clears the Trash selection");
+
+    rt.state.section = Section::Archive;
+    rt.state.archive.toggle_selection(file);
+    rt.frame(1.0 / 60.0);
+    rt.key(key());
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.archive.selection.is_empty(),
+        "Escape clears the Archive selection"
+    );
 }
 
 #[test]

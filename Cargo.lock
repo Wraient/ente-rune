@@ -1458,6 +1458,7 @@ dependencies = [
  "ente-feature-albums",
  "ente-feature-auth",
  "ente-feature-gallery",
+ "ente-feature-trash",
  "ente-feature-upload",
  "ente-feature-viewer",
  "ente-media",

@@ -469,7 +469,7 @@ pub(crate) fn expect_state_matches(expected: &serde_json::Value, actual: &serde_
         return false;
     };
     expected.iter().all(|(key, value)| {
-        if key == "gallery" || key == "upload" {
+        if key == "gallery" || key == "upload" || key == "trash" || key == "archive" {
             let (Some(want), Some(got)) = (value.as_object(), actual.get(key).and_then(|g| g.as_object())) else {
                 return false;
             };
@@ -559,6 +559,14 @@ pub(crate) fn validate_expect(expect: &serde_json::Value) -> Result<(), String> 
                         return Err("expect.state.upload must not be empty".to_string());
                     }
                 }
+                for key in ["trash", "archive"] {
+                    if state
+                        .get(key)
+                        .is_some_and(|v| !v.as_object().is_some_and(|o| !o.is_empty()))
+                    {
+                        return Err(format!("expect.state.{key} must be a non-empty object"));
+                    }
+                }
             }
             "tree_contains" | "a11y_contains" if value.as_str().is_some_and(|needle| !needle.is_empty()) => {}
             "tree_contains" | "a11y_contains" if value.is_string() => {
@@ -575,9 +583,8 @@ pub(crate) fn validate_expect(expect: &serde_json::Value) -> Result<(), String> 
     Ok(())
 }
 
-/// Whether a key is exactly one OTP/code box (`auth-code-0` … `auth-code-5`).
-/// The parent `auth-code-screen` shares the prefix but is not a box: matching it
-/// would redact the heading and controls.
+/// Whether a key is exactly one OTP/code box (`auth-code-0` … `auth-code-5`);
+/// the parent screen key shares the prefix but is not a box.
 pub(crate) fn is_otp_box_key(key: &str) -> bool {
     matches!(
         key,
@@ -763,10 +770,17 @@ pub(crate) fn state_summary(rt: &rune::Runtime<State>) -> serde_json::Value {
     if let Some(retryable) = retryable {
         gallery_json["retryable"] = retryable.into();
     }
-    serde_json::json!({
+    let mut summary = serde_json::json!({
         "auth": auth, "root": root_name(&rt.state.root()), "gallery": gallery_json,
         "viewer": viewer_name(rt.state.viewer.state()), "upload": super::upload::summary(rt.state.upload.state()),
-    })
+    });
+    if let (Some(summary), Some(extra)) = (
+        summary.as_object_mut(),
+        crate::trash_link::state_json(&rt.state).as_object().cloned(),
+    ) {
+        summary.extend(extra);
+    }
+    summary
 }
 
 fn root_name(root: &Root) -> &'static str {
