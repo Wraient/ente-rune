@@ -9,7 +9,7 @@ use ente_feature_auth::effects::dispatch_and_run;
 use ente_feature_auth::{AuthError, AuthErrorKind, AuthEvent};
 use ente_feature_gallery::machine::GalleryEvent;
 use ente_sync::{AuthTicket, Command, Event as EngineEvent, Operation};
-use rune::Tx;
+use rune::{KeyEvent, Tx};
 
 use crate::boot::{self, BootEvent, BootState};
 use crate::{Root, Section, State, refresh_calendar};
@@ -62,6 +62,45 @@ pub(crate) fn section_settled(s: &State) -> bool {
         },
         Root::Auth | Root::Viewer => true,
     }
+}
+
+/// `Esc` while the auth tree shows and nothing inside it has focus. The card's
+/// `on_key_preview` (`features/ente-feature-auth/src/screen.rs`) only runs for
+/// a focused subtree, so unfocused screens would swallow it; Rune routes keys
+/// no focused handler consumed here, and every key while nothing has focus
+/// (rune rev `45e2375`, `crates/rune/src/runtime/input/keys.rs` `route_key`),
+/// so this never double-fires with the preview. An open viewer gets keys first
+/// through the same unfocused fallback; the feature owns their mapping.
+pub(crate) fn auth_esc(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.root() == Root::Viewer {
+        return s.viewer.key(ev, tx);
+    }
+    if s.root() == Root::Auth {
+        return ente_feature_auth::screen::esc_unfocused(&mut s.auth, ev, tx);
+    }
+    // Unfocused Escape on the gallery clears its selection (G1 deferred this shell
+    // route; `use-selection-shortcuts.ts:62` at `82415edd`). Focused Escape already
+    // cleared it through the gallery view's key preview. The Trash and Archive
+    // screens have no key preview, so their selections clear here too.
+    if ev.key == rune::Key::Escape {
+        match s.section {
+            Section::Photos if s.gallery.model.selection.is_selecting() => {
+                return s
+                    .gallery
+                    .selection_event(ente_feature_gallery::selection::SelectionEvent::ClearRequested);
+            }
+            Section::Trash if !s.trash.selection.is_empty() => {
+                s.trash.clear_selection();
+                return true;
+            }
+            Section::Archive if !s.archive.selection.is_empty() => {
+                s.archive.clear_selection();
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// `AppSpec::poll` entry point.

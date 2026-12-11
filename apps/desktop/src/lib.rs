@@ -99,7 +99,7 @@ use ente_sync::EngineHandle;
 use ente_ui::tokens::{Palette, auth::AuthPalette, radius, space, type_};
 #[cfg(test)]
 use options::Options;
-use rune::{App, AppSpec, Cx, El, KeyEvent, PowerEvent, Tx, Waker, col, el, text};
+use rune::{App, AppSpec, Cx, El, PowerEvent, Tx, Waker, col, el, text};
 
 use report::Report;
 use wiring::{app_poll, ready};
@@ -381,31 +381,6 @@ impl Default for State {
     }
 }
 
-/// `Esc` while the auth tree shows and nothing inside it has focus. The card's
-/// `on_key_preview` (`features/ente-feature-auth/src/screen.rs`) only runs for
-/// a focused subtree, so unfocused screens would swallow it; Rune routes keys
-/// no focused handler consumed here, and every key while nothing has focus
-/// (rune rev `45e2375`, `crates/rune/src/runtime/input/keys.rs` `route_key`),
-/// so this never double-fires with the preview. An open viewer gets keys first
-/// through the same unfocused fallback; the feature owns their mapping.
-pub(crate) fn auth_esc(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.root() == Root::Viewer {
-        return s.viewer.key(ev, tx);
-    }
-    if s.root() == Root::Auth {
-        return ente_feature_auth::screen::esc_unfocused(&mut s.auth, ev, tx);
-    }
-    // Unfocused Escape on the gallery clears its selection (G1 deferred this shell
-    // route; `use-selection-shortcuts.ts:62` at `82415edd`). Focused Escape already
-    // cleared it through the gallery view's key preview.
-    if s.section == Section::Photos && ev.key == rune::Key::Escape && s.gallery.model.selection.is_selecting() {
-        return s
-            .gallery
-            .selection_event(ente_feature_gallery::selection::SelectionEvent::ClearRequested);
-    }
-    false
-}
-
 /// The signed-in fixture session scenes and headless runs start from.
 pub(crate) fn fixture_login() -> LoginView {
     LoginView::new(AuthState::SignedIn(SignedInSession {
@@ -576,7 +551,7 @@ pub fn spec() -> AppSpec<State> {
             s.report.set_waker(&effective);
         }),
         poll: Some(app_poll),
-        on_key: Some(auth_esc),
+        on_key: Some(wiring::auth_esc),
         ..AppSpec::new("Ente Photos", space::WINDOW, State::default, view)
     }
 }
