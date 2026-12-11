@@ -243,6 +243,7 @@ fn albums_strip<S: 'static>(s: &HiddenScreen, p: &Palette, lens_mut: fn(&mut S) 
         col()
             .key("hidden-albums-section")
             .w_full()
+            .pt(12.0)
             .gap(8.0)
             .child(
                 text("Hidden")

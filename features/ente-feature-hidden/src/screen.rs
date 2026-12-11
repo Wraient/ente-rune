@@ -182,8 +182,10 @@ impl HiddenScreen {
         let print = (body.items().len(), self.columns());
         if print != self.rows_print {
             self.rows_print = print;
-            self.rows_version += 1;
         }
+        // Always bump: a same-length refresh can change a row's later tiles while its key
+        // (the first id) stays put, and Rune keeps a mounted row whose key is unchanged.
+        self.rows_version += 1;
         self.body = body;
         self.prune_thumbs();
     }
@@ -214,17 +216,30 @@ impl HiddenScreen {
 
     /// Gate step plus the dialog's answer hint; the shell owns the clock and sends the command.
     pub fn update_gate(&mut self, event: HiddenGateEvent) -> Vec<HiddenGateEffect> {
+        // Only an answer for the prompt actually on screen may touch the dialog; a stale one
+        // must not clear text the user has typed into a later prompt.
+        let live = match (&event, &self.gate) {
+            (
+                HiddenGateEvent::ReauthAnswered { attempt, .. } | HiddenGateEvent::ReauthDismissed { attempt },
+                HiddenGateState::Prompting { attempt: current, .. },
+            ) => *attempt == *current,
+            _ => false,
+        };
         let fx = step_hidden_gate(&mut self.gate, event);
-        match event {
-            HiddenGateEvent::ReauthAnswered { ok, .. } => {
-                self.update_password(HiddenPasswordEvent::Answered { ok });
+        if live {
+            match event {
+                HiddenGateEvent::ReauthAnswered { ok, .. } => {
+                    self.update_password(HiddenPasswordEvent::Answered { ok });
+                }
+                HiddenGateEvent::ReauthDismissed { .. } => {
+                    self.update_password(HiddenPasswordEvent::Dismissed);
+                }
+                HiddenGateEvent::EnterRequested { .. }
+                | HiddenGateEvent::ExitRequested
+                | HiddenGateEvent::SessionEnded => {}
             }
-            HiddenGateEvent::ReauthDismissed { .. }
-            | HiddenGateEvent::ExitRequested
-            | HiddenGateEvent::SessionEnded => {
-                self.update_password(HiddenPasswordEvent::Dismissed);
-            }
-            HiddenGateEvent::EnterRequested { .. } => {}
+        } else if matches!(event, HiddenGateEvent::ExitRequested | HiddenGateEvent::SessionEnded) {
+            self.update_password(HiddenPasswordEvent::Dismissed);
         }
         fx
     }
@@ -266,6 +281,9 @@ impl HiddenScreen {
     }
 
     pub fn toggle_selection(&mut self, item: &HiddenItem) {
+        if self.ops_busy() {
+            return;
+        }
         if let Some(at) = self.selection.iter().position(|f| f.id == item.file.id) {
             self.selection.remove(at);
         } else {

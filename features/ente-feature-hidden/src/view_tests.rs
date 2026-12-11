@@ -310,6 +310,43 @@ fn dismissing_the_dialog_locks_without_an_answer() {
 }
 
 #[test]
+fn stale_dialog_answers_do_not_touch_the_current_prompt() {
+    let (mut screen, attempt) = prompting();
+    screen.password.set_password("typing");
+    screen.update_gate(HiddenGateEvent::ReauthAnswered {
+        attempt: attempt + 1,
+        ok: false,
+        now_micros: 10_003,
+    });
+    assert_eq!(screen.password.hint(), HiddenPasswordHint::None);
+    assert_eq!(screen.password.edit.text, "typing", "the live dialog keeps its buffer");
+}
+
+#[test]
+fn selection_cannot_change_while_an_unhide_is_pending() {
+    let mut screen = fixture::hidden_scene("hidden-pending");
+    let before = screen.selection.clone();
+    let second = screen.body.items().iter().find(|item| item.file.id == 2).cloned();
+    assert!(second.is_some(), "fixture has a second tile");
+    if let Some(second) = second {
+        screen.toggle_selection(&second);
+    }
+    assert_eq!(screen.selection, before, "the request already carries the old set");
+}
+
+#[test]
+fn a_same_length_refresh_invalidates_mounted_rows() {
+    let mut screen = ready();
+    let before = screen.rows_version;
+    screen.set_body(HiddenBody::Overview {
+        items: vec![item(1, DEFAULT_HIDDEN), item(3, DEFAULT_HIDDEN)],
+        total: 2,
+        albums: Vec::new(),
+    });
+    assert_eq!(screen.rows_version, before + 1);
+}
+
+#[test]
 fn stale_dialog_answers_are_ignored_by_the_gate() {
     let (mut screen, attempt) = prompting();
     let fx = screen.update_gate(HiddenGateEvent::ReauthAnswered {

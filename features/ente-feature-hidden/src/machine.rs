@@ -260,7 +260,7 @@ impl HiddenPasswordState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HiddenPasswordEvent {
     Edited,
     ToggleShown,
