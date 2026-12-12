@@ -118,14 +118,14 @@ fn signed_in_starts_the_paged_load_and_only_live_pages_advance_it() {
     // A foreign owner, a stale generation, a wrong page and a non-album query all change
     // nothing: the answer must name this consumer and the live ticket/query.
     for stale in [
-        answer(foreign, first, first_query, Ok(albums_page(&[99], None))),
+        answer(foreign, first, first_query.clone(), Ok(albums_page(&[99], None))),
         answer(
             owner,
             QueryTicket {
                 generation: generation.saturating_add(1),
                 attempt: first.attempt,
             },
-            first_query,
+            first_query.clone(),
             Ok(albums_page(&[99], None)),
         ),
         answer(owner, first, page(1), Ok(albums_page(&[99], None))),
@@ -141,7 +141,12 @@ fn signed_in_starts_the_paged_load_and_only_live_pages_advance_it() {
     }
 
     // The live first page asks for offset 1 under the next ticket.
-    assert!(!albums.engine_event(&answer(owner, first, first_query, Ok(albums_page(&[1], Some(1))),)));
+    assert!(!albums.engine_event(&answer(
+        owner,
+        first,
+        first_query.clone(),
+        Ok(albums_page(&[1], Some(1))),
+    )));
     let second = QueryTicket { generation, attempt: 2 };
     assert!(
         albums.engine_event(&answer(owner, second, page(1), Ok(albums_page(&[2], None)),)),

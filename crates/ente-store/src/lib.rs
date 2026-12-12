@@ -7,7 +7,12 @@ use std::path::Path;
 
 mod file_name_order;
 mod queries;
+mod search;
 pub use queries::{AlbumStats, MAX_READ_BYTES, MAX_RECORD_BYTES, PseudoStats, TrashRow};
+pub use search::{
+    FileType, MAX_SEARCH_SUGGESTIONS, MAX_SEARCH_TEXT_BYTES, SearchDate, SearchMatch, SearchResults, SearchSuggestion,
+    SearchSuggestions,
+};
 
 // Evaluate only affected identities inside the page transaction. A connection-local temp
 // table keeps this one query even past SQLite's bound-parameter limit; the store owns its

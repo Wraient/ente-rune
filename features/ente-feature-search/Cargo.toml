@@ -1,0 +1,17 @@
+[package]
+name = "ente-feature-search"
+description = "Search UI over the engine query contract: explicit dialog and result state machines."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ente-sync.workspace = true
+
+[dev-dependencies]
+ente-store.workspace = true
+
+[lints]
+workspace = true

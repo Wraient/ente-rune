@@ -255,6 +255,7 @@ fn failure_message(failure: QueryFailure) -> String {
         QueryFailure::Decrypt => "an album record could not be decrypted",
         QueryFailure::Store => "the local album replica could not be read",
         QueryFailure::Cancelled => "the album load was cancelled",
+        QueryFailure::TooLarge => "the album query is too large",
     }
     .into()
 }

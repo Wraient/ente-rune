@@ -1542,6 +1542,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ente-feature-search"
+version = "0.1.0"
+dependencies = [
+ "ente-store",
+ "ente-sync",
+]
+
+[[package]]
 name = "ente-feature-trash"
 version = "0.1.0"
 dependencies = [

@@ -5,12 +5,15 @@
 mod fields;
 #[path = "query_cancel.rs"]
 mod query_cancel;
+#[path = "query_caps.rs"]
+mod query_caps;
 use fields::*;
 pub(crate) use query_cancel::QueryCancel;
+use query_caps::{cap_files, cap_search_page, cap_suggestions, cap_text};
 
 use crate::lock;
 use crate::session::Client;
-use ente_store::{File, Store, TrashRow};
+use ente_store::{File, SearchMatch, SearchResults, SearchSuggestions, Store, TrashRow};
 use serde_json::Value;
 use std::sync::Mutex;
 
@@ -51,7 +54,7 @@ impl QueryOwner {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryRequest {
     pub owner: QueryOwner,
     pub ticket: QueryTicket,
@@ -106,7 +109,7 @@ pub enum PseudoCollectionKind {
     Trash,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Query {
     /// Albums in one section, with real offset paging.
     Albums {
@@ -128,6 +131,16 @@ pub enum Query {
     Trash { limit: usize, offset: usize },
     /// Decrypted metadata, location and normal album membership for one file.
     FileDetails { file: i64 },
+    /// Suggestion rows for a typed query (`docs/design/search.md`). S1 implements the
+    /// matcher; the S0 answer is empty.
+    SearchSuggestions { text: String },
+    /// One page of a chosen suggestion's result set. S1 implements the matcher; the S0
+    /// answer is an empty page.
+    SearchResults {
+        matches: SearchMatch,
+        limit: usize,
+        offset: usize,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -137,6 +150,8 @@ pub enum QueryAnswer {
     Trash(TrashList),
     /// Boxed because the details payload is much larger than the other answers.
     FileDetails(Box<FileDetails>),
+    SearchSuggestions(SearchSuggestions),
+    SearchResults(SearchResults),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -285,6 +300,9 @@ pub enum QueryFailure {
     Store,
     /// The request was retired by sign-out/shutdown before it finished.
     Cancelled,
+    /// A search query carried more text than `MAX_SEARCH_TEXT_BYTES`; terminal, and Retry
+    /// with the same input cannot succeed.
+    TooLarge,
 }
 
 #[derive(Debug)]
@@ -301,33 +319,43 @@ pub(crate) fn page_limit(limit: usize) -> usize {
 pub(crate) fn execute(
     store: &Mutex<Store>,
     session: &Client,
-    query: Query,
+    query: &Query,
     cancel: &QueryCancel,
 ) -> Result<QueryAnswer, QueryFailure> {
     if cancel.is_cancelled() {
         return Err(QueryFailure::Cancelled);
     }
     match query {
-        Query::Albums { section, limit, offset } => albums(store, session, section, limit, offset),
+        Query::Albums { section, limit, offset } => albums(store, session, *section, *limit, *offset),
         Query::AlbumFiles {
             collection,
             limit,
             offset,
-        } => album_files(store, session, collection, limit, offset),
+        } => album_files(store, session, *collection, *limit, *offset),
         Query::Archive { limit, offset } => {
             let files = lock(store)
-                .archive(page_limit(limit), offset)
+                .archive(page_limit(*limit), *offset)
                 .map_err(|_| QueryFailure::Store)?;
             Ok(QueryAnswer::Files(cap_files(files)))
         }
         Query::Hidden { limit, offset } => {
             let files = lock(store)
-                .hidden(page_limit(limit), offset)
+                .hidden(page_limit(*limit), *offset)
                 .map_err(|_| QueryFailure::Store)?;
             Ok(QueryAnswer::Files(cap_files(files)))
         }
-        Query::Trash { limit, offset } => trash(store, session, limit, offset, cancel),
-        Query::FileDetails { file } => details(store, session, file, cancel),
+        Query::Trash { limit, offset } => trash(store, session, *limit, *offset, cancel),
+        Query::FileDetails { file } => details(store, session, *file, cancel),
+        Query::SearchSuggestions { text } => {
+            let suggestions = lock(store).search_suggestions(text).map_err(|_| QueryFailure::Store)?;
+            Ok(QueryAnswer::SearchSuggestions(cap_suggestions(suggestions)))
+        }
+        Query::SearchResults { matches, limit, offset } => {
+            let page = lock(store)
+                .search_files(matches, page_limit(*limit), *offset)
+                .map_err(|_| QueryFailure::Store)?;
+            Ok(QueryAnswer::SearchResults(cap_search_page(page, *offset)))
+        }
     }
 }
 
@@ -717,34 +745,6 @@ fn details(store: &Mutex<Store>, session: &Client, id: i64, cancel: &QueryCancel
         duration_seconds: u64_field(&original, "duration"),
         albums,
     })))
-}
-
-fn cap_text(text: &mut String, max: usize) {
-    if text.len() <= max {
-        return;
-    }
-    let mut end = max;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    // Allocate the prefix rather than truncating the oversized backing allocation in place.
-    *text = text[..end].to_owned();
-}
-
-fn cap_files(mut files: Vec<File>) -> Vec<File> {
-    let mut bytes = 0usize;
-    let mut kept = 0usize;
-    for file in &mut files {
-        cap_text(&mut file.title, MAX_TEXT_BYTES);
-        let size = std::mem::size_of::<File>() + file.title.len();
-        if kept > 0 && bytes.saturating_add(size) > MAX_PAGE_BYTES {
-            break;
-        }
-        bytes = bytes.saturating_add(size);
-        kept += 1;
-    }
-    files.truncate(kept);
-    files
 }
 
 #[cfg(test)]

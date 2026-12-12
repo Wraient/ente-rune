@@ -43,6 +43,10 @@ pub mod viewer;
 mod viewer_execution;
 mod viewer_fetch;
 pub use account::AccountRequest;
+pub use ente_store::{
+    FileType, MAX_SEARCH_SUGGESTIONS, MAX_SEARCH_TEXT_BYTES, SearchDate, SearchMatch, SearchResults, SearchSuggestion,
+    SearchSuggestions,
+};
 pub use mutate::{LibraryVisibility, MutateFailure, MutateRefusal, MutateReply, MutateRequest, SourcedFile};
 pub use query::{
     AlbumList, AlbumSection, AlbumSort, AlbumSummary, CollectionKind, FileDetails, FileKind, GeoPoint, MAX_ALBUM_BYTES,
