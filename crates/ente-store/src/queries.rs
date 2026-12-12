@@ -128,6 +128,35 @@ fn read_bounded<T>(rows: impl Iterator<Item = Result<T>>, size: impl Fn(&T) -> u
     Ok((out, false))
 }
 
+// Evaluate only affected identities inside the page transaction. A connection-local temp
+// table keeps this one query even past SQLite's bound-parameter limit; the store owns its
+// connection, so no other user races on the table.
+pub(crate) fn visible_ids(
+    db: &Connection,
+    ids: impl IntoIterator<Item = i64>,
+) -> Result<std::collections::HashSet<i64>> {
+    let mut unique = std::collections::BTreeSet::new();
+    unique.extend(ids);
+    if unique.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    db.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS visibility_probe(id INTEGER PRIMARY KEY);
+        DELETE FROM visibility_probe;",
+    )?;
+    {
+        let mut insert = db.prepare("INSERT OR IGNORE INTO visibility_probe(id) VALUES(?)")?;
+        for id in unique {
+            insert.execute([id])?;
+        }
+    }
+    db.prepare(&format!(
+        "SELECT f.id FROM visibility_probe p JOIN files f ON f.id=p.id WHERE {VISIBLE_FILE}"
+    ))?
+    .query_map([], |r| r.get::<_, i64>(0))?
+    .collect()
+}
+
 fn collection_row(r: &rusqlite::Row<'_>) -> Result<Collection> {
     Ok(Collection {
         id: r.get(0)?,

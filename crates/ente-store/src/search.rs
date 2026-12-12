@@ -213,6 +213,22 @@ const KIND_ROWS: &[(FileType, &str, &str)] = &[
     (FileType::LivePhoto, "Live photo", "livephoto"),
 ];
 
+/// Registers `ente_fold`, the Unicode case-folding twin of SQLite `lower()` (which
+/// folds ASCII only, so a non-ASCII capital like `École` or `Пляж` could never match
+/// its lowercase query). The query side already folds with Rust `to_lowercase`; this
+/// deterministic function folds the stored side identically, per row, in Rust.
+pub(crate) fn register_ente_fold(connection: &rusqlite::Connection) -> Result<()> {
+    connection.create_scalar_function(
+        "ente_fold",
+        1,
+        rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| -> Result<Option<String>> {
+            let text: Option<String> = ctx.get(0)?;
+            Ok(text.map(|text| text.to_lowercase()))
+        },
+    )
+}
+
 fn empty_page() -> SearchResults {
     SearchResults {
         files: Vec::new(),
