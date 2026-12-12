@@ -23,6 +23,10 @@ for theme in dark light; do
   snap "albums-empty-$theme" --scene albums-empty --theme "$theme"
   snap "albums-loading-$theme" --scene albums-loading --theme "$theme"
   snap "albums-failed-$theme" --scene albums-failed --theme "$theme"
+  for page in album-page album-page-filename album-page-loading album-page-empty album-page-failed; do
+    snap "$page-$theme" --scene "$page" --theme "$theme"
+  done
+  snap "album-page-narrow-$theme" --scene album-page --size 390x710 --theme "$theme"
   # The sidebar's settled wide panel and narrow drawer; --at lands their first-frame /
   # entrance motion before the capture.
   snap "sidebar-open-$theme" --scene sidebar-open --theme "$theme" --at 0.6

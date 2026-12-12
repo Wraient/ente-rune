@@ -10,6 +10,7 @@
 
 #[cfg(any(debug_assertions, feature = "tooling"))]
 pub(crate) mod agent;
+mod album_page_scenes;
 #[cfg(test)]
 mod auth_esc_tests;
 #[cfg(test)]
@@ -196,6 +197,7 @@ pub struct State {
     pub gallery: Gallery,
     /// The Albums overview machine and its paged query/cover services.
     pub albums: Albums,
+    album_page_fixture: album_page_scenes::Fixture,
     /// The upload panel: the session machine and its effect outbox; the shell
     /// feeds it picker and drop events (`upload_shell`).
     pub upload: UploadPanel,
@@ -303,6 +305,7 @@ impl State {
             section: Section::Photos,
             gallery,
             albums,
+            album_page_fixture: Default::default(),
             upload: UploadPanel::new(),
             upload_effects: Vec::new(),
             upload_drop_over: false,
@@ -536,6 +539,7 @@ pub fn spec() -> AppSpec<State> {
             s.auth = LoginView::new(AuthState::Email(EmailField::empty()));
         }),
     ];
+    scenes.extend(album_page_scenes::scenes());
     scenes.extend(trash_link::scenes());
     scenes.extend(hidden_link::scenes());
     scenes.extend(auth_scenes::scenes());
@@ -757,13 +761,7 @@ fn card(s: &State, p: &Palette, width: Width) -> El {
                 width,
             )
         }
-        Section::Albums => ente_feature_albums::view::view(
-            &s.albums,
-            p,
-            |s: &State| &s.albums,
-            |s: &mut State| &mut s.albums,
-            width,
-        ),
+        Section::Albums => album_page_scenes::view(s, p, width),
         Section::Trash => {
             ente_feature_trash::view::trash_view(&s.trash, p, |s: &State| &s.trash, |s: &mut State| &mut s.trash)
         }
