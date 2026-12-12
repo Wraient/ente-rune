@@ -6,10 +6,7 @@ use ente_sync::{
     FileType, MAX_SEARCH_TEXT_BYTES, QueryFailure, SearchMatch, SearchResults, SearchSuggestion, SearchSuggestions,
 };
 
-use crate::machine::{
-    DialogPhase, MAX_SEARCH_RESULTS, Results, ResultsPhase, SUGGEST_DELAY_MICROS, SearchEffect, SearchEvent,
-    SearchState,
-};
+use crate::machine::{DialogPhase, MAX_SEARCH_RESULTS, Results, ResultsPhase, SearchEffect, SearchEvent, SearchState};
 use crate::step::step_search;
 
 fn file(id: i64) -> File {
@@ -99,7 +96,7 @@ fn typing_reschedules_and_drops_the_stale_answer() {
         vec![SearchEffect::ScheduleSuggestions {
             attempt: 1,
             text: "be".into(),
-            delay_micros: SUGGEST_DELAY_MICROS,
+            delay_micros: 250_000,
         }]
     );
     assert!(matches!(
@@ -115,7 +112,7 @@ fn typing_reschedules_and_drops_the_stale_answer() {
         vec![SearchEffect::ScheduleSuggestions {
             attempt: 2,
             text: "bea".into(),
-            delay_micros: SUGGEST_DELAY_MICROS,
+            delay_micros: 250_000,
         }]
     );
     let before = s.clone();
@@ -157,6 +154,7 @@ fn empty_input_clears_to_empty_without_a_query() {
             attempt: 1,
             suggestions: vec![suggestion(text("beach"), "beach", 1)],
             selected: Some(0),
+            truncated: false,
         },
         results: None,
         next_attempt: 2,
@@ -182,6 +180,7 @@ fn arrows_wrap_at_both_ends() {
             attempt: 1,
             suggestions: vec![suggestion(text("x"), "x", 2), suggestion(text("xy"), "xy", 1)],
             selected: None,
+            truncated: false,
         },
         results: None,
         next_attempt: 2,
@@ -214,6 +213,7 @@ fn enter_accepts_only_a_highlighted_row() {
             attempt: 1,
             suggestions: vec![suggestion(text("x"), "x", 3)],
             selected: None,
+            truncated: false,
         },
         results: None,
         next_attempt: 2,
@@ -366,6 +366,8 @@ fn retry_reloads_page_one() {
         panic!("expected showing: {failed:?}");
     };
     assert!(matches!(results.phase, ResultsPhase::Loading { attempt: 2 }));
+    assert!(results.page.files.is_empty(), "retry starts a fresh page one");
+    assert_eq!(results.page.next_offset, None);
 
     let mut ready = SearchState::Showing {
         results: make_results(text("x"), "x", page(&[1], 1, None), ResultsPhase::Ready { attempt: 1 }),
@@ -422,7 +424,7 @@ fn reopen_over_results_seeds_the_input_and_requeries() {
             SearchEffect::ScheduleSuggestions {
                 attempt: 2,
                 text: "2024".into(),
-                delay_micros: SUGGEST_DELAY_MICROS,
+                delay_micros: 250_000,
             },
         ]
     );
@@ -474,7 +476,7 @@ fn suggestion_failure_shows_failed_and_retry_uses_the_live_input() {
         vec![SearchEffect::ScheduleSuggestions {
             attempt: 2,
             text: "x".into(),
-            delay_micros: SUGGEST_DELAY_MICROS,
+            delay_micros: 250_000,
         }]
     );
 }
@@ -501,6 +503,7 @@ fn unhandled_pairs_stay_quiet() {
             },
             SearchEvent::RetryRequested,
             SearchEvent::LoadMoreRequested,
+            SearchEvent::RefreshRequested,
             SearchEvent::ExitRequested,
         ]
     };
@@ -536,6 +539,7 @@ fn duration_kind_suggestion_maps_to_the_engine_match() {
             attempt: 1,
             suggestions: vec![suggestion(SearchMatch::Kind(FileType::Video), "Video", 4)],
             selected: Some(0),
+            truncated: false,
         },
         results: None,
         next_attempt: 2,
@@ -611,9 +615,13 @@ fn a_page_past_the_cap_is_truncated() {
             SearchEvent::ResultsAnswered {
                 attempt: 1,
                 result: Ok(page(
-                    &[1, 2, 3],
+                    &[
+                        MAX_SEARCH_RESULTS as i64,
+                        MAX_SEARCH_RESULTS as i64 + 1,
+                        MAX_SEARCH_RESULTS as i64 + 2,
+                    ],
                     (MAX_SEARCH_RESULTS * 2) as u64,
-                    Some(MAX_SEARCH_RESULTS + 2)
+                    Some(MAX_SEARCH_RESULTS + 2),
                 )),
             },
         )
@@ -623,6 +631,100 @@ fn a_page_past_the_cap_is_truncated() {
         panic!("expected showing: {s:?}");
     };
     assert_eq!(results.page.files.len(), MAX_SEARCH_RESULTS);
+    assert_eq!(results.page.next_offset, None);
+}
+
+#[test]
+fn an_exact_fit_page_clears_the_continuation() {
+    let start = MAX_SEARCH_RESULTS - 200;
+    let files: Vec<File> = (0..start as i64).map(file).collect();
+    let mut s = SearchState::Showing {
+        results: make_results(
+            text("x"),
+            "x",
+            SearchResults {
+                files,
+                total: (MAX_SEARCH_RESULTS * 2) as u64,
+                next_offset: Some(start),
+            },
+            ResultsPhase::LoadingMore { attempt: 1 },
+        ),
+        next_attempt: 2,
+    };
+    let ids: Vec<i64> = (start as i64..MAX_SEARCH_RESULTS as i64).collect();
+    assert!(
+        step_search(
+            &mut s,
+            SearchEvent::ResultsAnswered {
+                attempt: 1,
+                result: Ok(page(&ids, (MAX_SEARCH_RESULTS * 2) as u64, Some(MAX_SEARCH_RESULTS))),
+            },
+        )
+        .is_empty()
+    );
+    let SearchState::Showing { results, .. } = &s else {
+        panic!("expected showing: {s:?}");
+    };
+    assert_eq!(results.page.files.len(), MAX_SEARCH_RESULTS);
+    assert_eq!(results.page.next_offset, None, "an exact fit ends paging");
+}
+
+#[test]
+fn a_page_that_repeats_a_file_does_not_duplicate_it() {
+    let mut s = SearchState::Showing {
+        results: make_results(
+            text("x"),
+            "x",
+            SearchResults {
+                files: vec![file(1), file(2)],
+                total: 3,
+                next_offset: Some(2),
+            },
+            ResultsPhase::LoadingMore { attempt: 1 },
+        ),
+        next_attempt: 2,
+    };
+    assert!(
+        step_search(
+            &mut s,
+            SearchEvent::ResultsAnswered {
+                attempt: 1,
+                result: Ok(page(&[2, 3], 3, None)),
+            },
+        )
+        .is_empty()
+    );
+    assert_eq!(ids(&s), vec![1, 2, 3], "a shifted offset cannot repeat a file");
+}
+
+#[test]
+fn a_sync_refresh_reloads_page_one() {
+    let mut s = SearchState::Showing {
+        results: make_results(
+            text("x"),
+            "x",
+            SearchResults {
+                files: vec![file(1), file(2)],
+                total: 3,
+                next_offset: Some(2),
+            },
+            ResultsPhase::Ready { attempt: 1 },
+        ),
+        next_attempt: 2,
+    };
+    assert_eq!(
+        step_search(&mut s, SearchEvent::RefreshRequested),
+        vec![SearchEffect::FetchResults {
+            attempt: 2,
+            query: text("x"),
+            offset: 0,
+        }]
+    );
+    let SearchState::Showing { results, .. } = &s else {
+        panic!("expected showing: {s:?}");
+    };
+    assert!(matches!(results.phase, ResultsPhase::Loading { attempt: 2 }));
+    assert!(results.page.files.is_empty());
     assert_eq!(results.page.next_offset, None);
 }
 

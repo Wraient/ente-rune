@@ -54,7 +54,7 @@ keys.
 | Key | Where | Effect |
 |---|---|---|
 | Ctrl/Cmd+K | shell, Settings closed (`SearchBar.tsx:98-110`) | Open the dialog and focus the input, or focus it again when already open |
-| Up/Down | dialog input | Move the suggestion highlight; from no highlight Down selects the first row and Up the last, then both wrap at the ends (react-select `focusOption`) |
+| Up/Down | dialog input | Move the suggestion highlight; from no highlight Down selects the first row and Up the last, then both wrap at the ends (react-select `focusOption`). Other deltas are a no-op |
 | Enter | dialog | Accept the highlighted suggestion; no highlight is a no-op |
 | Esc | dialog | Close the dialog; a showing result grid stays |
 | Home/End | dialog input | Text editing (no suggestion navigation) |
@@ -149,7 +149,8 @@ the current state and emits no effect, as in trash and hidden.
 
 `DialogPhase`: `Empty` (trimmed input empty), `Searching { attempt }` (the 250 ms debounce is
 armed or the suggestions query is in flight; the answer echoes the attempt), `Ready { attempt,
-suggestions, selected }` (`selected` starts `None`, like react-select) and `Failed { attempt }`.
+suggestions, selected, truncated }` (`selected` starts `None`, like react-select; `truncated`
+keeps the engine's cap flag so the view can say more rows exist) and `Failed { attempt }`.
 
 `ResultsPhase`: `Loading { attempt }` (page one), `Ready { attempt }` (accumulated pages
 current), `LoadingMore { attempt }` (later page, earlier files stay) and `Failed { attempt }`.
@@ -158,7 +159,11 @@ accumulated `SearchResults` and the page phase. The grid retains at most `MAX_SE
 10_000` files: page answers are truncated to the remaining room and the last `next_offset` is
 dropped at the cap, so a broad query stops paging; the header still shows the full `total` and
 the user can refine the query. A page is at most 200 files with 512-byte titles, so the retained
-list is bounded in entries and bytes.
+list is bounded in entries and bytes. Pages are not one global snapshot (the engine takes a new
+store read per query, like album and trash pages); an append skips a file id it already holds, so
+a sync committed between pages cannot show a duplicate, and S3 sends `RefreshRequested` on a
+`SyncDone` while the grid shows; the machine clears the retained page and reloads page one. Retry
+clears the retained page before sending offset zero, so `Loading` always means an empty list.
 
 Every asynchronous answer carries its attempt. Typing again mints a Searching attempt and
 replaces the timer; the old query's answer is not the live attempt and changes nothing. The same
@@ -250,5 +255,5 @@ constants.
 
 No product behaviour: the store stubs answer empty, nothing sends `SearchSuggestions` or
 `SearchResults`, and there is no view, scene or shell wiring yet (S1–S3). Transition tests pin
-the pure machine (17 passing, 4 ignored slice stubs). Engine round-trips, the real matcher, the
+the pure machine (20 passing, 4 ignored slice stubs). Engine round-trips, the real matcher, the
 rendered dialog and grid, the shell shortcut and the agent journey wait for their slices.

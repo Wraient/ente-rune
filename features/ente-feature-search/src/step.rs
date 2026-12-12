@@ -10,16 +10,17 @@ use crate::machine::{
 };
 
 /// Caps a pasted query at [`MAX_SEARCH_TEXT_BYTES`] on a UTF-8 boundary, matching the engine's
-/// admission bound.
-fn cap_text(mut text: String) -> String {
-    if text.len() > MAX_SEARCH_TEXT_BYTES {
-        let mut end = MAX_SEARCH_TEXT_BYTES;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
+/// admission bound. The prefix is copied into a new allocation so an oversized paste's buffer
+/// is released with the event.
+fn cap_text(text: String) -> String {
+    if text.len() <= MAX_SEARCH_TEXT_BYTES {
+        return text;
     }
-    text
+    let mut end = MAX_SEARCH_TEXT_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
 }
 
 fn idle(next_attempt: u64) -> SearchState {
@@ -48,7 +49,7 @@ fn apply_results(results: &mut Results, attempt: u64, result: Result<SearchResul
             }
             match result {
                 Ok(page) => {
-                    let over = page.files.len() > MAX_SEARCH_RESULTS;
+                    let over = page.files.len() >= MAX_SEARCH_RESULTS;
                     results.page = SearchResults {
                         files: page.files.into_iter().take(MAX_SEARCH_RESULTS).collect(),
                         total: page.total,
@@ -68,8 +69,14 @@ fn apply_results(results: &mut Results, attempt: u64, result: Result<SearchResul
             match result {
                 Ok(page) => {
                     let room = MAX_SEARCH_RESULTS.saturating_sub(results.page.files.len());
-                    let over = page.files.len() > room;
-                    results.page.files.extend(page.files.into_iter().take(room));
+                    let over = page.files.len() >= room;
+                    for file in page.files.into_iter().take(room) {
+                        // A sync committed between pages can shift OFFSET and repeat a file.
+                        if results.page.files.iter().any(|f| f.id == file.id) {
+                            continue;
+                        }
+                        results.page.files.push(file);
+                    }
                     results.page.total = page.total;
                     results.page.next_offset = if over { None } else { page.next_offset };
                     results.phase = ResultsPhase::Ready { attempt };
@@ -104,6 +111,7 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
             | E::ResultsAnswered { .. }
             | E::RetryRequested
             | E::LoadMoreRequested
+            | E::RefreshRequested
             | E::ExitRequested => {
                 *state = idle(next_attempt);
                 vec![]
@@ -149,8 +157,9 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
                         attempt,
                         suggestions,
                         selected,
+                        truncated,
                     } => {
-                        let selected = if delta == 0 || suggestions.is_empty() {
+                        let selected = if !matches!(delta, -1 | 1) || suggestions.is_empty() {
                             selected
                         } else {
                             let len = suggestions.len();
@@ -168,6 +177,7 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
                             attempt,
                             suggestions,
                             selected,
+                            truncated,
                         }
                     }
                     DialogPhase::Empty => DialogPhase::Empty,
@@ -226,6 +236,7 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
                                 attempt,
                                 suggestions: page.suggestions,
                                 selected: None,
+                                truncated: page.truncated,
                             };
                         }
                         Err(_) => {
@@ -271,6 +282,10 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
                 }
             },
             E::LoadMoreRequested => {
+                *state = composing(input, phase, results, next_attempt);
+                vec![]
+            }
+            E::RefreshRequested => {
                 *state = composing(input, phase, results, next_attempt);
                 vec![]
             }
@@ -332,6 +347,8 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
                     *state = showing(results, next_attempt);
                     return vec![];
                 };
+                results.page.files.clear();
+                results.page.next_offset = None;
                 results.phase = ResultsPhase::Loading { attempt };
                 let query = results.query.clone();
                 *state = showing(results, after);
@@ -355,6 +372,22 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
                     *state = showing(results, next_attempt);
                     vec![]
                 }
+            }
+            E::RefreshRequested => {
+                let Some((attempt, after)) = mint(next_attempt) else {
+                    *state = showing(results, next_attempt);
+                    return vec![];
+                };
+                results.page.files.clear();
+                results.page.next_offset = None;
+                results.phase = ResultsPhase::Loading { attempt };
+                let query = results.query.clone();
+                *state = showing(results, after);
+                vec![SearchEffect::FetchResults {
+                    attempt,
+                    query,
+                    offset: 0,
+                }]
             }
             E::ExitRequested => {
                 *state = idle(next_attempt);

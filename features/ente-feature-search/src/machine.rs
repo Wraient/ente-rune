@@ -37,10 +37,12 @@ pub enum DialogPhase {
     Searching { attempt: u64 },
     /// Suggestions for the live input. `selected` is the highlighted row; react-select
     /// starts with no focused option, so it is `None` until an arrow key selects one.
+    /// `truncated` is the engine's cap flag, so the view can say more rows exist.
     Ready {
         attempt: u64,
         suggestions: Vec<SearchSuggestion>,
         selected: Option<usize>,
+        truncated: bool,
     },
     /// The suggestions query failed; Retry sends the live input under a fresh attempt.
     Failed { attempt: u64 },
@@ -123,6 +125,9 @@ pub enum SearchEvent {
     RetryRequested,
     /// The result grid reached its end and the body has a `next_offset`.
     LoadMoreRequested,
+    /// A replica sync committed while a result grid shows: reload page one so a shifted
+    /// offset never skips or repeats a file.
+    RefreshRequested,
     /// Another destination was chosen (or Home): close the dialog and drop the body.
     ExitRequested,
     /// Sign-out: forget everything and restart attempts at 1.
