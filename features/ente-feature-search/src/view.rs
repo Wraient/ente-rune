@@ -72,10 +72,25 @@ pub fn search_view<S: 'static>(
         }
         root = root.child(viewport(s, results, p, lens, lens_mut));
     }
-    if let SearchState::Composing { input, phase, .. } = s.state() {
-        root = root.child(dialog(s, input, phase, p, lens_mut));
+    if let Some(dialog) = search_dialog_view(s, p, lens, lens_mut) {
+        root = root.child(dialog);
     }
     root
+}
+
+/// The modal dialog alone, for the shell to layer over the current page while
+/// composing with no result body yet (`SearchBar.tsx:152-191`, `keepMounted`):
+/// the page underneath stays mounted until a suggestion is accepted.
+pub fn search_dialog_view<S: 'static>(
+    s: &SearchScreen,
+    p: &Palette,
+    _lens: fn(&S) -> &SearchScreen,
+    lens_mut: fn(&mut S) -> &mut SearchScreen,
+) -> Option<El> {
+    match s.state() {
+        SearchState::Composing { input, phase, .. } => Some(dialog(s, input, phase, p, lens_mut)),
+        SearchState::Showing { .. } | SearchState::Idle { .. } => None,
+    }
 }
 
 /// `Search results` over the chosen suggestion's label and full count (sort menu: gap).

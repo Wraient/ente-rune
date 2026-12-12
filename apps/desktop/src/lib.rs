@@ -219,8 +219,7 @@ pub struct State {
     /// The Hidden section screen + link (`hidden_link.rs`, slice H3).
     pub hidden: ente_feature_hidden::screen::HiddenScreen,
     pub(crate) hidden_link: hidden_link::HiddenLink,
-    pub search: ente_feature_search::SearchScreen,
-    pub(crate) search_link: search_link::SearchLink,
+    pub search: search_link::SearchShell,
     /// Whether the viewer screen is mounted (see [`ViewerMount`]).
     pub viewer_mount: ViewerMount,
     /// The viewer's pending wake.
@@ -320,8 +319,7 @@ impl State {
             trash_link: trash_link::TrashLink::default(),
             hidden: ente_feature_hidden::screen::HiddenScreen::new(0),
             hidden_link: hidden_link::HiddenLink::default(),
-            search: ente_feature_search::SearchScreen::new(),
-            search_link: search_link::SearchLink::default(),
+            search: search_link::SearchShell::default(),
             auth: LoginView::default(),
             viewer: ente_feature_viewer::view::ViewerView::default(),
             menu_scene: None,
@@ -544,9 +542,8 @@ pub fn spec() -> AppSpec<State> {
         }),
     ];
     scenes.extend(album_page_scenes::scenes());
-    scenes.extend(trash_link::scenes());
+    scenes.extend(trash_link::scenes().into_iter().chain(search_link::scenes()));
     scenes.extend(hidden_link::scenes());
-    scenes.extend(search_link::scenes());
     scenes.extend(auth_scenes::scenes());
     scenes.extend(viewer_scenes::scenes());
     scenes.extend(upload_scenes::scenes());
@@ -689,8 +686,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     let mut root = with_drop_hint(stack(main(s, cx, &p)), s, dark, &p);
     let window = cx.layout_with("root", |r| (r[2], r[3])).unwrap_or(space::WINDOW);
-    if let Some(panel) = upload_panel(s, &p, dark, window) {
+    if let Some(panel) = upload_shell::panel(s, &p, dark, window) {
         root = root.child(panel);
+    }
+    if let Some(dialog) = search_link::dialog_overlay(s, &p) {
+        root = root.child(dialog);
     }
     if matches!(s.section, Section::Photos | Section::Hidden)
         && let Some(dialog) =
@@ -699,18 +699,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(dialog);
     }
     root
-}
-
-/// The upload panel over the shell: `None` while idle (`UploadProgress.tsx:33-37` renders
-/// nothing when closed). The album list feeds the choice surface only, so it is
-/// mapped just while choosing (no per-frame name clones on other frames).
-fn upload_panel(s: &State, p: &Palette, dark: bool, window: (f32, f32)) -> Option<El> {
-    let albums = if matches!(s.upload.state(), UploadUiState::ChoosingCollection { .. }) {
-        upload_shell::album_options(s)
-    } else {
-        Vec::new()
-    };
-    ente_feature_upload::view(&s.upload, &albums, p, dark, |s: &mut State| &mut s.upload, window)
 }
 
 /// One parent for the shell with or without the viewer over it, so opening and closing the

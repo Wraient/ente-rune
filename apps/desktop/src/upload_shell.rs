@@ -177,3 +177,15 @@ pub(crate) fn album_options_from(entries: &[AlbumEntry]) -> Vec<AlbumOption> {
 pub(crate) fn link_tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     crate::upload_link::tick(s, now, tx)
 }
+
+/// The upload panel over the shell: `None` while idle (`UploadProgress.tsx:33-37` renders
+/// nothing when closed). The album list feeds the choice surface only, so it is
+/// mapped just while choosing (no per-frame name clones on other frames).
+pub(crate) fn panel(s: &State, p: &Palette, dark: bool, window: (f32, f32)) -> Option<El> {
+    let albums = if matches!(s.upload.state(), UploadUiState::ChoosingCollection { .. }) {
+        album_options(s)
+    } else {
+        Vec::new()
+    };
+    ente_feature_upload::view(&s.upload, &albums, p, dark, |s: &mut State| &mut s.upload, window)
+}

@@ -44,7 +44,26 @@ struct TimerSlot {
     due: f64,
 }
 
-/// Shell-side link state: query owner/tickets, the armed timer, the section below search,
+/// Whose body the content card shows: the current section's own page (the search
+/// dialog layers over it while composing), or the search result body that replaced
+/// it. Leaving the Search section while the body is active drops search.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BodyState {
+    #[default]
+    InSection,
+    SearchBody {
+        return_to: Section,
+    },
+}
+
+/// The search screen and its shell link, one `State` field.
+#[derive(Default)]
+pub(crate) struct SearchShell {
+    screen: ente_feature_search::SearchScreen,
+    link: SearchLink,
+}
+
+/// Shell-side link state: query owner/tickets, the armed timer, the body state,
 /// and the thumbnail ids last handed to the gallery lane.
 #[derive(Default)]
 pub(crate) struct SearchLink {
@@ -56,7 +75,7 @@ pub(crate) struct SearchLink {
     next_ticket: u64,
     pending: Vec<(QueryTicket, PendingKind, u64)>,
     timer: Option<TimerSlot>,
-    return_section: Option<Section>,
+    body: BodyState,
     last_thumb_ids: Vec<i64>,
 }
 
@@ -67,50 +86,47 @@ pub(crate) fn is_open_chord(ev: &rune::KeyEvent) -> bool {
 }
 
 /// Open the search dialog (rail Search or Ctrl/Cmd+K): refused while Settings is open
-/// (`SearchBar.tsx:98-110`) or outside the signed-in shell. The section search came from
-/// is remembered so dismissing an empty dialog returns there.
+/// (`SearchBar.tsx:98-110`) or outside the signed-in shell. The dialog layers over the
+/// current page (`SearchBar.tsx:152-191`, `keepMounted`); the page is replaced only
+/// when a suggestion is accepted and the result body shows (`sync_section`).
 pub(crate) fn open(s: &mut State) -> bool {
     if s.section == Section::Settings || s.root() != Root::Main {
         return false;
     }
-    if s.section != Section::Search {
-        s.search_link.return_section = Some(s.section);
-        s.section = Section::Search;
-    }
-    s.search.push(SearchEvent::OpenRequested);
+    s.search.screen.push(SearchEvent::OpenRequested);
     true
 }
 
 /// Adopt the engine; work left pending by the old one gets its one terminal failure
 /// answer and its timer is dropped.
 pub(crate) fn link_engine(s: &mut State, engine: &EngineHandle) {
-    s.search_link.owner = Some(engine.query_owner());
-    s.search_link.generation = engine.worker_generation();
-    s.search_link.next_ticket = 0;
-    s.search_link.session = s.search_link.session.saturating_add(1);
-    s.search_link.pending.clear();
-    s.search_link.timer = None;
-    s.search_link.last_thumb_ids.clear();
+    s.search.link.owner = Some(engine.query_owner());
+    s.search.link.generation = engine.worker_generation();
+    s.search.link.next_ticket = 0;
+    s.search.link.session = s.search.link.session.saturating_add(1);
+    s.search.link.pending.clear();
+    s.search.link.timer = None;
+    s.search.link.last_thumb_ids.clear();
     refuse_live(s);
 }
 
 /// Sign-out resets the machine (attempts restart at 1) and drops every owed answer; the
 /// owner identity survives so the next sign-in searches over the same engine.
 pub(crate) fn signed_out(s: &mut State) {
-    s.search_link.session = s.search_link.session.saturating_add(1);
-    s.search_link.pending.clear();
-    s.search_link.timer = None;
-    s.search_link.last_thumb_ids.clear();
-    s.search_link.return_section = None;
+    s.search.link.session = s.search.link.session.saturating_add(1);
+    s.search.link.pending.clear();
+    s.search.link.timer = None;
+    s.search.link.last_thumb_ids.clear();
+    s.search.link.body = BodyState::InSection;
     if s.section == Section::Search {
         s.section = Section::Photos;
     }
-    s.search.push(SearchEvent::SessionEnded);
+    s.search.screen.push(SearchEvent::SessionEnded);
 }
 
 /// Answer the machine's live attempts with one terminal failure each.
 fn refuse_live(s: &mut State) {
-    let (suggest_attempt, results_attempt) = match s.search.state() {
+    let (suggest_attempt, results_attempt) = match s.search.screen.state() {
         SearchState::Composing { phase, results, .. } => {
             let suggest = match phase {
                 DialogPhase::Searching { attempt } => Some(*attempt),
@@ -132,13 +148,13 @@ fn refuse_live(s: &mut State) {
         SearchState::Idle { .. } => (None, None),
     };
     if let Some(attempt) = suggest_attempt {
-        s.search.push(SearchEvent::SuggestionsAnswered {
+        s.search.screen.push(SearchEvent::SuggestionsAnswered {
             attempt,
             result: Err(QueryFailure::Store),
         });
     }
     if let Some(attempt) = results_attempt {
-        s.search.push(SearchEvent::ResultsAnswered {
+        s.search.screen.push(SearchEvent::ResultsAnswered {
             attempt,
             result: Err(QueryFailure::Store),
         });
@@ -156,14 +172,14 @@ pub(crate) fn on_query_answer(
     _query: Query,
     result: Result<QueryAnswer, QueryFailure>,
 ) -> Option<bool> {
-    if s.search_link.owner != Some(owner) {
+    if s.search.link.owner != Some(owner) {
         return None;
     }
-    let Some(at) = s.search_link.pending.iter().position(|(t, _, _)| *t == ticket) else {
+    let Some(at) = s.search.link.pending.iter().position(|(t, _, _)| *t == ticket) else {
         return Some(false);
     };
-    let (_, kind, session) = s.search_link.pending.remove(at);
-    if session != s.search_link.session {
+    let (_, kind, session) = s.search.link.pending.remove(at);
+    if session != s.search.link.session {
         return Some(false);
     }
     let attempt = kind.attempt();
@@ -174,7 +190,9 @@ pub(crate) fn on_query_answer(
                 Ok(_) => Err(QueryFailure::Store),
                 Err(failure) => Err(failure),
             };
-            s.search.push(SearchEvent::SuggestionsAnswered { attempt, result });
+            s.search
+                .screen
+                .push(SearchEvent::SuggestionsAnswered { attempt, result });
         }
         PendingKind::Results { .. } => {
             let result = match result {
@@ -182,7 +200,7 @@ pub(crate) fn on_query_answer(
                 Ok(_) => Err(QueryFailure::Store),
                 Err(failure) => Err(failure),
             };
-            s.search.push(SearchEvent::ResultsAnswered { attempt, result });
+            s.search.screen.push(SearchEvent::ResultsAnswered { attempt, result });
         }
     }
     Some(true)
@@ -191,69 +209,105 @@ pub(crate) fn on_query_answer(
 /// A replica sync committed: reload a showing result body from page one, so a shifted
 /// offset never skips or repeats a file (`docs/design/search.md`, paging contract).
 pub(crate) fn on_sync_done(s: &mut State, now: f64, tx: Option<&mut rune::Tx>) -> bool {
-    if s.search.results().is_none() {
+    if s.search.screen.results().is_none() {
         return false;
     }
-    s.search.push(SearchEvent::RefreshRequested);
+    s.search.screen.push(SearchEvent::RefreshRequested);
     drain(s, now, tx)
 }
 
 /// Section sync: leaving search for another destination drops dialog and body; dismissing
 /// an empty dialog (machine back to `Idle`) returns to the section search came from.
 fn sync_section(s: &mut State) -> bool {
-    let idle = matches!(s.search.state(), SearchState::Idle { .. });
-    if !idle && s.section != Section::Search {
-        s.search.push(SearchEvent::ExitRequested);
-        s.search_link.return_section = None;
-        s.search_link.last_thumb_ids.clear();
-        return true;
+    // A result body appeared (a suggestion was accepted): it replaces the section
+    // body from here on; the section it came from is the way back on dismiss.
+    let body_showing = matches!(s.search.screen.state(), SearchState::Showing { .. })
+        || (matches!(s.search.screen.state(), SearchState::Composing { .. }) && s.search.screen.results().is_some());
+    match s.search.link.body {
+        BodyState::InSection => {
+            if body_showing && s.section != Section::Search {
+                s.search.link.body = BodyState::SearchBody { return_to: s.section };
+                s.section = Section::Search;
+                return true;
+            }
+            false
+        }
+        BodyState::SearchBody { return_to } => {
+            if s.section != Section::Search {
+                // Leaving to another destination drops dialog and body alike.
+                s.search.screen.push(SearchEvent::ExitRequested);
+                s.search.link.body = BodyState::InSection;
+                s.search.link.last_thumb_ids.clear();
+                return true;
+            }
+            if matches!(s.search.screen.state(), SearchState::Idle { .. }) {
+                s.section = return_to;
+                s.search.link.body = BodyState::InSection;
+                return true;
+            }
+            false
+        }
     }
-    if idle
-        && s.section == Section::Search
-        && let Some(section) = s.search_link.return_section.take()
-    {
-        s.section = section;
-        return true;
+}
+
+/// Whether the modal dialog layers over the current page: composing with no result
+/// body yet, outside the Search section (whose card already draws it over the grid).
+fn overlay_wanted(s: &State) -> bool {
+    s.section != Section::Search
+        && matches!(s.search.screen.state(), SearchState::Composing { .. })
+        && s.search.screen.results().is_none()
+}
+
+/// The dialog layer for `lib.rs`'s root stack, over the current page.
+pub(crate) fn dialog_overlay(s: &State, p: &ente_ui::tokens::Palette) -> Option<rune::El> {
+    if !overlay_wanted(s) {
+        return None;
     }
-    false
+    ente_feature_search::search_dialog_view(
+        &s.search.screen,
+        p,
+        |state: &State| &state.search.screen,
+        |state: &mut State| &mut state.search.screen,
+    )
 }
 
 /// Send one search query for `kind`; a refused send (or no engine) answers its attempt
 /// with a terminal failure at once. Superseded same-kind sends are forgotten: their late
 /// answers are consumed by the owner check and dropped.
 fn send_query(s: &mut State, kind: PendingKind, query: Query) -> bool {
-    s.search_link
+    s.search
+        .link
         .pending
         .retain(|(_, pending, _)| pending.is_suggestions() != kind.is_suggestions());
     let attempt = kind.attempt();
-    let (Some(engine), Some(owner)) = (s.engine().cloned(), s.search_link.owner) else {
+    let (Some(engine), Some(owner)) = (s.engine().cloned(), s.search.link.owner) else {
         log::warn!("search: query send skipped (no engine or owner) for {kind:?}");
         return answer_failed(s, kind, attempt);
     };
-    s.search_link.next_ticket = s.search_link.next_ticket.saturating_add(1).max(1);
+    s.search.link.next_ticket = s.search.link.next_ticket.saturating_add(1).max(1);
     let ticket = QueryTicket {
-        generation: s.search_link.generation,
-        attempt: s.search_link.next_ticket,
+        generation: s.search.link.generation,
+        attempt: s.search.link.next_ticket,
     };
     if let Err(refused) = engine.send(Command::Query(QueryRequest { owner, ticket, query })) {
         log::warn!("search: query send refused for {kind:?} ({:?})", refused.reason);
         return answer_failed(s, kind, attempt);
     }
-    let session = s.search_link.session;
-    s.search_link.pending.push((ticket, kind, session));
+    let session = s.search.link.session;
+    s.search.link.pending.push((ticket, kind, session));
     false
 }
 
 fn answer_failed(s: &mut State, kind: PendingKind, attempt: u64) -> bool {
     match kind {
         PendingKind::Suggestions { .. } => {
-            s.search.push(SearchEvent::SuggestionsAnswered {
+            s.search.screen.push(SearchEvent::SuggestionsAnswered {
                 attempt,
                 result: Err(QueryFailure::Store),
             });
         }
         PendingKind::Results { .. } => {
-            s.search.push(SearchEvent::ResultsAnswered {
+            s.search.screen.push(SearchEvent::ResultsAnswered {
                 attempt,
                 result: Err(QueryFailure::Store),
             });
@@ -268,7 +322,7 @@ fn answer_failed(s: &mut State, kind: PendingKind, attempt: u64) -> bool {
 fn drain(s: &mut State, now: f64, mut tx: Option<&mut rune::Tx>) -> bool {
     let mut changed = false;
     loop {
-        let effects = s.search.take_effects();
+        let effects = s.search.screen.take_effects();
         if effects.is_empty() {
             return changed;
         }
@@ -285,7 +339,7 @@ fn drain(s: &mut State, now: f64, mut tx: Option<&mut rune::Tx>) -> bool {
                     text,
                     delay_micros,
                 } => {
-                    s.search_link.timer = Some(TimerSlot {
+                    s.search.link.timer = Some(TimerSlot {
                         attempt,
                         text,
                         due: now + delay_micros as f64 / 1_000_000.0,
@@ -306,13 +360,13 @@ fn drain(s: &mut State, now: f64, mut tx: Option<&mut rune::Tx>) -> bool {
 
 /// Fire the armed timer when due: send the suggestions query under its ticket.
 fn fire_due_timer(s: &mut State, now: f64) -> bool {
-    let Some(slot) = s.search_link.timer.clone() else {
+    let Some(slot) = s.search.link.timer.clone() else {
         return false;
     };
     if now < slot.due {
         return false;
     }
-    s.search_link.timer = None;
+    s.search.link.timer = None;
     send_query(
         s,
         PendingKind::Suggestions { attempt: slot.attempt },
@@ -329,20 +383,20 @@ fn thumb_ids(s: &State) -> Vec<i64> {
     if let SearchState::Composing {
         phase: DialogPhase::Ready { suggestions, .. },
         ..
-    } = s.search.state()
+    } = s.search.screen.state()
     {
         for suggestion in suggestions {
             ids.extend(suggestion.previews.iter().map(|file| file.id));
         }
     }
-    let files = s.search.files();
+    let files = s.search.screen.files();
     if files.is_empty() {
         return ids;
     }
-    let columns = s.search.columns().max(1);
-    let mounted = s.search.mounted_rows();
+    let columns = s.search.screen.columns().max(1);
+    let mounted = s.search.screen.mounted_rows();
     let start_row = mounted.start.saturating_sub(4);
-    let end_row = (mounted.end + 4).min(s.search.row_count()).max(start_row);
+    let end_row = (mounted.end + 4).min(s.search.screen.row_count()).max(start_row);
     let from = (start_row * columns).min(files.len());
     let to = (end_row * columns).min(files.len()).max(from);
     ids.extend(files[from..to].iter().map(|file| file.id));
@@ -352,11 +406,11 @@ fn thumb_ids(s: &State) -> Vec<i64> {
 /// Whether search currently wants gallery-lane thumbnails (the gallery retires its
 /// section window otherwise, `wiring::retire_grid`).
 pub(crate) fn wants_thumbs(s: &State) -> bool {
-    if s.search.results().is_some() {
+    if s.search.screen.results().is_some() {
         return true;
     }
     matches!(
-        s.search.state(),
+        s.search.screen.state(),
         SearchState::Composing {
             phase: DialogPhase::Ready { suggestions, .. },
             ..
@@ -372,8 +426,8 @@ fn feed_thumbs(s: &mut State) -> bool {
     }
     let ids = thumb_ids(s);
     let mut changed = false;
-    if ids != s.search_link.last_thumb_ids {
-        let target_px = ente_feature_gallery::budget::target_px(s.search.tile(), 1.0);
+    if ids != s.search.link.last_thumb_ids {
+        let target_px = ente_feature_gallery::budget::target_px(s.search.screen.tile(), 1.0);
         changed |= s.gallery.handle(
             ente_feature_gallery::machine::GalleryEvent::SectionRows {
                 ids: ids.clone(),
@@ -381,25 +435,25 @@ fn feed_thumbs(s: &mut State) -> bool {
             },
             None,
         );
-        s.search_link.last_thumb_ids = ids.clone();
+        s.search.link.last_thumb_ids = ids.clone();
     }
-    let before = s.search.thumb_count();
+    let before = s.search.screen.thumb_count();
     for id in &ids {
         if let Some(tile) = s.gallery.model.tiles.get(id)
             && matches!(tile.state, ente_feature_gallery::tiles::TileState::Ready { .. })
         {
             let pixels = tile.pixels.clone();
-            s.search.set_thumb(*id, pixels);
+            s.search.screen.set_thumb(*id, pixels);
         }
     }
-    changed || s.search.thumb_count() > before
+    changed || s.search.screen.thumb_count() > before
 }
 
 /// Open the viewer over the search result list on `id` (a tile press): results can
 /// hold files outside the loaded timeline, so the list is built here, not looked up
 /// in the gallery. Thumbs come from the gallery lane when already decoded.
 fn open_search_viewer(s: &mut State, id: i64, now: f64, tx: &mut rune::Tx) -> bool {
-    let files = s.search.files().to_vec();
+    let files = s.search.screen.files().to_vec();
     let Some(index) = files.iter().position(|file| file.id == id) else {
         return false;
     };
@@ -442,10 +496,10 @@ pub(crate) fn tick(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     }
     changed |= drain(s, now, Some(&mut *tx));
     changed |= fire_due_timer(s, now);
-    if let Some(due_slot) = &s.search_link.timer {
+    if let Some(due_slot) = &s.search.link.timer {
         tx.wake_after(std::time::Duration::from_secs_f64((due_slot.due - now).max(0.0)));
     }
-    if let Some(id) = s.search.take_opened() {
+    if let Some(id) = s.search.screen.take_opened() {
         changed |= open_search_viewer(s, id, now, tx);
     }
     changed |= feed_thumbs(s);
@@ -457,16 +511,16 @@ pub(crate) fn tick(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
 /// (`SearchBar.tsx:155`, `keepMounted`).
 pub(crate) fn search_view(s: &State, p: &ente_ui::tokens::Palette) -> rune::El {
     ente_feature_search::search_view(
-        &s.search,
+        &s.search.screen,
         p,
-        |state: &State| &state.search,
-        |state: &mut State| &mut state.search,
+        |state: &State| &state.search.screen,
+        |state: &mut State| &mut state.search.screen,
     )
 }
 
 fn search_scene_apply<const I: usize>(s: &mut State) {
     s.section = Section::Search;
-    s.search = ente_feature_search::fixture::search_scene(ente_feature_search::fixture::SCENES[I]);
+    s.search.screen = ente_feature_search::fixture::search_scene(ente_feature_search::fixture::SCENES[I]);
 }
 
 /// Every S2 fixture scene for `--scene` registration (names pinned to the fixture list).
