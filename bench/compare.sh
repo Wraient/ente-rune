@@ -154,6 +154,22 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/ente-compare.XXXXXX")"
 chmod 700 "$WORK"
 RUNS_TSV="$WORK/runs.tsv"
 : > "$RUNS_TSV"
+# Xvnc's -rfbunixpath must fit sockaddr_un.sun_path (108 bytes including the
+# NUL). A long TMPDIR (e.g. inside a deep worktree) otherwise fails only after
+# the builds, with "vncExtInit: Socket path is too long". Refuse up front; the
+# remedy is a short TMPDIR on a disk-backed path (tmpfs fails the disk gate).
+if [ -n "$FIXTURE_ONLY" ]; then
+    worst_sock="$WORK/vnc-rune-fixture-$FIXTURE_ONLY-$RUNS.sock"
+else
+    worst_sock="$WORK/vnc-electron-signed-out-$RUNS.sock"
+fi
+sock_bytes=$(printf '%s' "$worst_sock" | wc -c | tr -d ' ')
+if [ "$sock_bytes" -gt 107 ]; then
+    log "refusing: Xvnc socket path too long ($sock_bytes bytes > 107): $worst_sock" >&2
+    log "hint: rerun with a short TMPDIR on a disk-backed path, e.g. TMPDIR=\$HOME/.eb bench/compare.sh ..." >&2
+    exit 1
+fi
+unset worst_sock sock_bytes
 for c in Xvnc xdpyinfo python3 stat awk sort import xauth mcookie ss systemctl systemd-run timeout; do need "$c"; done
 
 CPU_MODEL=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)
