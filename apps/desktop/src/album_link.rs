@@ -134,6 +134,9 @@ impl AlbumLink {
     }
 
     fn clear_grid(&mut self) {
+        if self.thumbs.model.tiles.window.is_empty() {
+            return;
+        }
         self.thumbs.handle(
             GalleryEvent::SectionRows {
                 ids: vec![],
@@ -322,8 +325,18 @@ pub(crate) fn answer(s: &mut State, event: Event, now: f64, tx: &mut Tx) -> bool
         s.album.thumbs.model.now = now;
         return s.album.thumbs.handle(GalleryEvent::Engine(event), Some(tx));
     };
+    query_answer(s, ticket, &query, result, tx)
+}
+
+fn query_answer(
+    s: &mut State,
+    ticket: ente_sync::QueryTicket,
+    query: &ente_sync::Query,
+    result: Result<ente_sync::QueryAnswer, ente_sync::QueryFailure>,
+    tx: &mut Tx,
+) -> bool {
     let before = std::mem::discriminant(s.album.page());
-    let effects = s.album.service.answer(ticket, &query, result);
+    let effects = s.album.service.answer(ticket, query, result);
     let changed = before != std::mem::discriminant(s.album.page());
     if changed && matches!(s.album.page(), Page::Ready(_)) {
         // Rune clamps to the new content height, including after a shrinking sync.
@@ -345,16 +358,21 @@ pub(crate) fn synced(s: &mut State) -> bool {
     if matches!(s.album.page(), Page::Closed) {
         return false;
     }
+    let effects = refresh(s);
+    run(s, effects);
+    true
+}
+
+fn refresh(s: &mut State) -> Vec<Effect> {
     // Never reuse pixels or allow an old AlbumFiles reply to publish after
     // membership changed. AP3b only enters Normal, so Hidden is always locked.
     s.album.clear_grid();
+    s.album.outbox.clear();
     step(&mut s.album.scroll, ScrollEvent::Reset);
-    if !matches!(s.album.menu, MenuState::Busy { .. }) {
+    if matches!(s.album.menu, MenuState::Open) {
         page_menu::step(&mut s.album.menu, MenuEvent::Retire);
     }
-    let effects = s.album.service.replica_synced(HiddenAccess::Locked);
-    run(s, effects);
-    true
+    s.album.service.replica_synced(HiddenAccess::Locked)
 }
 
 pub(crate) fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
@@ -466,6 +484,19 @@ fn menu_input(s: &mut State, input: Input, tx: &mut Tx) {
 }
 
 pub(crate) fn reply(s: &mut State, collection: i64, menu_attempt: u64, reply: MutateReply) -> bool {
+    // The runner already reconciles success. An interrupted PUT may also have
+    // committed, even after Back. CollectionHeader.tsx:266-280 @82415edd.
+    if matches!(reply, MutateReply::Failed { .. })
+        && let Some(engine) = s.engine()
+    {
+        let _ = engine.send(Command::Sync {
+            generation: s.gallery.model.tiles.generation(),
+        });
+    }
+    if s.section != Section::Albums {
+        s.album.retire();
+        return false;
+    }
     let result = match reply {
         MutateReply::CollectionVisibilitySet { collection: id, .. } if collection == id => Ok(()),
         MutateReply::Failed { reason, .. } => Err(reason),
@@ -505,6 +536,97 @@ mod tests {
         assert!(matches!(scroll, ScrollState::Prepending { anchor: 240 }));
         for _ in 0..1000 {
             assert!(step(&mut scroll, visible(0, 15)).is_empty());
+        }
+    }
+
+    // A deterministic replica. The live service and Rune viewport
+    // run normally, with only the query responses supplied by this fixture.
+    fn page(s: &mut State, tx: &mut Tx, count: u64, lookup: Vec<Effect>) {
+        use ente_sync::{AlbumList, AlbumSummary, QueryAnswer};
+        let summary = AlbumSummary {
+            id: 42,
+            kind: CollectionKind::Album,
+            name: "Album".into(),
+            owner_id: 7,
+            share: Share::Owned,
+            file_count: count,
+            cover: Some(1),
+            latest_file: Some(1),
+            updation_time: 1,
+            archived: false,
+            pinned: false,
+            sharee_pinned: false,
+            asc: false,
+            sort_by: AlbumSort::FileName,
+        };
+        let service = &mut s.album.service;
+        let lookup = if lookup.is_empty() {
+            service.open(
+                Header::from_summary(AlbumSection::Normal, summary.clone()),
+                HiddenAccess::Locked,
+            )
+        } else {
+            lookup
+        };
+        let [Effect::Query { ticket, query }] = lookup.as_slice() else {
+            panic!("missing lookup")
+        };
+        let result = QueryAnswer::Albums(AlbumList {
+            albums: vec![summary],
+            pseudo: vec![],
+            next_offset: None,
+        });
+        let read = service.answer(*ticket, query, Ok(result));
+        let [Effect::Query { ticket, query }] = read.as_slice() else {
+            panic!("missing read")
+        };
+        let files = (1..=count as i64)
+            .map(|id| ente_store::File {
+                id,
+                owner_id: 7,
+                title: format!("{id}"),
+                creation_time: 1,
+                kind: "image".into(),
+                width: None,
+                height: None,
+                visibility: "visible".into(),
+            })
+            .collect();
+        query_answer(s, *ticket, query, Ok(QueryAnswer::Files(files)), tx);
+    }
+
+    #[test]
+    fn sync_restores_the_viewport_and_clamps_to_a_shorter_album() {
+        let mut rt = crate::shell_tests::runtime();
+        rt.update(|s, tx| {
+            s.section = Section::Albums;
+            page(s, tx, 150, vec![]);
+        });
+        for _ in 0..4 {
+            rt.frame(0.016);
+        }
+        rt.update(|_, tx| tx.scroll_to_instant(VIEWPORT, 0.0, 1500.0));
+        for _ in 0..4 {
+            rt.frame(0.016);
+        }
+        let visible = rt.state.album.thumbs.model.tiles.window.clone();
+        assert!(visible.contains(&1), "offscreen cover stays admitted");
+        assert!(!visible.contains(&2), "first row scrolled away");
+        for count in [150, 8] {
+            let mut lookup = vec![];
+            rt.update(|s, _| lookup = refresh(s));
+            rt.frame(0.016);
+            assert!(rt.find("album-page-loading").is_some());
+            rt.update(|s, tx| page(s, tx, count, lookup));
+            for _ in 0..4 {
+                rt.frame(0.016);
+            }
+            if count == 150 {
+                assert_eq!(rt.state.album.thumbs.model.tiles.window, visible);
+            } else {
+                assert!(rt.find("album-photo-8").is_some());
+                assert!(rt.find("album-photo-1").is_some());
+            }
         }
     }
 }
