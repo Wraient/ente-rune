@@ -321,7 +321,9 @@ fn fire_due_timer(s: &mut State, now: f64) -> bool {
 }
 
 /// Thumbnail ids the search surfaces need from the gallery lane: the dialog's suggestion
-/// previews plus every result file held (the gallery bounds fetches by budget).
+/// previews plus the mounted grid window (with a small ring). Viewport-driven, like the
+/// timeline's own admission: a result set far larger than the lane's entry budget still
+/// gets thumbnails for the rows actually on screen as the user scrolls.
 fn thumb_ids(s: &State) -> Vec<i64> {
     let mut ids = Vec::new();
     if let SearchState::Composing {
@@ -333,7 +335,17 @@ fn thumb_ids(s: &State) -> Vec<i64> {
             ids.extend(suggestion.previews.iter().map(|file| file.id));
         }
     }
-    ids.extend(s.search.files().iter().map(|file| file.id));
+    let files = s.search.files();
+    if files.is_empty() {
+        return ids;
+    }
+    let columns = s.search.columns().max(1);
+    let mounted = s.search.mounted_rows();
+    let start_row = mounted.start.saturating_sub(4);
+    let end_row = (mounted.end + 4).min(s.search.row_count()).max(start_row);
+    let from = (start_row * columns).min(files.len());
+    let to = (end_row * columns).min(files.len()).max(from);
+    ids.extend(files[from..to].iter().map(|file| file.id));
     ids
 }
 
