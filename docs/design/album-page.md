@@ -49,6 +49,12 @@ and windows. Match owner, ticket and query before projecting a reply. Extend the
 attempt, check the collection on success and never reuse an album attempt on reopen. Settle refusal, timeout, worker failure or success
 once. Logout and shutdown retire ownership. No automatic retries or idle polling.
 
+**Hidden entry.** At `82415edd`, `G/sections/albums/use-album-actions.ts:53-64`
+passes authentication only for entry from outside hidden-albums mode. The five-minute
+check in `G/helpers.ts:36-55` runs on that navigation. An open album stays open,
+and Back and card presses inside Hidden do not renew or expire the window.
+A locked gate or ended session retires the page and its selection.
+
 **Privacy boundary.** `album_timeline` follows current visibility (`queries.rs:12-25`).
 An id alone can therefore return hidden members after sync. Fence lookup, file delivery
 and thumbnail publication against replica changes and the live gate. Invalidate before

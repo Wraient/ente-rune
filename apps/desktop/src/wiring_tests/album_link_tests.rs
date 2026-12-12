@@ -155,3 +155,124 @@ fn host_refusal_answers_the_busy_menu_and_allows_retry() {
         wait_for_signal(rt, wake, "retry after refusal", |s| s.section == Section::Photos);
     });
 }
+
+fn open_hidden_album(rt: &mut Runtime<State>, wake: &std::sync::mpsc::Receiver<()>) {
+    click(rt, "album-more");
+    click(rt, "album-hide");
+    wait_for_signal(rt, wake, "hide reconciliation", |s| {
+        s.section == Section::Photos && matches!(s.albums.state(), AlbumsState::Empty { .. })
+    });
+    click(rt, "nav-toggle");
+    rt.frame(0.3);
+    click(rt, "sidebar-hidden");
+    rt.frame(0.3);
+    assert!(rt.find("hidden-password").is_some());
+    rt.state.hidden.password.set_password(PASSWORD);
+    rt.frame(1.0 / 60.0);
+    click(rt, "hidden-password-submit");
+    wait_for_signal(rt, wake, "unlocked hidden cards", |s| {
+        s.hidden.body.albums().iter().any(|a| a.id == 42)
+    });
+    click(rt, "hidden-album-42");
+    wait_for_signal(rt, wake, "hidden album", |s| matches!(s.album.page(), Page::Ready(_)));
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn hidden_album_file_actions_back_and_unhide_through_the_engine() {
+    with_album(|rt, wake| {
+        open_hidden_album(rt, wake);
+        click(rt, "hidden-tile-103");
+        let [file] = rt.state.hidden.selection.as_slice() else {
+            panic!("expected a selected membership")
+        };
+        assert_eq!(
+            (file.id, file.owner_id, file.collection_id),
+            (103, rt.state.hidden.user_id, 42)
+        );
+        click(rt, "hidden-unhide");
+        click(rt, "hidden-dest-cancel");
+        click(rt, "hidden-trash");
+        click(rt, "gallery-ops-confirm-cancel");
+        click(rt, "hidden-clear");
+
+        // The upstream five-minute window gates entry only. Neither the
+        // current page nor the next card inside Hidden should prompt again.
+        let now = (rt.state.now)() + jiff::SignedDuration::from_secs(301);
+        rt.state.now = std::sync::Arc::new(move || now);
+        rt.frame(1.0 / 60.0);
+        click(rt, "album-page-back");
+        wait_for_signal(rt, wake, "back to hidden cards", |s| {
+            s.section == Section::Hidden && s.hidden.body.albums().iter().any(|a| a.id == 42)
+        });
+        click(rt, "hidden-album-42");
+        wait_for_signal(rt, wake, "reopen hidden album", |s| {
+            matches!(s.album.page(), Page::Ready(_))
+        });
+        click(rt, "album-more");
+        click(rt, "album-unhide");
+        wait_for_signal(rt, wake, "unhide reconciliation", |s| {
+            matches!(&s.hidden.body, ente_feature_hidden::HiddenBody::Overview { albums, .. } if albums.is_empty())
+                && matches!(s.albums.state(), AlbumsState::Ready(d) if d.albums.iter().any(|a| a.id == 42))
+        });
+        assert_eq!(rt.state.section, Section::Hidden);
+        assert!(matches!(rt.state.album.page(), Page::Closed));
+        assert!(rt.state.album.thumbs.model.tiles.window.is_empty());
+    });
+}
+
+#[test]
+fn locking_hidden_retires_the_page_and_memberships() {
+    with_album(|rt, wake| {
+        open_hidden_album(rt, wake);
+        click(rt, "hidden-tile-103");
+        assert_eq!(rt.state.hidden.selection.len(), 1);
+        rt.state
+            .hidden
+            .update_gate(ente_feature_hidden::HiddenGateEvent::SessionEnded);
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(rt.state.album.page(), Page::Closed));
+        assert!(rt.state.album.thumbs.model.tiles.window.is_empty());
+        assert!(rt.state.hidden.body.items().is_empty());
+        assert!(rt.state.hidden.selection.is_empty());
+        assert!(rt.find("album-page").is_none());
+        assert!(rt.find("hidden-tile-103").is_none());
+    });
+}
+
+#[test]
+fn hidden_album_refreshes_after_trash_and_sign_out_drops_the_new_window() {
+    with_album(|rt, wake| {
+        open_hidden_album(rt, wake);
+        click(rt, "hidden-tile-103");
+        click(rt, "hidden-trash");
+        click(rt, "gallery-ops-confirm-confirm");
+        wait_for_signal(
+            rt,
+            wake,
+            "hidden album after trash",
+            |s| matches!(s.album.page(), Page::Ready(w) if w.header.file_count == 2),
+        );
+        assert!(rt.find("hidden-tile-103").is_none());
+        assert!(rt.state.hidden.selection.is_empty());
+        assert!(!rt.state.hidden.body.items().iter().any(|item| item.file.id == 103));
+        rt.update(|s, _| s.album.seek(1, 0.0));
+        wait_for_signal(
+            rt,
+            wake,
+            "next hidden window",
+            |s| matches!(s.album.page(), Page::Ready(w) if w.offset == 1),
+        );
+        click(rt, "hidden-tile-101");
+        let [file] = rt.state.hidden.selection.as_slice() else {
+            panic!("expected a selected membership")
+        };
+        assert_eq!((file.id, file.collection_id), (101, 42));
+        rt.state.test_event = Some(EngineEvent::AuthChanged(ente_sync::auth::AuthState::SignedOut));
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(rt.state.album.page(), Page::Closed));
+        assert!(rt.state.hidden.body.items().is_empty());
+        assert!(rt.state.hidden.selection.is_empty());
+        assert!(rt.state.album.thumbs.model.tiles.window.is_empty());
+    });
+}

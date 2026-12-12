@@ -1,11 +1,11 @@
 //! The Hidden section's load state machine (extracted from `hidden_link.rs`
 //! at the file-size cap): owning the attempt-stamped paging over
-//! `Query::Hidden` / `Query::Albums { Hidden }` / `AlbumFiles`. The gate,
+//! `Query::Hidden` / `Query::Albums { Hidden }`. The gate,
 //! ops draining and tick stay in `hidden_link.rs`; this module only moves
 //! pages into the screen body.
 
 use ente_feature_hidden::hidden_albums;
-use ente_feature_hidden::screen::{HiddenAlbum, HiddenBody, HiddenItem};
+use ente_feature_hidden::screen::{HiddenBody, HiddenItem};
 use ente_sync::{
     AlbumSection, AlbumSummary, CollectionKind, Query, QueryAnswer, QueryFailure, QueryOwner, QueryTicket,
 };
@@ -97,11 +97,6 @@ pub(crate) enum PendingKind {
         attempt: u64,
         offset: usize,
     },
-    AlbumFiles {
-        attempt: u64,
-        album: HiddenAlbum,
-        offset: usize,
-    },
     /// Source-album resolution for one gallery Hide selection file.
     FileDetails {
         file: ente_feature_gallery::selection::SelectionFile,
@@ -131,11 +126,6 @@ pub(crate) enum HiddenLoadState {
         albums: Vec<AlbumSummary>,
         pending: OverviewPending,
     },
-    Album {
-        attempt: u64,
-        album: HiddenAlbum,
-        files: Vec<ente_store::File>,
-    },
 }
 
 /// Mint the next load attempt and enter the overview state on a loading
@@ -144,7 +134,6 @@ pub(crate) enum HiddenLoadState {
 pub(crate) fn begin_overview(s: &mut State) -> u64 {
     s.hidden_link.next_load_attempt = s.hidden_link.next_load_attempt.saturating_add(1).max(1);
     let attempt = s.hidden_link.next_load_attempt;
-    s.hidden_link.failed_album = None;
     s.hidden.set_body(HiddenBody::Loading);
     s.hidden_link.load = HiddenLoadState::Overview {
         attempt,
@@ -181,66 +170,10 @@ pub(crate) fn start_overview(s: &mut State) {
     }
 }
 
-/// Mint the next load attempt and enter one hidden album's load
-/// (`album-files.ts:41-50` at `82415edd`).
-pub(crate) fn begin_album(s: &mut State, album: HiddenAlbum) -> u64 {
-    s.hidden_link.next_load_attempt = s.hidden_link.next_load_attempt.saturating_add(1).max(1);
-    let attempt = s.hidden_link.next_load_attempt;
-    s.hidden_link.failed_album = None;
-    s.hidden.set_body(HiddenBody::Loading);
-    s.hidden_link.load = HiddenLoadState::Album {
-        attempt,
-        files: Vec::new(),
-        album,
-    };
-    attempt
-}
-
-/// Begin one hidden album's file list.
-pub(crate) fn start_album(s: &mut State, album: HiddenAlbum) {
-    let attempt = begin_album(s, album.clone());
-    let collection = album.id;
-    if !send_query(
-        s,
-        PendingKind::AlbumFiles {
-            attempt,
-            album,
-            offset: 0,
-        },
-        Query::AlbumFiles {
-            collection,
-            limit: HIDDEN_PAGE,
-            offset: 0,
-        },
-    ) {
-        fail_load(s);
-    }
-}
-
 /// The load produced no body: the section's retryable failure line.
 pub(crate) fn fail_load(s: &mut State) {
-    // An album load that fails keeps its destination: the next sync retries
-    // that album (see `sync_target`), not the overview.
-    if let HiddenLoadState::Album { album, .. } = &s.hidden_link.load {
-        s.hidden_link.failed_album = Some(album.clone());
-    }
     s.hidden_link.load = HiddenLoadState::Idle;
     s.hidden.set_body(HiddenBody::Failed { message: LOAD_FAILED });
-}
-
-/// Which album a sync reload should refresh: the one a load is in flight
-/// for, else the open one, else the one whose load failed; `None` reloads
-/// the overview.
-pub(crate) fn sync_target(s: &State) -> Option<HiddenAlbum> {
-    match &s.hidden_link.load {
-        HiddenLoadState::Album { album, .. } => Some(album.clone()),
-        _ => s
-            .hidden
-            .body
-            .open_album()
-            .cloned()
-            .or_else(|| s.hidden_link.failed_album.clone()),
-    }
 }
 
 /// Set the overview body once both pages are in. Overview items are the
@@ -281,7 +214,6 @@ pub(crate) fn on_query_answer(
     let changed = match kind {
         PendingKind::Albums { attempt, offset } => on_albums_page(s, attempt, offset, result),
         PendingKind::HiddenFiles { attempt, offset } => on_hidden_page(s, attempt, offset, result),
-        PendingKind::AlbumFiles { attempt, album, offset } => on_album_page(s, attempt, album, offset, result),
         PendingKind::FileDetails { file } => on_details(s, file, &result),
     };
     Some(changed)
@@ -466,77 +398,4 @@ pub(crate) fn on_hidden_page(
             true
         }
     }
-}
-
-pub(crate) fn on_album_page(
-    s: &mut State,
-    attempt: u64,
-    album: HiddenAlbum,
-    offset: usize,
-    result: Result<QueryAnswer, QueryFailure>,
-) -> bool {
-    if !matches!(&s.hidden_link.load, HiddenLoadState::Album { attempt: live, .. } if *live == attempt) {
-        return false;
-    }
-    let Ok(QueryAnswer::Files(page)) = result else {
-        fail_load(s);
-        return true;
-    };
-    let load = std::mem::replace(&mut s.hidden_link.load, HiddenLoadState::Idle);
-    let HiddenLoadState::Album {
-        attempt: live,
-        mut files,
-        ..
-    } = load
-    else {
-        return false;
-    };
-    debug_assert_eq!(live, attempt);
-    debug_assert_eq!(files.len(), offset);
-    let page_len = page.len();
-    let (accepted, capped) = admit_files(&files, &[], page);
-    files.extend(accepted);
-    if capped {
-        finish_album(s, album, files);
-        return true;
-    }
-    if page_len >= HIDDEN_PAGE {
-        let next = offset + page_len;
-        s.hidden_link.load = HiddenLoadState::Album {
-            attempt,
-            album: album.clone(),
-            files,
-        };
-        let collection = album.id;
-        if !send_query(
-            s,
-            PendingKind::AlbumFiles {
-                attempt,
-                album,
-                offset: next,
-            },
-            Query::AlbumFiles {
-                collection,
-                limit: HIDDEN_PAGE,
-                offset: next,
-            },
-        ) {
-            fail_load(s);
-        }
-        return true;
-    }
-    finish_album(s, album, files);
-    true
-}
-
-/// Set an album body from a finished (or budget-capped) file list.
-fn finish_album(s: &mut State, album: HiddenAlbum, files: Vec<ente_store::File>) {
-    let items: Vec<HiddenItem> = files
-        .into_iter()
-        .map(|file| HiddenItem {
-            file,
-            collection_id: album.id,
-        })
-        .collect();
-    s.hidden.set_body(HiddenBody::Album { album, items });
 }

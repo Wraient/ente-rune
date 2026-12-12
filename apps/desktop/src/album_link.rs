@@ -11,6 +11,7 @@ use ente_feature_albums::{
     page_view::{self, PageHost},
 };
 use ente_feature_gallery::{Gallery, budget::target_px, machine::GalleryEvent};
+use ente_feature_hidden::{HiddenAlbum, HiddenBody, HiddenGateState, HiddenItem, view as hidden_view};
 use ente_sync::{
     AlbumSection, AlbumSort, CollectionKind, Command, EngineHandle, Event, MutateFailure, MutateReply, MutateRequest,
     QueryOwner, QueryRequest, Share,
@@ -114,6 +115,33 @@ impl AlbumLink {
             scroll: ScrollState::Mounting,
             outbox: Vec::new(),
         }
+    }
+
+    /// Feed the existing hidden-album snapshot through the live page service.
+    pub(crate) fn hidden_scene(&mut self, items: &[HiddenItem]) {
+        use ente_feature_hidden::fixture::{ALBUM_TRAVEL, hidden_album_rows};
+        use ente_sync::{AlbumList, QueryAnswer};
+        let albums = hidden_album_rows();
+        let Some(summary) = albums.iter().find(|a| a.id == ALBUM_TRAVEL).cloned() else {
+            unreachable!()
+        };
+        let header = Header::from_summary(AlbumSection::Hidden, summary);
+        let lookup = self.service.open(header, HiddenAccess::Unlocked);
+        let [Effect::Query { ticket, query }] = lookup.as_slice() else {
+            unreachable!()
+        };
+        let list = AlbumList {
+            albums,
+            pseudo: vec![],
+            next_offset: None,
+        };
+        let read = self.service.answer(*ticket, query, Ok(QueryAnswer::Albums(list)));
+        let [Effect::Query { ticket, query }] = read.as_slice() else {
+            unreachable!()
+        };
+        let files = items.iter().map(|item| item.file.clone()).collect();
+        self.service.answer(*ticket, query, Ok(QueryAnswer::Files(files)));
+        self.thumbs = Gallery::fixture(0);
     }
 
     pub(crate) fn link(&mut self, engine: &EngineHandle) {
@@ -275,15 +303,94 @@ impl PageHost for AlbumLink {
 // web/apps/photos/src/components/gallery/sections/albums/AlbumsSection.tsx:353-421 @82415edd.
 pub(crate) fn view(s: &State, p: &Palette, width: Width) -> El {
     let calendar = &s.gallery.model.calendar;
-    page_view::view(
+    let hidden = hidden_open(s);
+    let page = page_view::view(
         &s.album,
         p,
         width,
         |s: &State| &s.album,
         |s| &mut s.album,
         |us| calendar.label(calendar.day(us)),
+        hidden.then_some(hidden_photo),
     )
-    .unwrap_or_else(|| crate::album_page_scenes::view(s, p, width))
+    .unwrap_or_else(|| crate::album_page_scenes::view(s, p, width));
+    if !hidden {
+        return page;
+    }
+    let mut root = col().grow(1.0).min_h(0.0).w_full();
+    if !s.hidden.selection.is_empty() {
+        root = root.child(hidden_view::selection_bar(&s.hidden, p, |s: &mut State| &mut s.hidden));
+    }
+    root = root.child(page);
+    if let Some(dialog) = hidden_view::ops_dialog(&s.hidden, p, |s: &mut State| &mut s.hidden) {
+        root = root.child(dialog);
+    }
+    root
+}
+
+fn hidden_photo(s: &State, id: i64, size: f32, p: &Palette) -> El {
+    let Some(item) = s.hidden.body.items().iter().find(|item| item.file.id == id) else {
+        return rune::el();
+    };
+    hidden_view::tile(&s.hidden, p, item, s.album.tile_pixels(id), size, |s: &mut State| {
+        &mut s.hidden
+    })
+}
+
+// 82415edd web/apps/photos/src/components/gallery/sections/albums/use-album-actions.ts:53-64
+// and gallery/helpers.ts:36-55 check elapsed time only on entry from outside Hidden.
+fn access(s: &State) -> HiddenAccess {
+    if s.section == Section::Hidden && matches!(s.hidden.gate, HiddenGateState::Unlocked { .. }) {
+        HiddenAccess::Unlocked
+    } else {
+        HiddenAccess::Locked
+    }
+}
+
+pub(crate) fn hidden_open(s: &State) -> bool {
+    access(s) == HiddenAccess::Unlocked && s.album.service.hidden_open()
+}
+
+pub(crate) fn open_hidden(s: &mut State, album: HiddenAlbum) {
+    if access(s) == HiddenAccess::Locked {
+        return;
+    }
+    let header = Header {
+        id: album.id,
+        name: album.name.clone(),
+        file_count: album.file_count,
+        cover_file_id: album.cover,
+        section: AlbumSection::Hidden,
+        kind: CollectionKind::Album,
+        share: Share::Owned,
+        sort_by: AlbumSort::Date,
+    };
+    s.hidden.set_body(HiddenBody::Album { album, items: vec![] });
+    if let Some(waker) = &s.waker {
+        s.album.thumbs.start(waker);
+    }
+    let effects = s.album.service.open(header, access(s));
+    run(s, effects);
+}
+
+fn retire_hidden(s: &mut State) {
+    s.album.retire();
+    s.hidden.set_body(HiddenBody::Loading);
+    if let ente_feature_hidden::HiddenOpsState::ChoosingDestination { selector, .. } = s.hidden.ops {
+        s.hidden
+            .push_ops(ente_feature_hidden::HiddenOpsEvent::DestinationCancelled { selector });
+    }
+    if access(s) == HiddenAccess::Unlocked {
+        crate::hidden_load::start_overview(s);
+    }
+}
+
+fn fence(s: &mut State) -> bool {
+    if access(s) == HiddenAccess::Locked && s.album.service.hidden_open() {
+        retire_hidden(s);
+        return true;
+    }
+    false
 }
 
 pub(crate) fn overview(s: &State, p: &Palette, width: Width) -> El {
@@ -318,6 +425,9 @@ pub(crate) fn owns(s: &State, event: &Event) -> bool {
 }
 
 pub(crate) fn answer(s: &mut State, event: Event, now: f64, tx: &mut Tx) -> bool {
+    if fence(s) {
+        return true;
+    }
     let Event::QueryAnswer {
         ticket, query, result, ..
     } = event
@@ -336,9 +446,26 @@ fn query_answer(
     tx: &mut Tx,
 ) -> bool {
     let before = std::mem::discriminant(s.album.page());
+    // Preserve only the same bounded window that the service accepts. A stale
+    // answer cannot replace the Hidden selection's source memberships.
+    let members = match &result {
+        Ok(ente_sync::QueryAnswer::Files(files)) if hidden_open(s) => Some(files.clone()),
+        _ => None,
+    };
     let effects = s.album.service.answer(ticket, query, result);
     let changed = before != std::mem::discriminant(s.album.page());
     if changed && matches!(s.album.page(), Page::Ready(_)) {
+        if let Some(files) = members
+            && let HiddenBody::Album { album, items } = &mut s.hidden.body
+        {
+            *items = files
+                .into_iter()
+                .map(|file| HiddenItem {
+                    file,
+                    collection_id: album.id,
+                })
+                .collect();
+        }
         // Rune clamps to the new content height, including after a shrinking sync.
         let calendar = &s.gallery.model.calendar;
         if let ScrollState::Prepending { anchor } = s.album.scroll
@@ -365,18 +492,33 @@ pub(crate) fn synced(s: &mut State) -> bool {
 
 fn refresh(s: &mut State) -> Vec<Effect> {
     // Never reuse pixels or allow an old AlbumFiles reply to publish after
-    // membership changed. AP3b only enters Normal, so Hidden is always locked.
+    // membership changed.
+    if let HiddenBody::Album { items, .. } = &mut s.hidden.body
+        && s.album.service.hidden_open()
+    {
+        items.clear();
+        s.hidden.clear_selection();
+    }
     s.album.clear_grid();
     s.album.outbox.clear();
     step(&mut s.album.scroll, ScrollEvent::Reset);
     if matches!(s.album.menu, MenuState::Open) {
         page_menu::step(&mut s.album.menu, MenuEvent::Retire);
     }
-    s.album.service.replica_synced(HiddenAccess::Locked)
+    s.album.service.replica_synced(access(s))
 }
 
 pub(crate) fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    let mut changed = s.album.thumbs.poll(now, tx);
+    let mut changed = fence(s) | s.album.thumbs.poll(now, tx);
+    if access(s) == HiddenAccess::Unlocked {
+        if !s.album.service.hidden_open() && !matches!(s.album.page(), Page::Closed) {
+            s.album.retire();
+            changed = true;
+        }
+        while s.albums.take_open_album().is_some() {}
+        let effects = std::mem::take(&mut s.album.outbox);
+        return changed | run(s, effects);
+    }
     if s.section != Section::Albums {
         if !matches!(s.album.page(), Page::Closed) || !s.album.outbox.is_empty() {
             s.album.retire();
@@ -432,6 +574,12 @@ fn run(s: &mut State, effects: Vec<Effect>) -> bool {
                     s.album.service.refused(ticket);
                 }
             }
+            Effect::Return(AlbumSection::Hidden)
+            | Effect::RefreshAfterChange {
+                from: AlbumSection::Hidden,
+                ..
+            } => retire_hidden(s),
+            Effect::Retired if s.section == Section::Hidden => retire_hidden(s),
             Effect::Retired | Effect::Return(_) => s.album.retire(),
             // CollectionHeader.tsx:486-503 and album-files.ts:149-184 @82415edd.
             Effect::RefreshAfterChange { .. } => {
@@ -493,7 +641,7 @@ pub(crate) fn reply(s: &mut State, collection: i64, menu_attempt: u64, reply: Mu
             generation: s.gallery.model.tiles.generation(),
         });
     }
-    if s.section != Section::Albums {
+    if fence(s) || (s.section != Section::Albums && !hidden_open(s)) {
         s.album.retire();
         return false;
     }

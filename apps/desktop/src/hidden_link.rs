@@ -1,7 +1,7 @@
 //! Shell wiring for the Hidden section (slice H3): the sidebar entry through
 //! the re-authentication gate, serialized hide/unhide mutations (the trash
 //! link's one-in-flight slot, replies routed to their issuer), section paging
-//! over `Query::Hidden` / `Query::Albums { Hidden }` / `AlbumFiles`, and the
+//! over `Query::Hidden` / `Query::Albums { Hidden }`, and the
 //! hidden-mode Move to trash through the gallery file-ops machine. The
 //! feature machines own every transition (`docs/design/hidden.md`); this
 //! module only moves effects, queries and replies between them and the
@@ -20,7 +20,7 @@
 
 use std::collections::VecDeque;
 
-use ente_feature_hidden::screen::{HiddenAlbum, HiddenBody, HiddenScreen};
+use ente_feature_hidden::screen::{HiddenBody, HiddenScreen};
 use ente_feature_hidden::{
     HiddenGateEffect, HiddenGateEvent, HiddenGateState, HiddenOpsEffect, HiddenOpsEvent, HiddenOpsState,
     HiddenPasswordEffect,
@@ -31,7 +31,7 @@ use ente_sync::{
     QueryOwner, QueryRequest, QueryTicket,
 };
 
-use crate::hidden_load::{HiddenLoadState, PendingKind, start_album, start_overview};
+use crate::hidden_load::{HiddenLoadState, PendingKind, start_overview};
 use crate::trash_link::user_id;
 use crate::{Section, State};
 
@@ -70,9 +70,6 @@ pub(crate) struct HiddenLink {
     pub(crate) pending: Vec<(QueryTicket, PendingKind)>,
     pub(crate) load: HiddenLoadState,
     pub(crate) default_hidden: Option<i64>,
-    /// The album a failed load was for, retained so the next sync retries
-    /// that album instead of falling back to the overview.
-    pub(crate) failed_album: Option<HiddenAlbum>,
     hide: HideResolve,
     prompt_return: Option<PromptReturn>,
 }
@@ -114,7 +111,6 @@ pub(crate) fn link_engine(s: &mut State, engine: &EngineHandle) {
     s.hidden_link.default_hidden = None;
     s.hidden_link.hide = HideResolve::Idle;
     s.hidden_link.prompt_return = None;
-    s.hidden_link.failed_album = None;
     refuse_pending(s);
 }
 
@@ -195,7 +191,7 @@ fn settle_prompt(s: &mut State) -> bool {
 
 /// The sidebar's Hidden entry (`AlbumsNavigation.tsx:165` at `82415edd`):
 /// inside Hidden the gate trusts `already_inside` only while unlocked
-/// inside its five-minute window; from outside it prompts.
+/// regardless of elapsed time. Only entry from outside checks the clock.
 pub(crate) fn go_to_hidden(s: &mut State) -> bool {
     let already_inside = s.section == Section::Hidden;
     let now = now_micros(s);
@@ -435,10 +431,10 @@ pub(crate) fn on_sync_done(s: &mut State) -> bool {
     {
         return false;
     }
-    match crate::hidden_load::sync_target(s) {
-        Some(album) => start_album(s, album),
-        None => start_overview(s),
+    if crate::album_link::hidden_open(s) {
+        return false; // The page service already re-resolved the current window.
     }
+    start_overview(s);
     true
 }
 
@@ -469,7 +465,7 @@ pub(crate) fn tick(s: &mut State) -> bool {
         match nav {
             ente_feature_hidden::HiddenNavEffect::OpenAlbum { id } => {
                 if let Some(album) = s.hidden.body.albums().iter().find(|a| a.id == id).cloned() {
-                    start_album(s, album);
+                    crate::album_link::open_hidden(s, album);
                 }
             }
             ente_feature_hidden::HiddenNavEffect::Back => start_overview(s),
@@ -507,16 +503,21 @@ pub(crate) fn tick(s: &mut State) -> bool {
     changed
 }
 
+pub(crate) fn view(s: &State, p: &ente_ui::tokens::Palette, width: ente_ui::tokens::Width) -> rune::El {
+    if crate::album_link::hidden_open(s) {
+        return crate::album_link::view(s, p, width);
+    }
+    ente_feature_hidden::hidden_view(&s.hidden, p, |s: &State| &s.hidden, |s: &mut State| &mut s.hidden)
+}
+
 /// Readiness: fixture scenes ready at once; live Hidden settles when its
 /// body is set and no page query or mutation is outstanding.
 pub(crate) fn section_ready(s: &State) -> bool {
     if s.engine().is_none() {
         return true;
     }
-    !matches!(
-        s.hidden_link.load,
-        HiddenLoadState::Overview { .. } | HiddenLoadState::Album { .. }
-    ) && !matches!(s.hidden.body, HiddenBody::Loading)
+    !matches!(s.hidden_link.load, HiddenLoadState::Overview { .. })
+        && !matches!(s.hidden.body, HiddenBody::Loading)
         && !s
             .hidden_link
             .pending
@@ -527,6 +528,21 @@ pub(crate) fn section_ready(s: &State) -> bool {
 fn hidden_scene_apply<const I: usize>(s: &mut State) {
     s.section = Section::Hidden;
     s.hidden = ente_feature_hidden::fixture::hidden_scene(ente_feature_hidden::fixture::SCENES[I]);
+    if s.hidden.body.open_album().is_some() {
+        let effects = s.hidden.update_gate(HiddenGateEvent::EnterRequested {
+            now_micros: 0,
+            already_inside: false,
+        });
+        let [HiddenGateEffect::RequestReauth { attempt }] = effects.as_slice() else {
+            unreachable!()
+        };
+        s.hidden.update_gate(HiddenGateEvent::ReauthAnswered {
+            attempt: *attempt,
+            ok: true,
+            now_micros: 0,
+        });
+        s.album.hidden_scene(s.hidden.body.items());
+    }
 }
 
 /// Every hidden fixture scene for `--scene` registration (names pinned to

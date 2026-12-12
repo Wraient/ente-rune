@@ -35,6 +35,7 @@ pub(crate) fn ready(s: &State) -> bool {
     let section_ready = match s.section {
         Section::Photos => s.gallery.settled(),
         Section::Albums => crate::album_link::settled(s),
+        Section::Hidden if crate::album_link::hidden_open(s) => crate::album_link::settled(s),
         Section::Trash | Section::Archive | Section::Hidden => crate::trash_link::section_ready(s),
         _ => true,
     };
@@ -57,6 +58,7 @@ pub(crate) fn section_settled(s: &State) -> bool {
         Root::Main => match s.section {
             Section::Photos => s.gallery.settled(),
             Section::Albums => crate::album_link::settled(s),
+            Section::Hidden if crate::album_link::hidden_open(s) => crate::album_link::settled(s),
             Section::Trash | Section::Archive | Section::Hidden => crate::trash_link::section_ready(s),
             Section::Search | Section::Feed | Section::Links | Section::Map | Section::Settings => true,
         },
