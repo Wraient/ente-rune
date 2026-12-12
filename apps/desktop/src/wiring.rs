@@ -198,6 +198,7 @@ pub(crate) fn app_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= crate::upload_shell::link_tick(s, now, tx);
     changed |= crate::trash_link::tick(s);
     changed |= crate::hidden_link::tick(s);
+    changed |= retire_grid(s);
     // The album page is a follow-up slice; consume every press in order so none queue twice.
     while let Some(id) = s.albums.take_open_album() {
         log::info!("albums: opening album {id} is a later slice");
@@ -513,4 +514,44 @@ fn engine_spawn(handle: ente_sync::EngineHandle) -> ente_feature_viewer::fit::Sp
             log::warn!("viewer: engine refused a decode job ({:?})", refused.reason);
         }
     })
+}
+
+// web/apps/photos/src/components/FileList.tsx:1215-1219,1289-1305 @82415edd
+// uses the same thumbnail for each collection, with Trash adding its expiry overlay.
+impl ente_ui::GridThumbnails for State {
+    fn show_tiles(&mut self, ids: Vec<i64>, tile: f32, scale: f32) -> bool {
+        self.gallery.handle(
+            GalleryEvent::SectionRows {
+                ids,
+                target_px: ente_feature_gallery::budget::target_px(tile, scale),
+            },
+            None,
+        )
+    }
+
+    fn tile_pixels(&self, id: i64) -> Option<&rune::Pixels> {
+        self.gallery.model.tiles.get(&id).map(|tile| &tile.pixels)
+    }
+}
+
+/// Empty, loading and unmounted lists have no visible-row callback to cancel their work.
+fn retire_grid(s: &mut State) -> bool {
+    use ente_feature_gallery::machine::GridState;
+    if s.gallery.model.grid_state != GridState::Section || s.gallery.model.tiles.window.is_empty() {
+        return false;
+    }
+    let showing = match s.section {
+        Section::Trash => s.trash.row_count() > 0,
+        Section::Archive => s.archive.row_count() > 0,
+        Section::Hidden => s.hidden.row_count() > 0,
+        _ => false,
+    };
+    !showing
+        && s.gallery.handle(
+            GalleryEvent::SectionRows {
+                ids: Vec::new(),
+                target_px: s.gallery.model.tiles.target_px,
+            },
+            None,
+        )
 }

@@ -514,3 +514,12 @@ fn dump_scene_pngs() {
         assert!(out.exists(), "snap wrote {out:?}");
     }
 }
+
+impl ente_ui::GridThumbnails for DumpHarness {
+    fn show_tiles(&mut self, _: Vec<i64>, _: f32, _: f32) -> bool {
+        false
+    }
+    fn tile_pixels(&self, id: i64) -> Option<&rune::Pixels> {
+        self.screen.thumb(id)
+    }
+}

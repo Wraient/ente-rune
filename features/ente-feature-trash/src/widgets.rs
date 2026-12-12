@@ -72,6 +72,7 @@ impl ThumbCache {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn get(&self, id: i64) -> Option<&Pixels> {
         self.entries.get(&id).map(|(pixels, _)| pixels)
     }

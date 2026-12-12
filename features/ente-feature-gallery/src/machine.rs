@@ -185,7 +185,16 @@ pub enum JumpState {
     Pending(f32),
 }
 
+/// One working set and one decode pool follow the mounted grid. A background
+/// timeline reload must never evict another section's files.
+#[derive(Debug, PartialEq, Eq)]
+pub enum GridState {
+    Timeline,
+    Section,
+}
+
 pub struct Model {
+    pub grid_state: GridState,
     pub feed: FeedState,
     pub calendar: Calendar,
     pub items: Vec<Item>,
@@ -214,6 +223,10 @@ pub enum GalleryEvent {
         scale: f32,
     },
     VisibleRows(Range<usize>),
+    SectionRows {
+        ids: Vec<i64>,
+        target_px: u32,
+    },
     Engine(EngineEvent),
     Decoded(Decoded),
     /// Sending `RequestThumbnails` failed at the engine command queue.
@@ -307,6 +320,7 @@ impl Model {
             calendar,
             items,
             layout: LayoutState::Unmeasured,
+            grid_state: GridState::Timeline,
             visible: None,
             scroll_dir: ScrollDir::Down,
             tiles: Tiles::new(source),
@@ -367,7 +381,22 @@ pub fn step(m: &mut Model, event: GalleryEvent) -> Vec<GalleryEffect> {
     let mut fx = Vec::new();
     match event {
         GalleryEvent::Resized { width, scale } => resized(m, width, scale, &mut fx),
+        GalleryEvent::SectionRows { ids, target_px } => {
+            m.grid_state = GridState::Section;
+            if !matches!(m.feed, FeedState::DecoderUnavailable(_)) {
+                step_tiles(
+                    m,
+                    TileEvent::Viewport {
+                        visible: ids,
+                        ring: Vec::new(),
+                        target_px,
+                    },
+                    &mut fx,
+                );
+            }
+        }
         GalleryEvent::VisibleRows(range) => {
+            m.grid_state = GridState::Timeline;
             if let Some(prev) = &m.visible {
                 if range.start < prev.start {
                     m.scroll_dir = ScrollDir::Up;
@@ -549,6 +578,9 @@ fn begin_synced_timeline_load(m: &mut Model, fx: &mut Vec<GalleryEffect>) {
 }
 
 fn step_tiles(m: &mut Model, event: TileEvent, fx: &mut Vec<GalleryEffect>) {
+    if m.grid_state == GridState::Section && matches!(event, TileEvent::Retain { .. }) {
+        return;
+    }
     for effect in m.tiles.step(m.now, event) {
         fx.push(match effect {
             TileEffect::RequestThumbnails { requests, generation } => {
@@ -576,7 +608,7 @@ fn reconcile_timeline_viewport(m: &mut Model, clear_failed: bool, fx: &mut Vec<G
 }
 
 fn step_measured_viewport(m: &mut Model, timeline_clear_failed: Option<bool>, fx: &mut Vec<GalleryEffect>) -> bool {
-    if matches!(m.feed, FeedState::DecoderUnavailable(_)) {
+    if m.grid_state == GridState::Section || matches!(m.feed, FeedState::DecoderUnavailable(_)) {
         return false;
     }
     let (LayoutState::Measured(l), Some(visible)) = (&m.layout, &m.visible) else {

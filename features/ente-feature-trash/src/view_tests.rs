@@ -742,3 +742,21 @@ fn scroll_anchor_survives_empty_trash_dialog() {
     }
     assert!(common > 0, "an anchor tile stays mounted across the dialog");
 }
+
+impl ente_ui::GridThumbnails for TrashHarness {
+    fn show_tiles(&mut self, _: Vec<i64>, _: f32, _: f32) -> bool {
+        false
+    }
+    fn tile_pixels(&self, id: i64) -> Option<&rune::Pixels> {
+        self.screen.thumb(id)
+    }
+}
+
+impl ente_ui::GridThumbnails for ArchiveHarness {
+    fn show_tiles(&mut self, _: Vec<i64>, _: f32, _: f32) -> bool {
+        false
+    }
+    fn tile_pixels(&self, id: i64) -> Option<&rune::Pixels> {
+        self.screen.thumb(id)
+    }
+}

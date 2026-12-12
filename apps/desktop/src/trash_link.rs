@@ -1,8 +1,8 @@
 //! Shell wiring for Trash and Archive (slice T4): sidebar navigation, gallery selection
 //! intents into the file-ops machine, serialized mutation draining, screen paging. The
 //! feature machines own every transition; this module only moves effects/requests/replies
-//! between them and the engine, as `upload_link.rs` does for uploads. Screen thumbnails
-//! are not fed yet (ledger gap); the gallery confirm dialog is in `trash_dialog`.
+//! between them and the engine, as `upload_link.rs` does for uploads. The gallery confirm dialog
+//! is in `trash_dialog`.
 
 use std::collections::VecDeque;
 
@@ -147,8 +147,7 @@ pub(crate) fn entered_on_mount(prev: Entered, section: Section) -> (Entered, Opt
     (now, entered)
 }
 
-/// Shell-side link state: serializer, page queries, screen entry. Screen thumbnails
-/// are not fed yet (ledger gap; tiles draw their fill).
+/// Shell-side link state: serializer, page queries, screen entry.
 #[derive(Default)]
 pub(crate) struct TrashLink {
     state: LinkState,
@@ -640,8 +639,11 @@ pub(crate) fn tick(s: &mut State) -> bool {
     changed
 }
 
-/// Readiness: fixture scenes ready at once; live screens settle when chain rests.
+/// Snapshots and agent idle wait for visible tiles even in synthetic scenes.
 pub(crate) fn section_ready(s: &State) -> bool {
+    if s.gallery.model.loading() != 0 {
+        return false;
+    }
     if s.engine().is_none() {
         return true;
     }
