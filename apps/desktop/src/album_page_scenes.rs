@@ -52,6 +52,7 @@ pub(crate) fn view(s: &State, p: &Palette, width: Width) -> El {
     .unwrap_or_else(|| ente_feature_albums::view::view(&s.albums, p, |s: &State| &s.albums, |s| &mut s.albums, width))
 }
 
+#[derive(Clone, Copy)]
 enum Sample {
     Date,
     Filename,
@@ -116,7 +117,12 @@ fn tiles(sort: AlbumSort) -> Box<[Tile]> {
 
 fn pixels(id: i64) -> Pixels {
     let rgb = synthetic::rgb(id as u64);
-    let rgba = rgb.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect();
+    let rgba = rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|c| [c[0], c[1], c[2], 255])
+        .collect();
     let out = Pixels::new();
     out.set(synthetic::SIDE, synthetic::SIDE, rgba);
     out
