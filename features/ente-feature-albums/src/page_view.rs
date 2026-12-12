@@ -149,6 +149,18 @@ fn memories(count: u64) -> String {
     }
 }
 
+/// Virtual row to restore when a backwards seek prepends a window of photos.
+/// Use the same date packing and column count as the grid, including short days.
+pub fn anchor_row(window: &Window, width: f32, absolute: usize, day: impl Fn(i64) -> String) -> Option<String> {
+    let grid = Grid::new(width - crate::layout::SCROLLBAR_WIDTH);
+    let rows = page_layout::rows(&window.tiles, window.header.sort_by, grid, day);
+    let index = absolute
+        .saturating_sub(window.offset)
+        .min(window.tiles.len().saturating_sub(1));
+    let i = rows.iter().position(|row| row.indices().any(|n| n == index))?;
+    Some(format!("album-row-{}-{}-{i}", window.header.id, window.offset))
+}
+
 fn grid<S: 'static, H: PageHost>(
     window: &Window,
     [width, scale]: [f32; 2],

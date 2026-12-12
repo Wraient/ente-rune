@@ -209,8 +209,7 @@ A pinned favourite counts as pinned (7), not favourites (8): the summary assigns
   visible on the same screen.
 - Hidden collections are excluded from the overview (their mode is a separate slice).
 - Name sorting compares case-folded code points; a locale-aware collation is a gap.
-- Tile presses emit `OpenAlbum`; the album page itself is a follow-up, so the press is
-  recorded and the shell leaves the overview in place for now.
+- Tile presses emit `OpenAlbum` and the shell resolves the [album page](album-page.md) in Normal.
 - Covers show the star/pin status pill; the sharee avatar stack and outgoing link badge
   (`AlbumTile.tsx:46-56,149-188`) need owner emails the query summary does not carry, so
   they are a recorded gap rather than a guessed badge.

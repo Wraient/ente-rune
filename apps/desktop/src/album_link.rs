@@ -23,6 +23,67 @@ use rune::{El, Pixels, ScrollSource, Tx, col, row, text};
 
 const VIEWPORT: &str = "album-page-viewport";
 
+// One local window is mounted at a time. First layout (including restoration)
+// cannot turn into an automatic seek. Only crossing a window edge can do that.
+#[derive(Default)]
+enum ScrollState {
+    #[default]
+    Mounting,
+    Tracking {
+        first: usize,
+    },
+    Prepending {
+        anchor: usize,
+    },
+}
+
+enum ScrollEvent {
+    Reset,
+    Visible {
+        first: usize,
+        end: usize,
+        offset: usize,
+        len: usize,
+        count: u64,
+    },
+}
+
+enum ScrollEffect {
+    Seek(usize),
+}
+
+fn step(state: &mut ScrollState, event: ScrollEvent) -> Vec<ScrollEffect> {
+    use ScrollState as S;
+    match (&*state, event) {
+        (S::Mounting | S::Tracking { .. } | S::Prepending { .. }, ScrollEvent::Reset) => {
+            *state = S::Mounting;
+        }
+        (
+            S::Tracking { first: previous },
+            ScrollEvent::Visible {
+                first,
+                end,
+                offset,
+                len,
+                count,
+            },
+        ) if first > *previous && end == len && ((offset + len) as u64) < count => {
+            *state = S::Mounting;
+            return vec![ScrollEffect::Seek(offset + first)];
+        }
+        (S::Tracking { first: previous }, ScrollEvent::Visible { first: 0, offset, .. })
+            if *previous > 0 && offset > 0 =>
+        {
+            *state = S::Prepending { anchor: offset };
+            return vec![ScrollEffect::Seek(offset.saturating_sub(128))];
+        }
+        (S::Mounting | S::Tracking { .. } | S::Prepending { .. }, ScrollEvent::Visible { first, .. }) => {
+            *state = S::Tracking { first };
+        }
+    }
+    vec![]
+}
+
 pub(crate) struct AlbumLink {
     service: PageService,
     owner: Option<QueryOwner>,
@@ -32,6 +93,7 @@ pub(crate) struct AlbumLink {
     metrics: [f32; 2],
     overview_y: Rc<Cell<f32>>,
     page_y: Rc<Cell<f32>>,
+    scroll: ScrollState,
     outbox: Vec<Effect>,
 }
 
@@ -48,6 +110,7 @@ impl AlbumLink {
             metrics: [0.0, 1.0],
             overview_y: Default::default(),
             page_y: Default::default(),
+            scroll: ScrollState::Mounting,
             outbox: Vec::new(),
         }
     }
@@ -65,6 +128,7 @@ impl AlbumLink {
         self.clear_grid();
         self.overview_y.set(0.0);
         self.page_y.set(0.0);
+        step(&mut self.scroll, ScrollEvent::Reset);
         page_menu::step(&mut self.menu, MenuEvent::Retire);
     }
 
@@ -102,6 +166,21 @@ impl GridThumbnails for AlbumLink {
     }
 
     fn show_tiles(&mut self, mut ids: Vec<i64>, tile: f32, scale: f32) -> bool {
+        if let Page::Ready(w) = self.service.page()
+            && let Some(first) = ids.first().and_then(|id| w.tiles.iter().position(|t| t.id == *id))
+        {
+            let event = ScrollEvent::Visible {
+                first,
+                end: first + ids.len(),
+                offset: w.offset,
+                len: w.tiles.len(),
+                count: w.header.file_count,
+            };
+            if let Some(ScrollEffect::Seek(offset)) = step(&mut self.scroll, event).pop() {
+                self.seek(offset, 0.0);
+                return true;
+            }
+        }
         let Some(window) = self.window() else { return false };
         if let Some(cover) = window.header.cover_file_id
             && !ids.contains(&cover)
@@ -169,7 +248,10 @@ impl PageHost for AlbumLink {
                 .role("button")
                 .focusable(true)
                 .press_on_return()
-                .on_press(move |s: &mut State| s.album.seek(offset, 0.0))
+                .on_press(move |s: &mut State| {
+                    step(&mut s.album.scroll, ScrollEvent::Reset);
+                    s.album.seek(offset, 0.0);
+                })
         };
         if w.offset > 0 {
             nav = nav.child(button("album-previous", "Previous", w.offset.saturating_sub(256)));
@@ -244,7 +326,16 @@ pub(crate) fn answer(s: &mut State, event: Event, now: f64, tx: &mut Tx) -> bool
     let changed = before != std::mem::discriminant(s.album.page());
     if changed && matches!(s.album.page(), Page::Ready(_)) {
         // Rune clamps to the new content height, including after a shrinking sync.
-        tx.scroll_to_instant(VIEWPORT, 0.0, s.album.page_y.get());
+        let calendar = &s.gallery.model.calendar;
+        if let ScrollState::Prepending { anchor } = s.album.scroll
+            && let Some(w) = s.album.window()
+            && let Some(row) =
+                page_view::anchor_row(w, s.album.metrics[0], anchor, |us| calendar.label(calendar.day(us)))
+        {
+            tx.scroll_key_to(row, 0.0);
+        } else {
+            tx.scroll_to_instant(VIEWPORT, 0.0, s.album.page_y.get());
+        }
     }
     run(s, effects) || changed
 }
@@ -256,6 +347,7 @@ pub(crate) fn synced(s: &mut State) -> bool {
     // Never reuse pixels or allow an old AlbumFiles reply to publish after
     // membership changed. AP3b only enters Normal, so Hidden is always locked.
     s.album.clear_grid();
+    step(&mut s.album.scroll, ScrollEvent::Reset);
     if !matches!(s.album.menu, MenuState::Busy { .. }) {
         page_menu::step(&mut s.album.menu, MenuEvent::Retire);
     }
