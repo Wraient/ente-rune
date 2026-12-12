@@ -255,20 +255,33 @@ impl Store {
 
     /// `(from, predicate, params)` for a text query: boundary match over title and
     /// caption, plus an exact numeric file id (`worker.ts:164-167`). An empty trimmed
-    /// query matches nothing (official shows no suggestions for empty input).
+    /// query matches nothing (official shows no suggestions for empty input). A single
+    /// substring `LIKE` per column gates the ~14 boundary branches per column, so a
+    /// miss on a 100k-row library costs two substring scans instead of thirty.
     fn text_query(trimmed: &str) -> Option<(String, String, Vec<Value>)> {
         if trimmed.is_empty() {
             return None;
         }
         let escaped = escape_like(&trimmed.to_lowercase());
+        let numeric_id = trimmed.parse::<i64>().ok();
         let mut params = Vec::new();
-        let title = boundary_sql("f.title", &escaped, &mut params);
-        let caption = boundary_sql("f.caption", &escaped, &mut params);
-        let mut predicate = format!("{title} OR {caption}");
-        if let Ok(id) = trimmed.parse::<i64>() {
-            predicate.push_str(" OR f.id=?");
+        if let Some(id) = numeric_id {
             params.push(Value::Integer(id));
         }
+        let mut gate = |column: &str, params: &mut Vec<Value>| {
+            params.push(Value::Text(format!("%{escaped}%")));
+            format!("lower({column}) LIKE ? ESCAPE '\\'")
+        };
+        let title_gate = gate("f.title", &mut params);
+        let caption_gate = gate("f.caption", &mut params);
+        let title = boundary_sql("f.title", &escaped, &mut params);
+        let caption = boundary_sql("f.caption", &escaped, &mut params);
+        let bounded = format!("(({title_gate} OR {caption_gate}) AND ({title} OR {caption}))");
+        let predicate = if numeric_id.is_some() {
+            format!("(f.id=? OR {bounded})")
+        } else {
+            bounded
+        };
         Some(("files f".to_string(), predicate, params))
     }
 
