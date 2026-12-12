@@ -63,6 +63,12 @@ impl Vault {
         if client.verifier.set(verifier.clone()).is_err() {
             bail!("unexpected password reset outside recovery");
         }
+        // Retry only local storage. The server already changed the password.
+        self.persist_reset(client, &verifier)
+            .or_else(|_| self.persist_reset(client, &verifier))
+    }
+
+    fn persist_reset(&self, client: &Client, verifier: &PasswordVerifier) -> Result<()> {
         if self.signed_out() {
             return Ok(()); // A memory-only login leaves the fence in place.
         }
@@ -71,7 +77,7 @@ impl Vault {
             s.origin == self.origin && s.user_id == client.user_id && s.token == client.token.as_ref()
         };
         if let Some(mut saved) = keyring.filter(matches) {
-            saved.verifier = Some(verifier);
+            saved.verifier = Some(verifier.clone());
             let text = Zeroizing::new(serde_json::to_string(&saved)?);
             self.entry
                 .as_ref()
@@ -79,11 +85,31 @@ impl Vault {
                 .set_password(&text)
                 .map_err(|_| anyhow::anyhow!("keyring session could not be updated"))?;
         } else if let Some(mut saved) = fallback.filter(matches) {
-            saved.verifier = Some(verifier);
+            saved.verifier = Some(verifier.clone());
             durable_write(&self.fallback, &Zeroizing::new(serde_json::to_vec(&saved)?))?;
         } else {
             bail!("recovery session unavailable");
         }
         Ok(())
     }
+}
+
+#[test]
+fn reset_retries_a_transient_keyring_outage_without_repeating_the_server_change() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let entry = keyring::Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default()));
+    let vault = Vault::with_entry(Some(entry), dir.path(), "https://test.invalid", false);
+    let account = crate::test_support::test_account(7);
+    let (client, _) = vault.save_login(&account, true)?;
+    vault
+        .entry
+        .as_ref()
+        .unwrap()
+        .get_credential()
+        .downcast_ref::<keyring::mock::MockCredential>()
+        .unwrap()
+        .set_error(keyring::Error::PlatformFailure("outage".into()));
+    vault.finish_reset(&client, &account.key_attributes)?;
+    assert!(vault.load()?.unwrap().verifier.get().is_some());
+    Ok(())
 }

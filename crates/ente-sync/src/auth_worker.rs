@@ -59,9 +59,15 @@ impl AuthEnv {
     ) -> anyhow::Result<Answer> {
         tokio::runtime::Handle::current().block_on(self.barrier.during());
         self.gate.wipe(|| clear_local(&self.store, &self.config.cache_dir))?;
-        let pending = password_reset.then(|| Box::new(PendingPasswordReset::from_account(account)));
         let (client, storage) = self.vault.save_login(account, password_reset)?;
-        Ok(Answer::SignedIn(Arc::new(client), storage, pending))
+        let client = Arc::new(client);
+        let pending = password_reset.then(|| {
+            Box::new(PendingPasswordReset {
+                client: client.clone(),
+                key_attributes: account.key_attributes.clone(),
+            })
+        });
+        Ok(Answer::SignedIn(client, storage, pending))
     }
 }
 
@@ -123,6 +129,9 @@ pub(crate) async fn supervise(
         match output {
             None => (),
             Some(Ok(Output::Answer(answer))) => work_fence.complete(answer),
+            Some(Ok(Output::Reset(client, attrs))) => {
+                work_fence.commit(|| Ok(Answer::PasswordChanged(env.vault.finish_reset(&client, &attrs))));
+            }
             Some(Ok(Output::Commit(account))) => commit(&account, false),
             Some(Ok(Output::CommitForPasswordReset(account))) => commit(&account, true),
             Some(Err(error)) => {
