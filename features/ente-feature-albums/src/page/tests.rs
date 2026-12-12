@@ -35,10 +35,12 @@ fn tiles() -> Box<[Tile]> {
 
 fn opened() -> AlbumPageState {
     let mut state = S::Closed;
+    assert_eq!(step(&mut state, E::Open(header(), ticket(1))), [resolve_effect(1)]);
+    let read = ticket(100);
     assert_eq!(
-        step(&mut state, E::Open(header(), ticket(1))),
+        step(&mut state, E::Resolved(ticket(1), Ok(header()), read)),
         [Fx::Read(
-            ticket(1),
+            read,
             Query::AlbumFiles {
                 collection: 37,
                 limit: 256,
@@ -46,7 +48,7 @@ fn opened() -> AlbumPageState {
             }
         )]
     );
-    assert!(step(&mut state, E::Loaded(ticket(1), Ok(tiles()))).is_empty());
+    assert!(step(&mut state, E::Loaded(read, Ok(tiles()))).is_empty());
     assert_eq!(
         state,
         S::Ready(Window {
@@ -56,6 +58,27 @@ fn opened() -> AlbumPageState {
         })
     );
     state
+}
+
+#[test]
+fn open_resolves_the_summary_before_reading_any_files() {
+    let mut state = S::Closed;
+    assert_eq!(
+        step(&mut state, E::Open(header(), ticket(1))),
+        [resolve_effect(1)],
+        "an overview tile's header is stale: Open resolves it first"
+    );
+    assert_eq!(
+        step(&mut state, E::Resolved(ticket(1), Ok(header()), ticket(2))),
+        [Fx::Read(
+            ticket(2),
+            Query::AlbumFiles {
+                collection: 37,
+                limit: 256,
+                offset: 0
+            }
+        )]
+    );
 }
 
 #[test]
@@ -190,14 +213,21 @@ fn retired_generation_cannot_populate_reopened_empty_album() {
         generation: 6,
         attempt: 1,
     };
+    let read = QueryTicket {
+        generation: 6,
+        attempt: 101,
+    };
     let empty = || Header {
         file_count: 0,
         ..header()
     };
     step(&mut state, E::Open(empty(), current));
     step(&mut state, E::Loaded(ticket(1), Ok(tiles())));
-    assert!(matches!(state, S::Loading { ticket: t, .. } if t == current));
-    step(&mut state, E::Loaded(current, Ok(Box::default())));
+    assert!(matches!(state, S::Resolving { ticket: t, .. } if t == current));
+    step(&mut state, E::Resolved(current, Ok(empty()), read));
+    step(&mut state, E::Loaded(current, Ok(tiles())));
+    assert!(matches!(state, S::Loading { ticket: t, .. } if t == read));
+    step(&mut state, E::Loaded(read, Ok(Box::default())));
     assert_eq!(
         state,
         S::Ready(Window {
@@ -218,7 +248,7 @@ fn retired_write_cannot_navigate_away_from_new_album() {
     assert!(step(&mut state, E::Changed(71, Ok(()))).is_empty());
     assert!(matches!(
         state,
-        S::Loading {
+        S::Resolving {
             header: Header { id: 99, .. },
             ..
         }
