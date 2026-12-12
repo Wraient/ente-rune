@@ -41,6 +41,7 @@ struct LibFile {
     metadata_data: String,
     metadata_header: String,
     file_header: String,
+    pub_magic: serde_json::Value,
     magic: Option<serde_json::Value>,
     state: LibState,
     updation: i64,
@@ -68,6 +69,9 @@ impl TrashLib {
         let file_key = Key::try_from_slice(&FILE_KEY).unwrap_or_else(|e| panic!("fixed file key: {e:?}"));
         let wrapped = secretbox::encrypt(&FILE_KEY, &collection_key);
         let mut files = Vec::new();
+        // Captions in public magic metadata, so the same library also serves the
+        // search journey (`--mock-search`): `beach` finds 101+103, `mountain` 102.
+        let captions = ["beach sunset", "mountain hike", "beach picnic"];
         for (index, id) in [101_i64, 102, 103].iter().enumerate() {
             let plain = serde_json::json!({
                 "title": format!("Trash photo {id}"),
@@ -79,6 +83,9 @@ impl TrashLib {
             let file_blob = blob::encrypt(&[], &file_key).unwrap_or_else(|e| panic!("fixture blob: {e:?}"));
             let (metadata_data, metadata_header) = (metadata.encrypted_data, metadata.decryption_header);
             let file_header = file_blob.decryption_header;
+            let caption_json = serde_json::json!({ "caption": captions[index] }).to_string();
+            let caption_blob = blob::encrypt(caption_json.as_bytes(), &file_key)
+                .unwrap_or_else(|e| panic!("fixture caption blob: {e:?}"));
             files.push(LibFile {
                 id: *id,
                 collection_id: 42,
@@ -88,6 +95,10 @@ impl TrashLib {
                 metadata_data: b64::encode(&metadata_data),
                 metadata_header: b64::encode(metadata_header.as_bytes()),
                 file_header: b64::encode(file_header.as_bytes()),
+                pub_magic: serde_json::json!({
+                    "data": b64::encode(&caption_blob.encrypted_data),
+                    "header": b64::encode(caption_blob.decryption_header.as_bytes()),
+                }),
                 magic: None,
                 state: LibState::Live,
                 updation: 1_700_000_000_000_000 + (index as i64 + 1) * 1_000_000,
@@ -124,7 +135,7 @@ impl TrashLib {
             "isDeleted": file.state != LibState::Live,
             "updationTime": file.updation,
             "magicMetadata": file.magic,
-            "pubMagicMetadata": null,
+            "pubMagicMetadata": file.pub_magic,
         })
     }
 }

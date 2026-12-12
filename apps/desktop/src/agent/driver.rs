@@ -101,7 +101,8 @@ impl Driver {
                 .ok_or("--mock needs ENTE_TEST_PASSWORD in the environment")?;
             crate::mock_accounts_tests::once_mock_keyring();
             // `expose` borrows only for this call; the stored `Secret` keeps owning it.
-            let server = if options.mock_trash {
+            // `--mock-search` serves the same captioned library as `--mock-trash`.
+            let server = if options.mock_trash || options.mock_search {
                 crate::mock_accounts_tests::MockAccounts::start_with_trash_library(password.expose())
             } else if options.mock_album {
                 crate::mock_accounts_tests::MockAccounts::start_with_upload_album(password.expose())
@@ -209,6 +210,7 @@ impl Driver {
             s.gallery.link_engine(engine.handle());
             s.albums.link_engine(engine.handle(), engine.handle().query_owner());
             crate::trash_link::link_engines(s, &engine.handle());
+            crate::search_link::link_engine(s, &engine.handle());
         });
         let mut driver = Self {
             rt,

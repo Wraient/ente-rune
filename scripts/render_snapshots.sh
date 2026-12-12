@@ -42,6 +42,10 @@ for theme in dark light; do
   for hidden_scene in hidden hidden-selected hidden-unhide hidden-album hidden-pending hidden-op-failed hidden-loading hidden-failed hidden-empty hidden-empty-items hidden-password hidden-password-verifying hidden-password-error; do
     snap "$hidden_scene-$theme" --scene "$hidden_scene" --theme "$theme"
   done
+  # Search dialog/results (S3): every S2 fixture scene through the shell.
+  for search_scene in search-empty search-suggestions search-results search-results-empty search-failed; do
+    snap "$search_scene-$theme" --scene "$search_scene" --theme "$theme"
+  done
   # Upload session panels: the shell mounts U2's fixture panel over the gallery.
   for upload_scene in upload-uploading upload-confirm-stop upload-cancelling upload-done upload-done-retry; do
     snap "$upload_scene-$theme" --scene "$upload_scene" --theme "$theme"

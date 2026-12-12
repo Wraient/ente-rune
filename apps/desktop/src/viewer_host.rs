@@ -318,7 +318,23 @@ fn open(s: &mut State, id: i64, now: f64, tx: &mut Tx) -> bool {
     let Some(index) = s.gallery.model.items.iter().position(|item| item.id == id) else {
         return false;
     };
-    let items = viewer_items(&s.gallery);
+    let key = ente_feature_gallery::view::tile_key(id);
+    open_items(s, viewer_items(&s.gallery), index, key, now, tx)
+}
+
+/// Opens the viewer over a caller-built list at `index` (search result tiles,
+/// `search_link`): results can hold files outside the loaded timeline.
+pub(crate) fn open_items(
+    s: &mut State,
+    items: Vec<ViewerItem>,
+    index: usize,
+    return_focus: String,
+    now: f64,
+    tx: &mut Tx,
+) -> bool {
+    let Some(opener) = items.get(index).map(|item| item.id) else {
+        return false;
+    };
     let source = match s.gallery.model.source() {
         ente_feature_gallery::machine::Source::Fixture => Source::Fixture,
         ente_feature_gallery::machine::Source::Engine => Source::Engine,
@@ -338,8 +354,8 @@ fn open(s: &mut State, id: i64, now: f64, tx: &mut Tx) -> bool {
     if !s.viewer.state().is_open() {
         return false;
     }
-    s.viewer_mount = ViewerMount::Shown { opener: Some(id) };
-    s.viewer.set_return_focus(ente_feature_gallery::view::tile_key(id));
+    s.viewer_mount = ViewerMount::Shown { opener: Some(opener) };
+    s.viewer.set_return_focus(return_focus);
     run(s, fx, now, tx);
     tx.focus("viewer", false);
     true
@@ -350,6 +366,13 @@ fn open(s: &mut State, id: i64, now: f64, tx: &mut Tx) -> bool {
 /// viewer on an empty list.
 fn forward_timeline(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if !matches!(s.viewer_mount, ViewerMount::Shown { opener: Some(_) }) {
+        return false;
+    }
+    // A search-opened viewer navigates the search list, not the timeline.
+    if s.viewer
+        .return_focus()
+        .is_some_and(|key| key.starts_with("search-tile-"))
+    {
         return false;
     }
     let shown = s.viewer.state().items();
