@@ -2,8 +2,8 @@
 //! Official 82415edd, web/apps/photos/src/components/gallery/sections/albums/album-files.ts:95-147.
 
 use ente_sync::{
-    AlbumSection, AlbumSort, CollectionKind, LibraryVisibility, MutateFailure, MutateRequest, Query, QueryFailure,
-    QueryTicket, Share,
+    AlbumSection, AlbumSort, AlbumSummary, CollectionKind, LibraryVisibility, MutateFailure, MutateRequest, Query,
+    QueryFailure, QueryTicket, Share,
 };
 
 /// Project a fresh summary from the requested section. Hidden requires a live gate.
@@ -16,6 +16,8 @@ pub struct Header {
     pub sort_by: AlbumSort,
     pub name: String,
     pub file_count: u64,
+    /// Official 82415edd, web/apps/photos/src/components/collections/CollectionHeader.tsx:118,174-185 uses the same cover as the overview at sm+.
+    pub cover_file_id: Option<i64>,
 }
 
 /// Fixed-size projection of one engine row. No titles, thumbnails or file handles.
@@ -36,6 +38,11 @@ pub struct Window {
 pub enum AlbumPageState {
     #[default]
     Closed,
+    Resolving {
+        header: Header,
+        offset: usize,
+        ticket: QueryTicket,
+    },
     Loading {
         header: Header,
         offset: usize,
@@ -47,6 +54,14 @@ pub enum AlbumPageState {
         error: QueryFailure,
     },
     Ready(Window),
+    /// A sync invalidated the window. Wait for the write before resolving on failure.
+    ChangingAfterSync {
+        header: Header,
+        offset: usize,
+        attempt: u64,
+        target: LibraryVisibility,
+        refresh: QueryTicket,
+    },
     Changing {
         window: Window,
         attempt: u64,
@@ -62,7 +77,10 @@ pub enum AlbumPageEvent {
         offset: usize,
         ticket: QueryTicket,
     },
+    ReplicaChanged(QueryTicket),
     Retry(QueryTicket),
+    /// Answer to Resolve, with a distinct fresh ticket for the file read.
+    Resolved(QueryTicket, Result<Header, QueryFailure>, QueryTicket),
     Loaded(QueryTicket, Result<Box<[Tile]>, QueryFailure>),
     Change(LibraryVisibility, u64),
     Changed(u64, Result<(), MutateFailure>),
@@ -73,6 +91,11 @@ pub enum AlbumPageEvent {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum AlbumPageEffect {
+    Resolve {
+        ticket: QueryTicket,
+        collection: i64,
+        section: AlbumSection,
+    },
     Read(QueryTicket, Query),
     Cancel(QueryTicket),
     Write(MutateRequest),
@@ -85,6 +108,15 @@ pub enum AlbumPageEffect {
 }
 
 const LIMIT: usize = 256;
+
+fn resolve(header: Header, offset: usize, ticket: QueryTicket) -> (AlbumPageState, Vec<AlbumPageEffect>) {
+    let effect = AlbumPageEffect::Resolve {
+        ticket,
+        collection: header.id,
+        section: header.section,
+    };
+    (AlbumPageState::Resolving { header, offset, ticket }, vec![effect])
+}
 
 fn load(header: Header, offset: usize, ticket: QueryTicket) -> (AlbumPageState, Vec<AlbumPageEffect>) {
     let query = Query::AlbumFiles {
@@ -101,6 +133,20 @@ fn load(header: Header, offset: usize, ticket: QueryTicket) -> (AlbumPageState, 
 /// Official 82415edd, web/apps/photos/src/components/collections/CollectionHeader.tsx:523-704.
 /// Shared-in albums get their own menu, including archive even in Hidden.
 impl Header {
+    /// The caller validates the section and gate before projecting a Query::Albums result.
+    pub fn from_summary(section: AlbumSection, summary: AlbumSummary) -> Self {
+        Self {
+            id: summary.id,
+            section,
+            kind: summary.kind,
+            share: summary.share,
+            sort_by: summary.sort_by,
+            name: summary.name,
+            file_count: summary.file_count,
+            cover_file_id: summary.cover,
+        }
+    }
+
     pub fn allows(&self, target: LibraryVisibility) -> bool {
         let incoming = matches!(self.share, Share::Incoming { .. });
         if !incoming && !matches!(self.kind, CollectionKind::Album | CollectionKind::Folder) {
@@ -125,7 +171,70 @@ pub fn step(state: &mut AlbumPageState, event: AlbumPageEvent) -> Vec<AlbumPageE
 
     let (next, effects) = match (std::mem::take(state), event) {
         (S::Closed, E::Open(header, ticket)) => load(header, 0, ticket),
-        (S::Failed { header, offset, .. }, E::Retry(ticket)) => load(header, offset, ticket),
+        (S::Failed { header, offset, .. }, E::Retry(ticket) | E::ReplicaChanged(ticket))
+        | (S::Ready(Window { header, offset, .. }), E::ReplicaChanged(ticket)) => resolve(header, offset, ticket),
+        (S::Loading { header, offset, ticket } | S::Resolving { header, offset, ticket }, E::ReplicaChanged(fresh)) => {
+            let (next, mut effects) = resolve(header, offset, fresh);
+            effects.insert(0, Fx::Cancel(ticket));
+            (next, effects)
+        }
+        (S::Resolving { header, offset, ticket }, E::Resolved(answer, result, read)) if ticket == answer => {
+            match result {
+                Ok(fresh) if fresh.id == header.id && fresh.section == header.section => {
+                    let last = usize::try_from(fresh.file_count.saturating_sub(1)).unwrap_or(usize::MAX);
+                    load(fresh, offset.min(last), read)
+                }
+                Ok(_) => (S::Closed, vec![Fx::Return(header.section)]),
+                Err(error) => (S::Failed { header, offset, error }, vec![]),
+            }
+        }
+        (
+            S::Changing {
+                window: Window { header, offset, .. },
+                attempt,
+                target,
+            }
+            | S::ChangingAfterSync {
+                header,
+                offset,
+                attempt,
+                target,
+                ..
+            },
+            E::ReplicaChanged(refresh),
+        ) => (
+            S::ChangingAfterSync {
+                header,
+                offset,
+                attempt,
+                target,
+                refresh,
+            },
+            vec![],
+        ),
+        (
+            S::ChangingAfterSync {
+                header,
+                offset,
+                attempt,
+                target,
+                refresh,
+            },
+            E::Changed(answer, result),
+        ) if attempt == answer => match result {
+            Ok(()) => (
+                S::Closed,
+                vec![Fx::RefreshAfterChange {
+                    from: header.section,
+                    target,
+                }],
+            ),
+            Err(error) => {
+                let (next, mut effects) = resolve(header, offset, refresh);
+                effects.push(Fx::ShowError(error));
+                (next, effects)
+            }
+        },
         (S::Ready(window), E::Seek { offset, ticket })
             if offset != window.offset && (offset as u64) < window.header.file_count =>
         {
@@ -181,12 +290,13 @@ pub fn step(state: &mut AlbumPageState, event: AlbumPageEvent) -> Vec<AlbumPageE
             ),
             Err(error) => (S::Ready(window), vec![Fx::ShowError(error)]),
         },
-        (S::Loading { header, ticket, .. }, E::Back) => {
+        (S::Loading { header, ticket, .. } | S::Resolving { header, ticket, .. }, E::Back) => {
             (S::Closed, vec![Fx::Cancel(ticket), Fx::Return(header.section)])
         }
-        (S::Loading { ticket, .. }, E::Retire) => (S::Closed, vec![Fx::Cancel(ticket)]),
+        (S::Loading { ticket, .. } | S::Resolving { ticket, .. }, E::Retire) => (S::Closed, vec![Fx::Cancel(ticket)]),
         (
             S::Failed { header, .. }
+            | S::ChangingAfterSync { header, .. }
             | S::Ready(Window { header, .. })
             | S::Changing {
                 window: Window { header, .. },
@@ -194,24 +304,39 @@ pub fn step(state: &mut AlbumPageState, event: AlbumPageEvent) -> Vec<AlbumPageE
             },
             E::Back,
         ) => (S::Closed, vec![Fx::Return(header.section)]),
-        (S::Failed { .. } | S::Ready(_) | S::Changing { .. }, E::Retire) => (S::Closed, vec![]),
+        (S::Failed { .. } | S::Ready(_) | S::Changing { .. } | S::ChangingAfterSync { .. }, E::Retire) => {
+            (S::Closed, vec![])
+        }
 
         (
             old @ S::Closed,
-            E::Seek { .. } | E::Retry(_) | E::Loaded(..) | E::Change(..) | E::Changed(..) | E::Back | E::Retire,
+            E::ReplicaChanged(_)
+            | E::Seek { .. }
+            | E::Retry(_)
+            | E::Resolved(..)
+            | E::Loaded(..)
+            | E::Change(..)
+            | E::Changed(..)
+            | E::Back
+            | E::Retire,
         )
         | (
-            old @ S::Loading { .. },
-            E::Open(..) | E::Seek { .. } | E::Retry(_) | E::Loaded(..) | E::Change(..) | E::Changed(..),
+            old @ (S::Loading { .. }
+            | S::Resolving { .. }
+            | S::Ready(_)
+            | S::Changing { .. }
+            | S::ChangingAfterSync { .. }),
+            E::Open(..)
+            | E::Seek { .. }
+            | E::Retry(_)
+            | E::Resolved(..)
+            | E::Loaded(..)
+            | E::Change(..)
+            | E::Changed(..),
         )
-        | (old @ S::Failed { .. }, E::Open(..) | E::Seek { .. } | E::Loaded(..) | E::Change(..) | E::Changed(..))
         | (
-            old @ S::Ready(_),
-            E::Open(..) | E::Seek { .. } | E::Retry(_) | E::Loaded(..) | E::Change(..) | E::Changed(..),
-        )
-        | (
-            old @ S::Changing { .. },
-            E::Open(..) | E::Seek { .. } | E::Retry(_) | E::Loaded(..) | E::Change(..) | E::Changed(..),
+            old @ S::Failed { .. },
+            E::Open(..) | E::Seek { .. } | E::Resolved(..) | E::Loaded(..) | E::Change(..) | E::Changed(..),
         ) => (old, vec![]),
     };
     *state = next;

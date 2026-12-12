@@ -11,6 +11,7 @@ fn header() -> Header {
         share: Share::Owned,
         sort_by: AlbumSort::Date,
         file_count: 3,
+        cover_file_id: Some(40),
         section: AlbumSection::Normal,
     }
 }
@@ -76,16 +77,20 @@ fn short_window_then_failure_retries_same_offset_and_rejects_old_success() {
         [Fx::Read(ticket(2), query.clone())]
     );
     step(&mut state, E::Loaded(ticket(2), Err(QueryFailure::Busy)));
-    assert_eq!(step(&mut state, E::Retry(ticket(3))), [Fx::Read(ticket(3), query)]);
+    assert_eq!(step(&mut state, E::Retry(ticket(3))), [resolve_effect(3)]);
+    assert_eq!(
+        step(&mut state, E::Resolved(ticket(3), Ok(header()), ticket(4))),
+        [Fx::Read(ticket(4), query)]
+    );
     step(&mut state, E::Loaded(ticket(2), Ok(tiles())));
-    assert!(matches!(state, S::Loading { ticket: t, .. } if t == ticket(3)));
+    assert!(matches!(state, S::Loading { ticket: t, .. } if t == ticket(4)));
     let last = || {
         Box::new([Tile {
             id: 9,
             creation_time: 70,
         }]) as Box<[Tile]>
     };
-    step(&mut state, E::Loaded(ticket(3), Ok(last())));
+    step(&mut state, E::Loaded(ticket(4), Ok(last())));
     assert_eq!(
         state,
         S::Ready(Window {
@@ -218,4 +223,129 @@ fn retired_write_cannot_navigate_away_from_new_album() {
             ..
         }
     ));
+}
+
+fn resolve_effect(attempt: u64) -> Fx {
+    Fx::Resolve {
+        ticket: ticket(attempt),
+        collection: 37,
+        section: AlbumSection::Normal,
+    }
+}
+
+fn at_end() -> AlbumPageState {
+    let mut state = opened();
+    step(
+        &mut state,
+        E::Seek {
+            offset: 2,
+            ticket: ticket(2),
+        },
+    );
+    state
+}
+
+#[test]
+fn retry_after_growth_refreshes_count_and_cover_at_same_offset() {
+    let mut state = at_end();
+    // Two members now fit beyond index 1, but the old summary only knew about one.
+    step(&mut state, E::Loaded(ticket(2), Ok(tiles())));
+    assert!(matches!(
+        state,
+        S::Failed {
+            error: QueryFailure::Store,
+            ..
+        }
+    ));
+    assert_eq!(step(&mut state, E::Retry(ticket(3))), [resolve_effect(3)]);
+    let grown = || Header {
+        file_count: 4,
+        cover_file_id: Some(12),
+        ..header()
+    };
+    step(&mut state, E::Resolved(ticket(3), Ok(grown()), ticket(4)));
+    step(&mut state, E::Loaded(ticket(4), Ok(tiles())));
+    assert_eq!(
+        state,
+        S::Ready(Window {
+            header: grown(),
+            offset: 2,
+            tiles: tiles()
+        })
+    );
+}
+
+#[test]
+fn sync_supersedes_file_and_header_reads_and_clamps_after_shrink() {
+    let mut state = at_end();
+    assert_eq!(
+        step(&mut state, E::ReplicaChanged(ticket(3))),
+        [Fx::Cancel(ticket(2)), resolve_effect(3)]
+    );
+    assert_eq!(
+        step(&mut state, E::ReplicaChanged(ticket(4))),
+        [Fx::Cancel(ticket(3)), resolve_effect(4)]
+    );
+    assert!(step(&mut state, E::Loaded(ticket(2), Ok(tiles()))).is_empty());
+    assert!(step(&mut state, E::Resolved(ticket(3), Ok(header()), ticket(5))).is_empty());
+    let smaller = Header {
+        file_count: 2,
+        ..header()
+    };
+    assert_eq!(
+        step(&mut state, E::Resolved(ticket(4), Ok(smaller), ticket(6))),
+        [Fx::Read(
+            ticket(6),
+            Query::AlbumFiles {
+                collection: 37,
+                offset: 1,
+                limit: 256
+            }
+        )]
+    );
+    step(
+        &mut state,
+        E::Loaded(
+            ticket(6),
+            Ok(Box::new([Tile {
+                id: 12,
+                creation_time: 80,
+            }])),
+        ),
+    );
+    assert_eq!(step(&mut state, E::ReplicaChanged(ticket(7))), [resolve_effect(7)]);
+    let empty = || Header {
+        file_count: 0,
+        cover_file_id: None,
+        ..header()
+    };
+    step(&mut state, E::Resolved(ticket(7), Ok(empty()), ticket(8)));
+    step(&mut state, E::Loaded(ticket(8), Ok(Box::default())));
+    assert_eq!(
+        state,
+        S::Ready(Window {
+            header: empty(),
+            offset: 0,
+            tiles: Box::default()
+        })
+    );
+}
+
+#[test]
+fn sync_during_write_never_restores_invalidated_tiles_on_failure() {
+    let mut state = opened();
+    step(&mut state, E::Change(LibraryVisibility::Hidden, 71));
+    step(&mut state, E::ReplicaChanged(ticket(2)));
+    step(&mut state, E::ReplicaChanged(ticket(3)));
+    assert!(step(&mut state, E::Changed(70, Ok(()))).is_empty());
+    assert_eq!(
+        step(&mut state, E::Changed(71, Err(MutateFailure::Transient))),
+        [resolve_effect(3), Fx::ShowError(MutateFailure::Transient)]
+    );
+    assert_eq!(
+        step(&mut state, E::Back),
+        [Fx::Cancel(ticket(3)), Fx::Return(AlbumSection::Normal)]
+    );
+    assert!(step(&mut state, E::Resolved(ticket(3), Ok(header()), ticket(4))).is_empty());
+    assert_eq!(state, S::Closed);
 }

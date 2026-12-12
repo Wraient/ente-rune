@@ -29,6 +29,18 @@ fn summary(id: i64, kind: CollectionKind, share: Share, name: &str) -> AlbumSumm
     }
 }
 
+#[test]
+fn album_page_uses_the_overview_cover_even_when_it_is_not_the_latest_file() {
+    let mut album = summary(37, CollectionKind::Album, Share::Owned, "Trip");
+    album.cover = Some(42);
+    let Some(overview) = entry(album.clone()) else {
+        panic!("owned album belongs in the overview");
+    };
+    let header = crate::page::Header::from_summary(AlbumSection::Normal, album);
+    assert_eq!(header.cover_file_id, Some(42));
+    assert_eq!(header.cover_file_id, overview.cover_file_id);
+}
+
 fn page(ids: &[i64], next: Option<usize>) -> QueryAnswer {
     QueryAnswer::Albums(AlbumList {
         albums: ids
