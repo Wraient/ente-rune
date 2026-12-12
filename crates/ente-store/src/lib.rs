@@ -450,7 +450,10 @@ fn delete_if_orphan(tx: &rusqlite::Transaction, file_id: i64) -> Result<()> {
     )?;
     Ok(())
 }
-
 #[cfg(test)]
 #[path = "lib_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "lib_benchmark_tests.rs"]
+mod issue16_benchmark;
