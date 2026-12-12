@@ -1,6 +1,5 @@
 //! The search screen model: the S0 machine plus the dialog's input buffer, the bounded
 //! thumbnail cache and the grid's layout. The shell (S3) owns timers, queries and viewer wiring.
-//!
 //! Official at rev `82415edd`: the 621 pt dialog with its 52 pt input
 //! (`SearchBar.tsx:152-191,548-565`) stays mounted over a showing body (`keepMounted`, `:155`).
 
@@ -14,8 +13,7 @@ use rune::{Pixels, TextEdit};
 use crate::machine::{MAX_SEARCH_RESULTS, Results, ResultsPhase, SearchEffect, SearchEvent, SearchState};
 use crate::step::step_search;
 
-/// Grid formula shared with the gallery (`thumbnail-grid-layout.ts`): 4 pt gaps, 24 pt inline
-/// padding, 180 pt unshrunk tiles, at least four columns.
+/// Grid formula shared with the gallery: 4 pt gaps, 24 pt padding, 180 pt tiles, ≥ 4 columns.
 pub fn columns_for(width: f32) -> usize {
     let fittable = (width.max(0.0) - 2.0 * space::GRID_PADDING + 4.0) / 184.0;
     (fittable.floor().max(0.0) as usize).max(4)
@@ -44,6 +42,12 @@ pub struct SearchScreen {
     rows_print: (usize, u64, Option<usize>, usize),
     opened: Option<i64>,
     outbox: Vec<SearchEffect>,
+}
+
+impl Default for SearchScreen {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SearchScreen {
@@ -156,15 +160,12 @@ impl SearchScreen {
     pub fn columns(&self) -> usize {
         columns_for(self.grid_width)
     }
-
     pub fn tile(&self) -> f32 {
         tile_for(self.grid_width, self.columns())
     }
-
     pub fn row_count(&self) -> usize {
         self.files().len().div_ceil(self.columns())
     }
-
     pub(crate) fn row_range(&self, index: usize) -> Range<usize> {
         let columns = self.columns();
         // An index from a page the state has since shrunk clamps to an empty range instead of
@@ -211,7 +212,6 @@ impl SearchScreen {
     pub fn thumb_count(&self) -> usize {
         self.thumbs.len()
     }
-
     /// Decoded bytes currently retained; admission caps keep this bounded.
     pub fn thumb_bytes(&self) -> usize {
         self.thumbs.bytes()
