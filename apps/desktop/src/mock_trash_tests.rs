@@ -273,6 +273,11 @@ pub fn mutate(lib: &Arc<Mutex<TrashLib>>, method: &str, path: &str, payload: &st
         // magic under the new key) under a fresh id and serves it on the next
         // collections sync, so the engine opens the same key it generated.
         ("POST", "/collections") => {
+            // Admission bound for the mock's retained envelopes (entries);
+            // the journeys create at most one.
+            if lib.collections.len() >= 16 {
+                return Some(("400 Bad Request", "{\"code\":\"BAD_REQUEST\"}".to_string()));
+            }
             let at = lib.bump();
             let id = lib.next_collection;
             lib.next_collection += 1;

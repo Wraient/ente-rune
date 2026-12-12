@@ -364,6 +364,7 @@ fn hidden_journey_against_mock_library() {
     let state = snapshot(&mut driver);
     assert_eq!(state["gallery"]["items"], 1, "two hidden leave All: {state}");
     assert_eq!(state["hidden"]["ops"], "Idle", "hide settled: {state}");
+    assert_eq!(state["gallery_selection"], 0, "gallery selection cleared by reload: {state}");
 
     // Open Hidden from the sidebar; the gate prompts before any load.
     run(&mut driver, &serde_json::json!({ "cmd": "tap", "key": "nav-toggle" }));

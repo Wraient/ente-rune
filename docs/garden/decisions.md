@@ -1401,3 +1401,14 @@ same screen model and selection, so splitting them would duplicate the model and
 half a surface. Features cannot share widgets across crates (AGENTS tier rule), so the grid,
 bar, selector and dialog code cannot reuse the Trash/Gallery implementations and must be
 authored here. The slice lands at ~1,470 counted lines; the label is `size-exception`.
+
+## H3 hidden wiring: size exception (2026-12-12)
+
+H3 (Hidden section, gate and hide/unhide wired into the desktop shell) is one
+capability: the gate routing, the attempt-stamped load machine, hide-source
+resolution, the serialized ops draining and the gallery failure surface all
+meet in the shell link, and the cross-model review fixes (prompt cancel
+restore, locked-gate sync guard, attempt tokens, load bounds, failure
+dialog) are part of this PR's own wiring. Splitting them out would stack a
+follow-up on the open PR. The counted total is ~1,241 lines; the label is
+`size-exception`.

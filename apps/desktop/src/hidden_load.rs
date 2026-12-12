@@ -19,6 +19,71 @@ pub(crate) const HIDDEN_PAGE: usize = 200;
 /// Failure copy for a load the engine could not answer (the view's alert line).
 pub(crate) const LOAD_FAILED: &str = "Couldn't load Hidden.";
 
+/// Hard bounds on one load's retained pages, enforced at admission before
+/// another page is kept: at most this many files+albums, and this many
+/// estimated retained bytes. A page that busts either budget is truncated
+/// to its fitting prefix and the load finishes with what it holds (the
+/// items stay usable; a re-entry or sync reloads from page one).
+pub(crate) const MAX_LOAD_ENTRIES: usize = 10_000;
+pub(crate) const MAX_LOAD_BYTES: usize = 16 * 1024 * 1024;
+
+fn est_file_bytes(file: &ente_store::File) -> usize {
+    128 + file.title.len()
+}
+
+fn est_album_bytes(album: &AlbumSummary) -> usize {
+    128 + album.name.len()
+}
+
+/// The prefix of `incoming` files fitting both budgets next to what is
+/// already retained; `capped` when any file was turned away.
+fn admit_files(
+    retained_files: &[ente_store::File],
+    retained_albums: &[AlbumSummary],
+    incoming: Vec<ente_store::File>,
+) -> (Vec<ente_store::File>, bool) {
+    let mut bytes: usize = retained_files.iter().map(est_file_bytes).sum::<usize>();
+    bytes += retained_albums.iter().map(est_album_bytes).sum::<usize>();
+    let mut accepted: Vec<ente_store::File> = Vec::new();
+    let mut capped = false;
+    for file in incoming {
+        let entry = est_file_bytes(&file);
+        if retained_files.len() + retained_albums.len() + accepted.len() >= MAX_LOAD_ENTRIES
+            || bytes + entry > MAX_LOAD_BYTES
+        {
+            capped = true;
+            break;
+        }
+        bytes += entry;
+        accepted.push(file);
+    }
+    (accepted, capped)
+}
+
+/// The prefix of `incoming` albums fitting both budgets (see `admit_files`).
+fn admit_albums(
+    retained_files: &[ente_store::File],
+    retained_albums: &[AlbumSummary],
+    incoming: Vec<AlbumSummary>,
+) -> (Vec<AlbumSummary>, bool) {
+    let mut bytes: usize = retained_files.iter().map(est_file_bytes).sum::<usize>();
+    bytes += retained_albums.iter().map(est_album_bytes).sum::<usize>();
+    let mut accepted: Vec<AlbumSummary> = Vec::new();
+    let mut capped = false;
+    for album in incoming {
+        let entry = est_album_bytes(&album);
+        if retained_files.len() + retained_albums.len() + accepted.len() >= MAX_LOAD_ENTRIES
+            || bytes + entry > MAX_LOAD_BYTES
+        {
+            capped = true;
+            break;
+        }
+        bytes += entry;
+        accepted.push(album);
+    }
+    (accepted, capped)
+}
+
 /// One query the link sent and still owes an answer for. Page queries carry
 /// the load attempt that issued them: a restart bumps the attempt, so a
 /// late answer from the retired load is dropped, never applied.
@@ -79,6 +144,7 @@ pub(crate) enum HiddenLoadState {
 pub(crate) fn begin_overview(s: &mut State) -> u64 {
     s.hidden_link.next_load_attempt = s.hidden_link.next_load_attempt.saturating_add(1).max(1);
     let attempt = s.hidden_link.next_load_attempt;
+    s.hidden_link.failed_album = None;
     s.hidden.set_body(HiddenBody::Loading);
     s.hidden_link.load = HiddenLoadState::Overview {
         attempt,
@@ -120,6 +186,7 @@ pub(crate) fn start_overview(s: &mut State) {
 pub(crate) fn begin_album(s: &mut State, album: HiddenAlbum) -> u64 {
     s.hidden_link.next_load_attempt = s.hidden_link.next_load_attempt.saturating_add(1).max(1);
     let attempt = s.hidden_link.next_load_attempt;
+    s.hidden_link.failed_album = None;
     s.hidden.set_body(HiddenBody::Loading);
     s.hidden_link.load = HiddenLoadState::Album {
         attempt,
@@ -152,8 +219,28 @@ pub(crate) fn start_album(s: &mut State, album: HiddenAlbum) {
 
 /// The load produced no body: the section's retryable failure line.
 pub(crate) fn fail_load(s: &mut State) {
+    // An album load that fails keeps its destination: the next sync retries
+    // that album (see `sync_target`), not the overview.
+    if let HiddenLoadState::Album { album, .. } = &s.hidden_link.load {
+        s.hidden_link.failed_album = Some(album.clone());
+    }
     s.hidden_link.load = HiddenLoadState::Idle;
     s.hidden.set_body(HiddenBody::Failed { message: LOAD_FAILED });
+}
+
+/// Which album a sync reload should refresh: the one a load is in flight
+/// for, else the open one, else the one whose load failed; `None` reloads
+/// the overview.
+pub(crate) fn sync_target(s: &State) -> Option<HiddenAlbum> {
+    match &s.hidden_link.load {
+        HiddenLoadState::Album { album, .. } => Some(album.clone()),
+        _ => s
+            .hidden
+            .body
+            .open_album()
+            .cloned()
+            .or_else(|| s.hidden_link.failed_album.clone()),
+    }
 }
 
 /// Set the overview body once both pages are in. Overview items are the
@@ -245,7 +332,12 @@ pub(crate) fn on_albums_page(
     };
     debug_assert_eq!(live, attempt);
     debug_assert_eq!(albums.len(), offset);
-    albums.extend(list.albums);
+    let (accepted, capped) = admit_albums(&files, &albums, list.albums);
+    albums.extend(accepted);
+    if capped {
+        finish_overview(s, files, &albums);
+        return true;
+    }
     match (pending, list.next_offset) {
         (_, Some(next)) => {
             s.hidden_link.load = HiddenLoadState::Overview {
@@ -322,7 +414,14 @@ pub(crate) fn on_hidden_page(
     debug_assert_eq!(files.len(), offset);
     let page_len = page.len();
     let complete = page_len < HIDDEN_PAGE;
-    files.extend(page);
+    let (accepted, capped) = admit_files(&files, &albums, page);
+    let accepted_len = accepted.len();
+    files.extend(accepted);
+    if capped {
+        finish_overview(s, files, &albums);
+        return true;
+    }
+    debug_assert_eq!(accepted_len, page_len);
     match (pending, complete) {
         (OverviewPending::Both, false) | (OverviewPending::FilesOnly, false) => {
             let next = offset + page_len;
@@ -395,7 +494,12 @@ pub(crate) fn on_album_page(
     debug_assert_eq!(live, attempt);
     debug_assert_eq!(files.len(), offset);
     let page_len = page.len();
-    files.extend(page);
+    let (accepted, capped) = admit_files(&files, &[], page);
+    files.extend(accepted);
+    if capped {
+        finish_album(s, album, files);
+        return true;
+    }
     if page_len >= HIDDEN_PAGE {
         let next = offset + page_len;
         s.hidden_link.load = HiddenLoadState::Album {
@@ -421,6 +525,12 @@ pub(crate) fn on_album_page(
         }
         return true;
     }
+    finish_album(s, album, files);
+    true
+}
+
+/// Set an album body from a finished (or budget-capped) file list.
+fn finish_album(s: &mut State, album: HiddenAlbum, files: Vec<ente_store::File>) {
     let items: Vec<HiddenItem> = files
         .into_iter()
         .map(|file| HiddenItem {
@@ -429,5 +539,4 @@ pub(crate) fn on_album_page(
         })
         .collect();
     s.hidden.set_body(HiddenBody::Album { album, items });
-    true
 }

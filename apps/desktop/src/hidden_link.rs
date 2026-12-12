@@ -71,6 +71,9 @@ pub(crate) struct HiddenLink {
     pub(crate) pending: Vec<(QueryTicket, PendingKind)>,
     pub(crate) load: HiddenLoadState,
     pub(crate) default_hidden: Option<i64>,
+    /// The album a failed load was for, retained so the next sync retries
+    /// that album instead of falling back to the overview.
+    pub(crate) failed_album: Option<HiddenAlbum>,
     hide: HideResolve,
     prompt_return: Option<PromptReturn>,
 }
@@ -112,6 +115,7 @@ pub(crate) fn link_engine(s: &mut State, engine: &EngineHandle) {
     s.hidden_link.default_hidden = None;
     s.hidden_link.hide = HideResolve::Idle;
     s.hidden_link.prompt_return = None;
+    s.hidden_link.failed_album = None;
     refuse_pending(s);
 }
 
@@ -248,23 +252,34 @@ pub(crate) fn on_details(
     file: ente_feature_gallery::selection::SelectionFile,
     result: Result<QueryAnswer, QueryFailure>,
 ) -> bool {
-    let HideResolve::Resolving {
-        resolved, in_flight, ..
-    } = &mut s.hidden_link.hide
-    else {
+    let HideResolve::Resolving { resolved, .. } = &mut s.hidden_link.hide else {
         return false;
     };
-    *in_flight = None;
-    if let Ok(QueryAnswer::FileDetails(details)) = result
-        && let Some(collection) = details.albums.first().copied()
-    {
-        resolved.push(ente_feature_hidden::SelectionFile {
-            id: file.id,
-            owner_id: file.owner_id,
-            collection_id: collection,
-        });
+    let collection = match &result {
+        Ok(QueryAnswer::FileDetails(details)) => details.albums.first().copied(),
+        _ => None,
+    };
+    match collection {
+        Some(collection) => {
+            resolved.push(ente_feature_hidden::SelectionFile {
+                id: file.id,
+                owner_id: file.owner_id,
+                collection_id: collection,
+            });
+            if let HideResolve::Resolving { in_flight, .. } = &mut s.hidden_link.hide {
+                *in_flight = None;
+            }
+            true
+        }
+        // One unreadable or album-less file aborts the whole hide: sending
+        // the resolved subset would silently hide part of the selection.
+        // Nothing was sent and the gallery selection stays intact to retry.
+        None => {
+            log::warn!("hidden: hide aborted, file {} source resolution failed", file.id);
+            s.hidden_link.hide = HideResolve::Idle;
+            true
+        }
     }
-    true
 }
 
 /// The gallery Hide intent: begin resolving each selected file's source
@@ -421,11 +436,8 @@ pub(crate) fn on_sync_done(s: &mut State) -> bool {
     {
         return false;
     }
-    match s.hidden.body.open_album() {
-        Some(album) => {
-            let album = album.clone();
-            start_album(s, album);
-        }
+    match crate::hidden_load::sync_target(s) {
+        Some(album) => start_album(s, album),
         None => start_overview(s),
     }
     true

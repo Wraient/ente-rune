@@ -138,3 +138,69 @@ fn sync_never_loads_behind_the_gate() {
     assert!(matches!(s.hidden.gate, HiddenGateState::Prompting { .. }));
     assert!(!on_sync_done(&mut s), "Prompting gate loads nothing");
 }
+
+fn album(id: i64) -> HiddenAlbum {
+    HiddenAlbum {
+        id,
+        name: "Hidden album".to_owned(),
+        file_count: 1,
+        cover: None,
+        owner_id: 77,
+    }
+}
+
+/// A sync refreshes the album a load is in flight for (not the overview the
+/// loading body would suggest), and a failed album load keeps its album so
+/// the next sync retries it.
+#[test]
+fn sync_target_tracks_in_flight_and_failed_album() {
+    use crate::hidden_load::{begin_album, fail_load, sync_target};
+    let mut s = test_state();
+    begin_album(&mut s, album(42));
+    assert_eq!(sync_target(&s), Some(album(42)), "in-flight album load");
+    fail_load(&mut s);
+    assert_eq!(s.hidden_link.failed_album, Some(album(42)));
+    assert_eq!(sync_target(&s), Some(album(42)), "failed album retries itself");
+    begin_overview(&mut s);
+    assert_eq!(s.hidden_link.failed_album, None);
+    assert_eq!(sync_target(&s), None);
+}
+
+/// One failed source resolution aborts the whole hide (no subset is sent)
+/// and returns the resolver to Idle with the selection untouched.
+#[test]
+fn details_failure_aborts_whole_hide() {
+    let gallery_file = |id| ente_feature_gallery::selection::SelectionFile { id, owner_id: 77 };
+    let mut s = test_state();
+    s.hidden_link.hide = HideResolve::Resolving {
+        queue: std::collections::VecDeque::from([gallery_file(102)]),
+        resolved: vec![ente_feature_hidden::SelectionFile {
+            id: 103,
+            owner_id: 77,
+            collection_id: 42,
+        }],
+        in_flight: Some(QueryTicket {
+            generation: 0,
+            attempt: 1,
+        }),
+    };
+    assert!(on_details(&mut s, gallery_file(102), Err(QueryFailure::Store)));
+    assert!(matches!(s.hidden_link.hide, HideResolve::Idle));
+}
+
+/// A page that busts the load's entry budget is truncated at admission and
+/// the load finishes with the retained prefix, usable, instead of growing
+/// without bound.
+#[test]
+fn load_cap_finishes_with_retained_prefix() {
+    use crate::hidden_load::{MAX_LOAD_ENTRIES, begin_overview, on_hidden_page};
+    let mut s = test_state();
+    let attempt = begin_overview(&mut s);
+    let page: Vec<_> = (0..(MAX_LOAD_ENTRIES + 5) as i64).map(file).collect();
+    assert!(on_hidden_page(&mut s, attempt, 0, Ok(QueryAnswer::Files(page))));
+    match &s.hidden.body {
+        HiddenBody::Overview { items, .. } => assert_eq!(items.len(), MAX_LOAD_ENTRIES),
+        other => panic!("expected capped overview, got {other:?}"),
+    }
+    assert!(matches!(s.hidden_link.load, HiddenLoadState::Idle));
+}
