@@ -46,6 +46,7 @@ const MIGRATION_3: &str = include_str!("migration_003.sql");
 const MIGRATION_4: &str = include_str!("migration_004.sql");
 const MIGRATION_5: &str = include_str!("migration_005.sql");
 const MIGRATION_6: &str = include_str!("migration_006.sql");
+const MIGRATION_7: &str = include_str!("migration_007.sql");
 
 /// The one rule for what the user may see: a visible file in at least one visible album.
 /// Fail closed on skipped updates: a file with an undecryptable update, or an album with one,
@@ -126,7 +127,7 @@ impl Store {
         connection.create_collation(file_name_order::FILE_NAME_COLLATION, file_name_order::compare)?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
-            0..=5 => {
+            0..=6 => {
                 let pending = [
                     MIGRATION_1,
                     MIGRATION_2,
@@ -134,12 +135,13 @@ impl Store {
                     MIGRATION_4,
                     MIGRATION_5,
                     MIGRATION_6,
+                    MIGRATION_7,
                 ];
                 for migration in &pending[usize::try_from(version).unwrap_or_default()..] {
                     connection.execute_batch(migration)?;
                 }
             }
-            6 => (),
+            7 => (),
             _ => return Err(rusqlite::Error::InvalidQuery),
         }
         Ok(Self(connection))
@@ -581,7 +583,7 @@ mod tests {
         connection.execute_batch(MIGRATION_1)?;
         let db = Store::from_connection(connection)?;
         let version: i64 = db.0.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         let plan: String = db.0.query_row(
             "EXPLAIN QUERY PLAN SELECT file_id FROM memberships WHERE collection_id=1",
             [],
@@ -605,7 +607,7 @@ mod tests {
         }
         let mut db = Store::open(&path)?;
         let version: i64 = db.0.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         assert_eq!(db.counts()?.collections, 1);
         assert_eq!(db.owner()?, None);
         db.set_owner("https://api.ente.io#7")?;

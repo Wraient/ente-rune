@@ -1629,6 +1629,7 @@ dependencies = [
 name = "ente-store"
 version = "0.1.0"
 dependencies = [
+ "jiff",
  "rusqlite",
  "serde",
  "tempfile",
