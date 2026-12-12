@@ -462,4 +462,163 @@ fn hidden_journey_against_mock_library() {
     run(&mut driver, &serde_json::json!({ "cmd": "tap", "key": "rail-photos" }));
     wait_idle(&mut driver);
     assert_eq!(snapshot(&mut driver)["gallery"]["items"], 3);
+
+    // And album 42 itself (the Unhide destination) now counts all three
+    // photos on its card — a move anywhere else would leave it at one.
+    run(&mut driver, &serde_json::json!({ "cmd": "tap", "key": "rail-albums" }));
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "wait", "for": { "key": "album-42" }, "timeout_ms": 60_000 }),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "wait", "for": { "text": "3 items" }, "timeout_ms": 60_000 }),
+    );
+    wait_idle(&mut driver);
+    assert_eq!(
+        snapshot(&mut driver)["gallery"]["items"],
+        3,
+        "album 42 lists all three photos, unhidden pair included"
+    );
+}
+
+/// Gate-cancel journey (review Major 1): hiding a photo, opening Hidden,
+/// then firing a sync reload while the prompt is up must load nothing
+/// behind the gate; cancelling the prompt returns to Photos (no skeleton),
+/// and re-entering with the right password then lists the hidden photo.
+#[test]
+fn hidden_prompt_cancel_journey() {
+    let (mut driver, _dir) = session_trash();
+    sign_in(&mut driver);
+    wait_idle(&mut driver);
+
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "tile-select-102" }),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "gallery-selection-hide" }),
+    );
+    wait_until(&mut driver, "photo hidden", |s| s["gallery"]["items"] == 2);
+    wait_idle(&mut driver);
+
+    run(&mut driver, &serde_json::json!({ "cmd": "tap", "key": "nav-toggle" }));
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "wait", "for": { "key": "sidebar-hidden" }, "timeout_ms": 60_000 }),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "sidebar-hidden" }),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "wait", "for": { "key": "hidden-password-input" }, "timeout_ms": 60_000 }),
+    );
+
+    // A sync commits while the prompt is up: nothing loads behind the gate.
+    driver.rt.update(|s, _| {
+        crate::hidden_link::on_sync_done(s);
+    });
+    for _ in 0..10 {
+        run(
+            &mut driver,
+            &serde_json::json!({ "cmd": "wait", "for": { "key": "hidden-password-input" }, "timeout_ms": 60_000 }),
+        );
+    }
+    let state = snapshot(&mut driver);
+    assert_eq!(state["hidden"]["gate"], "Prompting", "{state}");
+    assert_eq!(
+        state["hidden"]["items"], 0,
+        "sync loaded nothing behind the gate: {state}"
+    );
+
+    // Cancel: back where we were, no loading skeleton parked in Hidden.
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "hidden-password-cancel" }),
+    );
+    wait_until(&mut driver, "cancel returns to Photos", |s| s["section"] == "Photos");
+    wait_idle(&mut driver);
+    let state = snapshot(&mut driver);
+    assert_eq!(state["section"], "Photos", "{state}");
+    assert_eq!(state["hidden"]["gate"], "Locked", "{state}");
+
+    // Re-enter and authenticate: the hidden photo lists normally.
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "sidebar-hidden" }),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "wait", "for": { "key": "hidden-password-input" }, "timeout_ms": 60_000 }),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "hidden-password-input" }),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "type_env", "var": "ENTE_TEST_PASSWORD" }),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "hidden-password-submit" }),
+    );
+    wait_until(&mut driver, "hidden photo listed after re-entry", |s| {
+        s["hidden"]["items"] == 1
+    });
+}
+
+/// Hide-failure journey (review Major 2): the mock fails file 101's first
+/// two moves. The failure surfaces in the gallery (Try again / Cancel),
+/// Try again fails again visibly, Cancel clears it, and Hide still works
+/// afterwards (third attempt succeeds; the photo leaves All).
+#[test]
+fn hidden_hide_failure_journey() {
+    let (mut driver, _dir) = session_trash();
+    sign_in(&mut driver);
+    wait_idle(&mut driver);
+
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "tile-select-101" }),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "gallery-selection-hide" }),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "wait", "for": { "key": "hidden-failed-confirm" }, "timeout_ms": 60_000 }),
+    );
+    let state = snapshot(&mut driver);
+    assert_eq!(state["hidden"]["ops"], "Failed", "{state}");
+    assert_eq!(state["gallery"]["items"], 3, "failed hide moved nothing: {state}");
+
+    // Try again: the second forced failure surfaces the same dialog again.
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "hidden-failed-confirm" }),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "wait", "for": { "key": "hidden-failed-confirm" }, "timeout_ms": 60_000 }),
+    );
+    assert_eq!(snapshot(&mut driver)["hidden"]["ops"], "Failed");
+
+    // Cancel clears the failure; Hide is not disabled afterwards.
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "hidden-failed-cancel" }),
+    );
+    wait_until(&mut driver, "failure dismissed", |s| s["hidden"]["ops"] == "Idle");
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "gallery-selection-hide" }),
+    );
+    wait_until(&mut driver, "third hide succeeds", |s| s["gallery"]["items"] == 2);
+    wait_idle(&mut driver);
+    assert_eq!(snapshot(&mut driver)["hidden"]["ops"], "Idle");
 }

@@ -23,58 +23,17 @@ use std::collections::VecDeque;
 use ente_feature_hidden::screen::{HiddenAlbum, HiddenBody, HiddenItem, HiddenScreen};
 use ente_feature_hidden::{
     HiddenGateEffect, HiddenGateEvent, HiddenGateState, HiddenOpsEffect, HiddenOpsEvent, HiddenOpsState,
-    HiddenPasswordEffect, hidden_albums,
+    HiddenPasswordEffect,
 };
 use ente_feature_trash::FileOpsEvent;
 use ente_sync::{
-    AccountRequest, AlbumSection, AlbumSummary, CollectionKind, Command, EngineHandle, MutateRefusal, MutateReply,
-    MutateRequest, Query, QueryAnswer, QueryFailure, QueryOwner, QueryRequest, QueryTicket,
+    AccountRequest, Command, EngineHandle, MutateRefusal, MutateReply, MutateRequest, Query, QueryAnswer, QueryFailure,
+    QueryOwner, QueryRequest, QueryTicket,
 };
 
+use crate::hidden_load::{HiddenLoadState, PendingKind, start_album, start_overview};
 use crate::trash_link::user_id;
 use crate::{Section, State};
-
-/// Hidden page size (producer returns real offsets; 200 keeps first paint short).
-pub(crate) const HIDDEN_PAGE: usize = 200;
-
-/// Failure copy for a load the engine could not answer (the view's alert line).
-const LOAD_FAILED: &str = "Couldn't load Hidden.";
-
-/// One query the link sent and still owes an answer for.
-#[derive(Clone, Debug, PartialEq)]
-enum PendingKind {
-    Albums {
-        offset: usize,
-    },
-    HiddenFiles {
-        offset: usize,
-    },
-    AlbumFiles {
-        album: HiddenAlbum,
-        offset: usize,
-    },
-    /// Source-album resolution for one gallery Hide selection file.
-    FileDetails {
-        file: ente_feature_gallery::selection::SelectionFile,
-    },
-}
-
-/// What the showing section is still paging in. `Idle` once its body is set.
-#[derive(Clone, Debug, Default, PartialEq)]
-enum Load {
-    #[default]
-    Idle,
-    Overview {
-        files: Vec<ente_store::File>,
-        albums: Vec<AlbumSummary>,
-        albums_done: bool,
-        files_done: bool,
-    },
-    Album {
-        album: HiddenAlbum,
-        files: Vec<ente_store::File>,
-    },
-}
 
 /// Source-album resolution behind one gallery Hide press: the gallery's
 /// selection carries no collection, so each file's `FileDetails` answer
@@ -90,18 +49,30 @@ enum HideResolve {
     },
 }
 
+/// Where a live password prompt interrupted the user, captured when the
+/// prompt opens so cancelling returns there (official aborts the
+/// navigation, `helpers.ts:44-55` at `82415edd`).
+#[derive(Clone, Debug, PartialEq)]
+struct PromptReturn {
+    section: Section,
+    body: HiddenBody,
+}
+
 /// Shell-side link state: query owner/tickets, the load in flight, the
-/// default-hidden album id its answers named, and hide resolution. Screen
-/// thumbnails are not fed yet (ledger gap, as on Trash/Archive).
+/// default-hidden album id its answers named, the prompt's return point,
+/// and hide resolution. Screen thumbnails are not fed yet (ledger gap, as
+/// on Trash/Archive).
 #[derive(Default)]
 pub(crate) struct HiddenLink {
-    owner: Option<QueryOwner>,
+    pub(crate) owner: Option<QueryOwner>,
     generation: u64,
     next_ticket: u64,
-    pending: Vec<(QueryTicket, PendingKind)>,
-    load: Load,
-    default_hidden: Option<i64>,
+    pub(crate) next_load_attempt: u64,
+    pub(crate) pending: Vec<(QueryTicket, PendingKind)>,
+    pub(crate) load: HiddenLoadState,
+    pub(crate) default_hidden: Option<i64>,
     hide: HideResolve,
+    prompt_return: Option<PromptReturn>,
 }
 
 impl HiddenLink {
@@ -137,9 +108,10 @@ pub(crate) fn link_engine(s: &mut State, engine: &EngineHandle) {
     s.hidden_link.generation = engine.worker_generation();
     s.hidden_link.next_ticket = 0;
     s.hidden_link.pending.clear();
-    s.hidden_link.load = Load::Idle;
+    s.hidden_link.load = HiddenLoadState::Idle;
     s.hidden_link.default_hidden = None;
     s.hidden_link.hide = HideResolve::Idle;
+    s.hidden_link.prompt_return = None;
     refuse_pending(s);
 }
 
@@ -150,8 +122,9 @@ pub(crate) fn signed_out(s: &mut State) {
     let user = s.hidden.user_id;
     s.hidden = HiddenScreen::new(user);
     s.hidden_link.pending.clear();
-    s.hidden_link.load = Load::Idle;
+    s.hidden_link.load = HiddenLoadState::Idle;
     s.hidden_link.hide = HideResolve::Idle;
+    s.hidden_link.prompt_return = None;
 }
 
 /// A machine left `Pending` by a dead engine gets its refused reply; the
@@ -168,19 +141,27 @@ pub(crate) fn refuse_pending(s: &mut State) {
 }
 
 /// Run gate effects: a prompt opens the section on a loading body (the
-/// dialog draws over it, official aborts navigation until it answers);
-/// entry reloads the overview unless the press came from inside Hidden with
-/// its body already loaded.
+/// dialog draws over it) after capturing where the user was, so cancelling
+/// the prompt returns there with that body (official aborts the navigation,
+/// `helpers.ts:44-55` at `82415edd`); entry reloads the overview unless the
+/// press came from inside Hidden with its body already loaded.
 fn apply_gate_effects(s: &mut State, effects: Vec<HiddenGateEffect>, reload: bool) -> bool {
     let mut changed = false;
     for effect in effects {
         match effect {
             HiddenGateEffect::RequestReauth { .. } => {
+                if s.hidden_link.prompt_return.is_none() {
+                    s.hidden_link.prompt_return = Some(PromptReturn {
+                        section: s.section,
+                        body: s.hidden.body.clone(),
+                    });
+                }
                 s.section = Section::Hidden;
                 s.hidden.set_body(HiddenBody::Loading);
                 changed = true;
             }
             HiddenGateEffect::EnterHidden => {
+                s.hidden_link.prompt_return = None;
                 s.section = Section::Hidden;
                 changed = true;
                 if reload || matches!(s.hidden.body, HiddenBody::Loading | HiddenBody::Failed { .. }) {
@@ -190,6 +171,23 @@ fn apply_gate_effects(s: &mut State, effects: Vec<HiddenGateEffect>, reload: boo
         }
     }
     changed
+}
+
+/// A prompt that ended without entry (cancel, close, Escape, or navigation
+/// away — all reach `Locked`) returns the user to the captured section and
+/// body; a prompt the user already navigated away from keeps their section.
+fn settle_prompt(s: &mut State) -> bool {
+    if s.hidden_link.prompt_return.is_none() || !matches!(s.hidden.gate, HiddenGateState::Locked { .. }) {
+        return false;
+    }
+    let returned = s.hidden_link.prompt_return.take();
+    if let Some(PromptReturn { section, body }) = returned {
+        if s.section == Section::Hidden {
+            s.section = section;
+        }
+        s.hidden.set_body(body);
+    }
+    true
 }
 
 /// The sidebar's Hidden entry (`AlbumsNavigation.tsx:165` at `82415edd`):
@@ -223,7 +221,7 @@ pub(crate) fn on_password_verified(s: &mut State, attempt: u64, ok: bool) -> boo
 
 /// Send one page/details query; `false` when no engine owns it or the send
 /// was refused (the caller fails that page/resolution now).
-fn send_query(s: &mut State, kind: PendingKind, query: Query) -> bool {
+pub(crate) fn send_query(s: &mut State, kind: PendingKind, query: Query) -> bool {
     let (Some(engine), Some(owner)) = (s.engine().cloned(), s.hidden_link.owner) else {
         return false;
     };
@@ -242,267 +240,10 @@ fn send_query(s: &mut State, kind: PendingKind, query: Query) -> bool {
     true
 }
 
-/// Begin (or restart) the overview load: hidden-items files page one and
-/// the hidden-albums list page one, in parallel.
-fn start_overview(s: &mut State) {
-    s.hidden.set_body(HiddenBody::Loading);
-    s.hidden_link.load = Load::Overview {
-        files: Vec::new(),
-        albums: Vec::new(),
-        albums_done: false,
-        files_done: false,
-    };
-    let albums_sent = send_query(
-        s,
-        PendingKind::Albums { offset: 0 },
-        Query::Albums {
-            section: AlbumSection::Hidden,
-            limit: HIDDEN_PAGE,
-            offset: 0,
-        },
-    );
-    let files_sent = send_query(
-        s,
-        PendingKind::HiddenFiles { offset: 0 },
-        Query::Hidden {
-            limit: HIDDEN_PAGE,
-            offset: 0,
-        },
-    );
-    if !albums_sent || !files_sent {
-        fail_load(s);
-    }
-}
-
-/// Begin one hidden album's file list (`album-files.ts:41-50` at `82415edd`).
-fn start_album(s: &mut State, album: HiddenAlbum) {
-    s.hidden.set_body(HiddenBody::Loading);
-    s.hidden_link.load = Load::Album {
-        files: Vec::new(),
-        album: album.clone(),
-    };
-    let collection = album.id;
-    if !send_query(
-        s,
-        PendingKind::AlbumFiles { album, offset: 0 },
-        Query::AlbumFiles {
-            collection,
-            limit: HIDDEN_PAGE,
-            offset: 0,
-        },
-    ) {
-        fail_load(s);
-    }
-}
-
-/// The load produced no body: the section's retryable failure line.
-fn fail_load(s: &mut State) {
-    s.hidden_link.load = Load::Idle;
-    s.hidden.set_body(HiddenBody::Failed { message: LOAD_FAILED });
-}
-
-/// Set the overview body once both pages are in. Overview items are the
-/// default-hidden album's members (official `hiddenItems`
-/// pseudo-collection), so each carries that album's id as the membership an
-/// Unhide moves; a legacy own-hidden file (no default membership) resolves
-/// to the same id and its unhide fails retryably in the engine rather than
-/// guessing a source album the replica answer does not name.
-fn finish_overview(s: &mut State, files: Vec<ente_store::File>, albums: &[AlbumSummary]) {
-    let collection_id = s.hidden_link.default_hidden.unwrap_or(0);
-    let items: Vec<HiddenItem> = files
-        .into_iter()
-        .map(|file| HiddenItem { file, collection_id })
-        .collect();
-    let total = items.len() as u64;
-    s.hidden.set_body(HiddenBody::Overview {
-        items,
-        total,
-        albums: hidden_albums(albums),
-    });
-}
-
-/// One owned query answer; `None` for another consumer's (caller falls through).
-pub(crate) fn on_query_answer(
-    s: &mut State,
-    owner: QueryOwner,
-    ticket: QueryTicket,
-    _query: Query,
-    result: Result<QueryAnswer, QueryFailure>,
-) -> Option<bool> {
-    if s.hidden_link.owner != Some(owner) {
-        return None;
-    }
-    let Some(at) = s.hidden_link.pending.iter().position(|(t, _)| *t == ticket) else {
-        return Some(false);
-    };
-    let kind = s.hidden_link.pending.remove(at).1;
-    let changed = match kind {
-        PendingKind::Albums { offset } => on_albums_page(s, offset, result),
-        PendingKind::HiddenFiles { offset } => on_hidden_page(s, offset, result),
-        PendingKind::AlbumFiles { album, offset } => on_album_page(s, album, offset, result),
-        PendingKind::FileDetails { file } => on_details(s, file, result),
-    };
-    Some(changed)
-}
-
-fn on_albums_page(s: &mut State, offset: usize, result: Result<QueryAnswer, QueryFailure>) -> bool {
-    let Ok(QueryAnswer::Albums(list)) = result else {
-        fail_load(s);
-        return true;
-    };
-    for summary in &list.albums {
-        if summary.kind == CollectionKind::Hidden {
-            s.hidden_link.default_hidden = Some(summary.id);
-        }
-    }
-    let load = std::mem::replace(&mut s.hidden_link.load, Load::Idle);
-    let Load::Overview {
-        files,
-        mut albums,
-        files_done,
-        ..
-    } = load
-    else {
-        return false;
-    };
-    debug_assert_eq!(albums.len(), offset);
-    albums.extend(list.albums);
-    match list.next_offset {
-        Some(next) => {
-            s.hidden_link.load = Load::Overview {
-                files,
-                albums,
-                albums_done: false,
-                files_done,
-            };
-            if !send_query(
-                s,
-                PendingKind::Albums { offset: next },
-                Query::Albums {
-                    section: AlbumSection::Hidden,
-                    limit: HIDDEN_PAGE,
-                    offset: next,
-                },
-            ) {
-                fail_load(s);
-            }
-            true
-        }
-        None => {
-            if files_done {
-                finish_overview(s, files, &albums);
-                true
-            } else {
-                s.hidden_link.load = Load::Overview {
-                    files,
-                    albums,
-                    albums_done: true,
-                    files_done,
-                };
-                true
-            }
-        }
-    }
-}
-
-fn on_hidden_page(s: &mut State, offset: usize, result: Result<QueryAnswer, QueryFailure>) -> bool {
-    let Ok(QueryAnswer::Files(page)) = result else {
-        fail_load(s);
-        return true;
-    };
-    let load = std::mem::replace(&mut s.hidden_link.load, Load::Idle);
-    let Load::Overview {
-        mut files,
-        albums,
-        albums_done,
-        ..
-    } = load
-    else {
-        return false;
-    };
-    debug_assert_eq!(files.len(), offset);
-    let page_len = page.len();
-    files.extend(page);
-    if page_len >= HIDDEN_PAGE {
-        let next = offset + page_len;
-        s.hidden_link.load = Load::Overview {
-            files,
-            albums,
-            albums_done,
-            files_done: false,
-        };
-        if !send_query(
-            s,
-            PendingKind::HiddenFiles { offset: next },
-            Query::Hidden {
-                limit: HIDDEN_PAGE,
-                offset: next,
-            },
-        ) {
-            fail_load(s);
-        }
-        return true;
-    }
-    if albums_done {
-        finish_overview(s, files, &albums);
-    } else {
-        s.hidden_link.load = Load::Overview {
-            files,
-            albums,
-            albums_done,
-            files_done: true,
-        };
-    }
-    true
-}
-
-fn on_album_page(s: &mut State, album: HiddenAlbum, offset: usize, result: Result<QueryAnswer, QueryFailure>) -> bool {
-    let Ok(QueryAnswer::Files(page)) = result else {
-        fail_load(s);
-        return true;
-    };
-    let load = std::mem::replace(&mut s.hidden_link.load, Load::Idle);
-    let Load::Album { mut files, .. } = load else {
-        return false;
-    };
-    debug_assert_eq!(files.len(), offset);
-    let page_len = page.len();
-    files.extend(page);
-    if page_len >= HIDDEN_PAGE {
-        let next = offset + page_len;
-        s.hidden_link.load = Load::Album {
-            album: album.clone(),
-            files,
-        };
-        let collection = album.id;
-        if !send_query(
-            s,
-            PendingKind::AlbumFiles { album, offset: next },
-            Query::AlbumFiles {
-                collection,
-                limit: HIDDEN_PAGE,
-                offset: next,
-            },
-        ) {
-            fail_load(s);
-        }
-        return true;
-    }
-    let items: Vec<HiddenItem> = files
-        .into_iter()
-        .map(|file| HiddenItem {
-            file,
-            collection_id: album.id,
-        })
-        .collect();
-    s.hidden.set_body(HiddenBody::Album { album, items });
-    true
-}
-
 /// One hide-resolution answer: the file joins the resolved set under its
 /// first non-hidden album (the membership the gallery viewed it through);
 /// an unreadable or album-less file is skipped, never guessed.
-fn on_details(
+pub(crate) fn on_details(
     s: &mut State,
     file: ente_feature_gallery::selection::SelectionFile,
     result: Result<QueryAnswer, QueryFailure>,
@@ -545,6 +286,16 @@ pub(crate) fn hide_requested(s: &mut State, files: Vec<ente_feature_gallery::sel
 fn ops_event(s: &mut State, event: HiddenOpsEvent) -> bool {
     let effects = s.hidden.update_ops(event);
     submit_effects(s, &effects)
+}
+
+/// Retry the parked ops failure (gallery failure dialog, `trash_dialog`).
+pub(crate) fn retry_failed(s: &mut State) -> bool {
+    ops_event(s, HiddenOpsEvent::RetryRequested)
+}
+
+/// Dismiss the parked ops failure (gallery failure dialog, `trash_dialog`).
+pub(crate) fn dismiss_failed(s: &mut State) -> bool {
+    ops_event(s, HiddenOpsEvent::FailureDismissed)
 }
 
 fn submit_effects(s: &mut State, effects: &[HiddenOpsEffect]) -> bool {
@@ -642,6 +393,12 @@ fn advance_hide(s: &mut State) -> bool {
         }
         None => {
             s.hidden_link.hide = HideResolve::Idle;
+            // A parked failure (e.g. a transient hide error the gallery
+            // surfaced) must not swallow a fresh Hide press: dismiss it
+            // before admitting, so Hide keeps working after one failure.
+            if matches!(s.hidden.ops, HiddenOpsState::Failed { .. }) {
+                ops_event(s, HiddenOpsEvent::FailureDismissed);
+            }
             let user = user_id(s).unwrap_or(s.hidden.user_id);
             ops_event(
                 s,
@@ -655,9 +412,13 @@ fn advance_hide(s: &mut State) -> bool {
 }
 
 /// A replica sync committed: reload the showing Hidden body from page one
-/// (hide/unhide land here, as they do for Trash/Archive).
+/// (hide/unhide land here, as they do for Trash/Archive) — but never behind
+/// the gate: while locked or prompting, no hidden content loads.
 pub(crate) fn on_sync_done(s: &mut State) -> bool {
-    if s.section != Section::Hidden || s.engine().is_none() {
+    if s.section != Section::Hidden
+        || !matches!(s.hidden.gate, HiddenGateState::Unlocked { .. })
+        || s.engine().is_none()
+    {
         return false;
     }
     match s.hidden.body.open_album() {
@@ -683,6 +444,7 @@ pub(crate) fn tick(s: &mut State) -> bool {
         let _ = s.hidden.update_gate(HiddenGateEvent::ExitRequested);
         changed = true;
     }
+    changed |= settle_prompt(s);
     // Fixture scenes stage outboxes no engine will read (their pending and
     // verifying bodies must render as staged, as on Trash/Archive).
     if s.engine().is_none() {
@@ -740,8 +502,10 @@ pub(crate) fn section_ready(s: &State) -> bool {
     if s.engine().is_none() {
         return true;
     }
-    !matches!(s.hidden_link.load, Load::Overview { .. } | Load::Album { .. })
-        && !matches!(s.hidden.body, HiddenBody::Loading)
+    !matches!(
+        s.hidden_link.load,
+        HiddenLoadState::Overview { .. } | HiddenLoadState::Album { .. }
+    ) && !matches!(s.hidden.body, HiddenBody::Loading)
         && !s
             .hidden_link
             .pending
@@ -763,3 +527,7 @@ pub(crate) fn scenes() -> Vec<crate::Scene> {
     }
     run!(hidden_scene_apply, SCENES, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
 }
+
+#[cfg(test)]
+#[path = "hidden_link_tests.rs"]
+mod tests;

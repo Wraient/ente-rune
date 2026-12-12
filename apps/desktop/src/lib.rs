@@ -27,6 +27,7 @@ mod boot;
 mod boot_tests;
 mod chrome;
 mod hidden_link;
+mod hidden_load;
 #[cfg(any(test, debug_assertions, feature = "tooling"))]
 mod mock_accounts_tests;
 #[cfg(any(test, debug_assertions, feature = "tooling"))]
@@ -681,9 +682,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(panel) = upload_panel(s, &p, dark, window) {
         root = root.child(panel);
     }
-    // The gallery ops dialog also serves Hidden-mode Move to trash (H3).
     if matches!(s.section, Section::Photos | Section::Hidden)
-        && let Some(dialog) = trash_dialog::gallery_ops_dialog(s, &p)
+        && let Some(dialog) =
+            trash_dialog::gallery_ops_dialog(s, &p).or_else(|| trash_dialog::hidden_failed_dialog(s, &p))
     {
         root = root.child(dialog);
     }

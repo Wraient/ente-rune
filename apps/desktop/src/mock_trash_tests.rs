@@ -55,6 +55,9 @@ pub struct TrashLib {
     /// default-hidden album, H3).
     collections: Vec<serde_json::Value>,
     next_collection: i64,
+    /// Move attempts still forced to fail, per file id (H3 failure-journey
+    /// fixture: file 101 fails its first two moves, then succeeds).
+    fail_moves: Vec<(i64, u32)>,
     clock: i64,
 }
 
@@ -95,6 +98,7 @@ impl TrashLib {
         Self {
             collections: vec![album42],
             next_collection: 43,
+            fail_moves: vec![(101, 2)],
             clock: 1_700_000_003_000_000,
             files,
         }
@@ -289,6 +293,18 @@ pub fn mutate(lib: &Arc<Mutex<TrashLib>>, method: &str, path: &str, payload: &st
         // `POST /collections/move-files` (`collection.ts:447`): each file's
         // membership swaps to the destination with the engine's re-wrapped key.
         ("POST", "/collections/move-files") => {
+            // Forced transient failures (fixture file 101, twice): the whole
+            // batch fails before any membership moves, as a server error would.
+            let items_probe = body["files"].as_array().cloned().unwrap_or_default();
+            for item in &items_probe {
+                let Some(id) = item["id"].as_i64() else { continue };
+                if let Some((_, left)) = lib.fail_moves.iter_mut().find(|(fid, _)| *fid == id)
+                    && *left > 0
+                {
+                    *left -= 1;
+                    return Some(("500 Internal Server Error", "{\"code\":\"INTERNAL\"}".to_string()));
+                }
+            }
             let from = body["fromCollectionID"].as_i64().unwrap_or(0);
             let to = body["toCollectionID"].as_i64().unwrap_or(0);
             let items = body["files"].as_array().cloned().unwrap_or_default();
