@@ -27,6 +27,17 @@ pub fn view<S: 'static>(
     lens_mut: fn(&mut S) -> &mut Albums,
     width: Width,
 ) -> El {
+    view_with_scroll(a, p, lens, lens_mut, width, |_| {})
+}
+
+pub fn view_with_scroll<S: 'static>(
+    a: &Albums,
+    p: &Palette,
+    lens: fn(&S) -> &Albums,
+    lens_mut: fn(&mut S) -> &mut Albums,
+    width: Width,
+    follow: impl Fn(rune::ScrollPos) + 'static,
+) -> El {
     let narrow = width != Width::Wide;
     let sort = a.sort_by();
     let open = a.menu_open();
@@ -46,7 +57,7 @@ pub fn view<S: 'static>(
                     .find(|section| section.section == Section::Mine)
                     .map_or(0, |section| section.indices.len()),
             ),
-            ready(p, lens, lens_mut, data, narrow),
+            ready(p, lens, lens_mut, data, narrow).on_scroll_offset(follow),
         ),
     };
     root = root.child(header(p, lens_mut, sort, count, is_loading, open, narrow));

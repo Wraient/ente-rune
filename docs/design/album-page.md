@@ -3,7 +3,7 @@
 Open a real album from Albums, Hidden, Archive or an album search hit. See its cover, name,
 total and photos in saved order, change album visibility, or go back to the right list.
 AP0 ships only the [transition contract](../../features/ente-feature-albums/src/page.rs).
-The overview currently drains and drops presses (`apps/desktop/src/wiring.rs:203`).
+AP3b routes overview presses through `apps/desktop/src/album_link.rs`.
 Hidden **already** opens a gated file list (`hidden_link.rs:470-474`,
 `hidden_load.rs:200-218,471-533`). Preserve its gate, membership-aware selection and
 file actions during integration. Search currently specifies a [result grid](search.md).
@@ -55,6 +55,12 @@ and thumbnail publication against replica changes and the live gate. Invalidate 
 repaint, discard stale rows and resolve again. Require a race test where a normal album
 becomes hidden during a read. Keep Hidden on its existing path until both this check and
 its file-action journey pass.
+
+The desktop scroll machine starts each window in `Mounting`, then tracks the first
+visible tile. Crossing the bottom advances to the first visible index. Crossing the
+top prepends up to half a window and restores the old first tile by its virtual row.
+Sync resets tracking and restores the local scroll offset clamped by Rune. Explicit
+Previous and Next actions also work when a short read has no scroll range.
 
 ## Slices
 

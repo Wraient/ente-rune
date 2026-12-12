@@ -6,6 +6,7 @@
 
 use super::*;
 
+mod album_link_tests;
 mod passkey;
 mod recovery;
 mod totp;

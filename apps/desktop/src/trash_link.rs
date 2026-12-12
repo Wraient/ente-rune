@@ -29,6 +29,10 @@ pub(crate) const ARCHIVE_PAGE: usize = ente_sync::MAX_PAGE_BYTES / (std::mem::si
 /// by this record, never by attempt alone (`docs/design/trash-archive.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MutateTarget {
+    Album {
+        collection: i64,
+        menu_attempt: u64,
+    },
     GalleryOps,
     TrashOps,
     ArchiveOps,
@@ -180,6 +184,7 @@ impl TrashLink {
 pub(crate) fn link_engines(s: &mut State, engine: &EngineHandle) {
     link_engine(s, engine);
     crate::hidden_link::link_engine(s, engine);
+    s.album.link(engine);
 }
 
 pub(crate) fn link_engine(s: &mut State, engine: &EngineHandle) {
@@ -290,7 +295,7 @@ pub(crate) fn submit_hidden(s: &mut State, request: MutateRequest) -> bool {
     submit(s, MutateTarget::HiddenOps, request)
 }
 
-fn submit(s: &mut State, target: MutateTarget, request: MutateRequest) -> bool {
+pub(crate) fn submit(s: &mut State, target: MutateTarget, request: MutateRequest) -> bool {
     let sends = link_step(
         &mut s.trash_link.state,
         &mut s.trash_link.queue,
@@ -375,6 +380,10 @@ fn route_reply(s: &mut State, reply: MutateReply) -> bool {
         return false;
     }
     match target {
+        MutateTarget::Album {
+            collection,
+            menu_attempt,
+        } => crate::album_link::reply(s, collection, menu_attempt, reply),
         MutateTarget::GalleryOps => {
             let cleared =
                 ops_reply(&mut s.gallery_ops, reply) && s.gallery.selection_event(SelectionEvent::ClearRequested);

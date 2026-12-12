@@ -13,6 +13,11 @@ impl crate::Gallery {
         self.services.link_engine(engine);
     }
 
+    /// Let a shell with multiple grids move JPEGs directly to their owner.
+    pub fn thumb_owner(&self) -> Option<ente_sync::ThumbOwner> {
+        self.services.thumb_owner()
+    }
+
     /// The linked engine, if the shell has started one.
     pub fn engine(&self) -> Option<&EngineHandle> {
         self.services.engine()

@@ -198,6 +198,13 @@ pub fn mutate(lib: &Arc<Mutex<TrashLib>>, method: &str, path: &str, payload: &st
     let body: serde_json::Value = serde_json::from_str(payload).unwrap_or(serde_json::Value::Null);
     let mut lib = lib.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     match (method, path) {
+        ("PUT", "/collections/magic-metadata") => {
+            let at = lib.bump();
+            let album = lib.collections.iter_mut().find(|album| album["id"] == body["id"])?;
+            album["magicMetadata"] = body["magicMetadata"].clone();
+            album["updationTime"] = at.into();
+            Some(("200 OK", "{}".to_string()))
+        }
         ("POST", "/files/trash") => {
             let items = body["items"].as_array().cloned().unwrap_or_default();
             for item in &items {
