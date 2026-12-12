@@ -14,12 +14,12 @@ use ente_core::{
 
 use crate::{
     Events,
-    session::{Client, PasswordVerifier},
+    session::{Client, PasswordVerifier, Vault},
 };
 
 /// One account-settings request.
 pub enum AccountRequest {
-    /// Verify locally with the key attributes saved for this session.
+    /// Verify locally, fetching missing attributes once for older sessions.
     VerifyPassword { attempt: u64, password: Zeroizing<String> },
 }
 
@@ -39,32 +39,65 @@ impl std::fmt::Debug for AccountRequest {
 /// failure (signed out, missing attributes, derivation, decrypt) answers `ok: false`:
 /// the gate stays locked and the dialog can retry. The password is never
 /// logged and no error text leaves this module.
-pub(crate) async fn handle(session: Option<Arc<Client>>, events: &Events, request: AccountRequest) {
+pub(crate) async fn handle(session: Option<Arc<Client>>, vault: &Arc<Vault>, events: &Events, request: AccountRequest) {
     let AccountRequest::VerifyPassword { attempt, password } = request;
-    let ok = verify(session, password).await;
+    let ok = verify(session, vault, password).await;
     events.push(crate::Event::PasswordVerified { attempt, ok });
 }
 
-async fn verify(session: Option<Arc<Client>>, password: Zeroizing<String>) -> bool {
+async fn verify(session: Option<Arc<Client>>, vault: &Arc<Vault>, password: Zeroizing<String>) -> bool {
     let Some(session) = session else {
         return false;
     };
     // web/apps/photos/src/components/AuthenticateUser.tsx:35-58,71-77 (82415edd)
     // uses saved attributes independently of session validity.
-    let Some(attributes) = session.verifier.get().cloned() else {
+    if let Some(attributes) = session.verifier.get().cloned() {
+        return tokio::task::spawn_blocking(move || decrypts(&password, &attributes, &session.master_key))
+            .await
+            .unwrap_or(false);
+    }
+
+    // Sessions saved before local verification have no attributes. Keep the
+    // old authenticated lookup until the first successful unlock.
+    let Ok(attributes) = fetch_verifier(&session).await else {
         return false;
     };
-    // Argon2 derivation is seconds of CPU: off the engine loop, as login does.
-    tokio::task::spawn_blocking(move || decrypts(&password, &attributes))
-        .await
-        .unwrap_or(false)
+    let vault = vault.clone();
+    tokio::task::spawn_blocking(move || {
+        if !decrypts(&password, &attributes, &session.master_key) {
+            return false;
+        }
+        if vault.cache_verifier(&session, &attributes).is_err() {
+            log::warn!("could not persist the Hidden password verifier");
+        }
+        true
+    })
+    .await
+    .unwrap_or(false)
 }
 
-/// `ok` is exactly "the stored key decrypts": derive the KEK (argon2id over
+async fn fetch_verifier(session: &Client) -> anyhow::Result<PasswordVerifier> {
+    let validity: ente_accounts::models::SessionValidityResponse = session
+        .api
+        .get("/users/session-validity/v2")
+        .send()
+        .await?
+        .error_for_code()
+        .await?
+        .json()
+        .await?;
+    validity
+        .key_attributes
+        .as_ref()
+        .map(PasswordVerifier::from)
+        .ok_or_else(|| anyhow::anyhow!("missing key attributes"))
+}
+
+/// `ok` means the decrypted key matches this session: derive the KEK (argon2id over
 /// `kekSalt` at the stored limits, login's `derive_kek`), then
 /// secretbox-decrypt `encryptedKey` — official `verifyMasterPassword`
 /// (`web/packages/accounts/services/verify-master-password.ts:36-48,80-93` at `82415edd`).
-fn decrypts(password: &str, attributes: &PasswordVerifier) -> bool {
+fn decrypts(password: &str, attributes: &PasswordVerifier, expected: &Key) -> bool {
     let Ok(kek) = derive_kek(
         password,
         &attributes.kek_salt,
@@ -86,7 +119,7 @@ fn decrypts(password: &str, attributes: &PasswordVerifier) -> bool {
         return false;
     };
     match secretbox::decrypt(&encrypted, &nonce, &kek_key) {
-        Ok(master_key) => Zeroizing::new(master_key).len() == Key::BYTES,
+        Ok(master_key) => Key::try_from_slice(&Zeroizing::new(master_key)).is_ok_and(|key| &key == expected),
         Err(_) => false,
     }
 }

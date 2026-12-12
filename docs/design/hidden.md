@@ -87,7 +87,7 @@ use the session's saved attributes offline
 derive the KEK with Argon2id over `kekSalt` at the stored limits, then
 secretbox-decrypt `encryptedKey`
 (`web/packages/accounts/services/verify-master-password.ts:36-48,80-93`).
-A legacy session without attributes resumes but needs a fresh sign-in to unlock Hidden.
+Older sessions fetch attributes from `GET /users/session-validity/v2` until the first successful online unlock. Only a password that decrypts the current session’s master key populates the cache. Later attempts work offline, including after a restart.
 The app-lock prompt remains the tracked ledger gap (no app lock
 exists yet); when it lands it answers the same event. Navigation away
 keeps the window; sign-out forgets it (`SessionEnded`).

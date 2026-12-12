@@ -515,7 +515,7 @@ fn keyring_save_is_rolled_back_when_the_old_fallback_cannot_be_removed() -> Resu
 
 #[path = "session_test_support.rs"]
 mod support;
-use crate::test_support::test_account;
+pub(crate) use support::test_account;
 use support::{AfterSet, DeleteFailingCredential, delete_failing_vault};
 
 #[test]

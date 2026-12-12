@@ -130,7 +130,11 @@ pub(crate) async fn supervise(
             None => (),
             Some(Ok(Output::Answer(answer))) => work_fence.complete(answer),
             Some(Ok(Output::Reset(client, attrs))) => {
-                work_fence.commit(|| Ok(Answer::PasswordChanged(env.vault.finish_reset(&client, &attrs))));
+                work_fence.commit(|| {
+                    Ok(Answer::PasswordChanged(
+                        env.vault.cache_verifier(&client, &attrs.as_ref().into()),
+                    ))
+                });
             }
             Some(Ok(Output::Commit(account))) => commit(&account, false),
             Some(Ok(Output::CommitForPasswordReset(account))) => commit(&account, true),

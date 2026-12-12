@@ -183,8 +183,12 @@ impl Runner {
                 }
             }
             Command::Account(request) => {
-                let session = self.scheduler.session().cloned();
-                crate::account::handle(session, &self.events, request).await;
+                // A recovery in progress must never cache the password being replaced.
+                let session = match self.flow {
+                    FlowState::PasswordReset(_) => None,
+                    FlowState::Ready(_) | FlowState::Empty => self.scheduler.session().cloned(),
+                };
+                crate::account::handle(session, &self.vault, &self.events, request).await;
             }
             Command::Viewer(command) => self.viewer_command(command),
             Command::Auth {

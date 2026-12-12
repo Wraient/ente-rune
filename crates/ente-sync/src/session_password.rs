@@ -58,17 +58,16 @@ impl Vault {
 
     // web/packages/accounts/services/password.ts:23-27 (82415edd) replaces saved
     // attributes after reset. Update only the matching credential, in place.
-    pub(crate) fn finish_reset(&self, client: &Client, attrs: &KeyAttributes) -> Result<()> {
-        let verifier = PasswordVerifier::from(attrs);
+    pub(crate) fn cache_verifier(&self, client: &Client, verifier: &PasswordVerifier) -> Result<()> {
         if client.verifier.set(verifier.clone()).is_err() {
-            bail!("unexpected password reset outside recovery");
+            bail!("session already has a password verifier");
         }
-        // Retry only local storage. The server already changed the password.
-        self.persist_reset(client, &verifier)
-            .or_else(|_| self.persist_reset(client, &verifier))
+        // Retry only local storage, never a server password change.
+        self.persist_verifier(client, verifier)
+            .or_else(|_| self.persist_verifier(client, verifier))
     }
 
-    fn persist_reset(&self, client: &Client, verifier: &PasswordVerifier) -> Result<()> {
+    fn persist_verifier(&self, client: &Client, verifier: &PasswordVerifier) -> Result<()> {
         if self.signed_out() {
             return Ok(()); // A memory-only login leaves the fence in place.
         }
@@ -88,7 +87,7 @@ impl Vault {
             saved.verifier = Some(verifier.clone());
             durable_write(&self.fallback, &Zeroizing::new(serde_json::to_vec(&saved)?))?;
         } else {
-            bail!("recovery session unavailable");
+            bail!("saved session unavailable");
         }
         Ok(())
     }
@@ -99,7 +98,7 @@ fn reset_retries_a_transient_keyring_outage_without_repeating_the_server_change(
     let dir = tempfile::tempdir()?;
     let entry = keyring::Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default()));
     let vault = Vault::with_entry(Some(entry), dir.path(), "https://test.invalid", false);
-    let account = crate::test_support::test_account(7);
+    let account = crate::session::test_account(7);
     let (client, _) = vault.save_login(&account, true)?;
     vault
         .entry
@@ -109,7 +108,7 @@ fn reset_retries_a_transient_keyring_outage_without_repeating_the_server_change(
         .downcast_ref::<keyring::mock::MockCredential>()
         .unwrap()
         .set_error(keyring::Error::PlatformFailure("outage".into()));
-    vault.finish_reset(&client, &account.key_attributes)?;
+    vault.cache_verifier(&client, &(&account.key_attributes).into())?;
     assert!(vault.load()?.unwrap().verifier.get().is_some());
     Ok(())
 }

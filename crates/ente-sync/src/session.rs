@@ -780,6 +780,8 @@ pub(crate) fn fixture_session_json(origin: &str, user_id: i64) -> Result<String>
 
 #[cfg(test)]
 pub(crate) use crate::test_support::test_vault_with_session;
+#[cfg(test)]
+pub(crate) use tests::test_account;
 
 #[cfg(test)]
 #[path = "session_tests.rs"]
