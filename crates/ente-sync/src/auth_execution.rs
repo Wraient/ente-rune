@@ -5,7 +5,6 @@ use crate::{
     session::Client,
 };
 use ente_accounts::{KeyAttributes, login::LoginFlow};
-use ente_core::{b64, crypto::SecretVec};
 use std::{future::Future, pin::Pin, sync::Arc};
 use tokio::{sync::Mutex, time::Instant};
 use zeroize::Zeroizing;
@@ -150,28 +149,10 @@ pub(crate) enum FlowState {
 }
 
 /// What a post-recovery password reset needs from the recovery sign-in. No `Debug`.
+#[derive(Clone)]
 pub(crate) struct PendingPasswordReset {
-    pub(crate) token: Zeroizing<String>,
-    pub(crate) master_key: SecretVec,
+    pub(crate) client: Arc<Client>,
     pub(crate) key_attributes: KeyAttributes,
-}
-
-impl PendingPasswordReset {
-    pub(crate) fn from_account(account: &ente_accounts::AuthenticatedAccount) -> Self {
-        Self {
-            token: Zeroizing::new(b64::encode_url_safe(&account.secrets.token)),
-            master_key: SecretVec::new(account.secrets.master_key.clone()),
-            key_attributes: account.key_attributes.clone(),
-        }
-    }
-
-    fn duplicate(&self) -> Self {
-        Self {
-            token: Zeroizing::new(self.token.to_string()),
-            master_key: SecretVec::new(self.master_key.to_vec()),
-            key_attributes: self.key_attributes.clone(),
-        }
-    }
 }
 
 impl FlowState {
@@ -180,7 +161,7 @@ impl FlowState {
         match self {
             Self::Empty => Self::Empty,
             Self::Ready(flow) => Self::Ready(Box::new(flow.snapshot())),
-            Self::PasswordReset(reset) => Self::PasswordReset(Box::new(reset.duplicate())),
+            Self::PasswordReset(reset) => Self::PasswordReset(reset.clone()),
         }
     }
 }
@@ -190,7 +171,7 @@ pub(crate) enum Answer {
     Resent,
     /// A login's session, or the post-recovery session still owing its password reset.
     SignedIn(Arc<Client>, CredentialStorage, Option<Box<PendingPasswordReset>>),
-    PasswordChanged,
+    PasswordChanged(anyhow::Result<()>),
     Outcome(AuthOutcome),
 }
 pub(crate) enum ExecutionState {

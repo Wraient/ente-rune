@@ -66,6 +66,7 @@ async fn skipped_only_page_commits_and_leaves_the_obligation() -> Result<()> {
         )?,
         thumbnails: ente_core::http::Api::new(ente_core::http::Http::new()?, ApiConfig::new(origin)),
         production: false,
+        verifier: Default::default(),
         token: ente_core::crypto::SecretString::new("test-token".into()),
     };
     let store = Arc::new(Mutex::new(replica_with_file(33)?));
@@ -147,6 +148,7 @@ async fn sync_with_empty_diffs_settles_unchanged_without_progress() -> Result<()
         )?,
         thumbnails: ente_core::http::Api::new(ente_core::http::Http::new()?, ApiConfig::new(origin)),
         production: false,
+        verifier: Default::default(),
         token: ente_core::crypto::SecretString::new("test-token".into()),
     };
     let store = Arc::new(Mutex::new(Store::memory()?));

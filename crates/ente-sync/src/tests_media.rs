@@ -125,6 +125,7 @@ async fn cached_thumbnail_uses_private_disk_without_network() -> Result<()> {
             ApiConfig::new("https://test.invalid".into()),
         ),
         production: false,
+        verifier: Default::default(),
         token: ente_core::crypto::SecretString::new("test-token".into()),
     };
     let cached = media::thumbnail(

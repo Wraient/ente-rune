@@ -16,6 +16,7 @@ fn client() -> Arc<Client> {
             ente_core::http::ApiConfig::new("https://test.invalid".into()),
         ),
         production: false,
+        verifier: Default::default(),
         token: ente_core::crypto::SecretString::new("test-token".into()),
     })
 }

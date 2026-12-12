@@ -1,93 +1,8 @@
-//! Password verification against a loopback session-validity mock (fixture
-//! only): real key attributes generated for a known password, served over
-//! HTTP. No credential leaves the test.
+//! Offline fixture with real Argon2 and secretbox, no live account.
 use super::*;
-use crate::{Event, Events, session::Client};
-use ente_accounts::auth::{KeyDerivationStrength, generate_keys_with_strength};
-use ente_core::{
-    Session,
-    crypto::{Key, SecretKey},
-    http::{Api, ApiConfig, Http},
-};
-use serde_json::json;
-use std::{
-    collections::VecDeque,
-    io::{Read, Write},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
-use zeroize::Zeroizing;
-
-struct ValidityMock {
-    origin: String,
-    hits: Arc<Mutex<Vec<String>>>,
-    stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<anyhow::Result<()>>>,
-}
-
-impl ValidityMock {
-    fn start(status: u16, body: String) -> anyhow::Result<Self> {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        listener.set_nonblocking(true)?;
-        let origin = format!("http://{}", listener.local_addr()?);
-        let hits = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let (thread_hits, thread_stop) = (hits.clone(), stop.clone());
-        let thread = std::thread::Builder::new()
-            .name("account-loopback".into())
-            .spawn(move || {
-                while !thread_stop.load(Ordering::SeqCst) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            stream.set_nonblocking(false)?;
-                            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-                            stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-                            let mut head = Vec::new();
-                            let mut byte = [0u8; 1];
-                            while !head.ends_with(b"\r\n\r\n") && head.len() <= 64 * 1024 {
-                                if stream.read(&mut byte)? == 0 {
-                                    break;
-                                }
-                                head.push(byte[0]);
-                            }
-                            let first = String::from_utf8_lossy(&head);
-                            let path = first.lines().next().unwrap_or_default().to_owned();
-                            crate::lock(&thread_hits).push(path);
-                            let response = format!(
-                                "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                body.len(),
-                                body
-                            );
-                            stream.write_all(response.as_bytes())?;
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-                Ok(())
-            })?;
-        Ok(Self {
-            origin,
-            hits,
-            stop,
-            thread: Some(thread),
-        })
-    }
-}
-
-impl Drop for ValidityMock {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
+use crate::{Event, Events, session::test_account};
+use ente_core::crypto::{Salt, argon};
+use std::{collections::VecDeque, sync::Mutex};
 
 fn test_events() -> Events {
     Events {
@@ -95,21 +10,6 @@ fn test_events() -> Events {
         waker: Arc::new(|| ()),
         drained: Arc::new(tokio::sync::Notify::new()),
     }
-}
-
-fn client(origin: &str) -> anyhow::Result<Arc<Client>> {
-    Ok(Arc::new(Client {
-        session: Session::new(
-            ApiConfig::new(origin.into()),
-            7,
-            Key::generate(),
-            Key::generate(),
-            SecretKey::try_from_slice(&[4; 32])?,
-        )?,
-        thumbnails: Api::new(Http::new()?, ApiConfig::new(origin.into())),
-        production: false,
-        token: ente_core::crypto::SecretString::new("test-token".into()),
-    }))
 }
 
 fn verified(events: &Events) -> Vec<(u64, bool)> {
@@ -130,54 +30,135 @@ fn verify(attempt: u64, password: &str) -> AccountRequest {
     }
 }
 
+fn fixture(password: &str) -> anyhow::Result<ente_accounts::AuthenticatedAccount> {
+    let mut account = test_account(7);
+    // Both limits differ from Interactive (64 MiB, 2 passes).
+    let params = argon::Params {
+        mem_limit: 1024 * 1024,
+        ops_limit: 3,
+    };
+    let salt = Salt::generate();
+    let kek = argon::derive_key(password, &salt, params)?;
+    let boxed = secretbox::encrypt(&account.secrets.master_key, &kek);
+    let attrs = &mut account.key_attributes;
+    attrs.kek_salt = b64::encode(salt.as_bytes());
+    attrs.mem_limit = params.mem_limit;
+    attrs.ops_limit = params.ops_limit;
+    attrs.encrypted_key = b64::encode(&boxed.encrypted_data);
+    attrs.key_decryption_nonce = b64::encode(boxed.nonce.as_bytes());
+
+    Ok(account)
+}
+
 #[tokio::test(flavor = "current_thread")]
-async fn right_password_verifies_and_wrong_password_does_not() -> anyhow::Result<()> {
-    let generated = generate_keys_with_strength("correct-horse-battery", KeyDerivationStrength::Interactive)
-        .map_err(anyhow::Error::from)?;
-    let body = json!({
-        "hasSetKeys": true,
-        "keyAttributes": serde_json::to_value(&generated.key_attributes)?,
-    })
-    .to_string();
-    let mock = ValidityMock::start(200, body)?;
+async fn offline_password_uses_saved_limits_at_login_and_resume() -> anyhow::Result<()> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    drop(listener);
+    let dir = tempfile::tempdir()?;
+    let vault = Arc::new(Vault::with_entry(None, dir.path(), &origin, true));
+    let account = fixture("correct-horse-battery")?;
+    let (login, _) = vault.save(&account)?;
+    let resumed = vault.load()?.expect("saved session");
     let events = test_events();
-    let request = verify(3, "correct-horse-battery");
-    assert!(
-        !format!("{request:?}").contains("correct-horse"),
-        "the password never reaches Debug output"
-    );
-    handle(Some(client(&mock.origin)?), &events, request).await;
-    assert_eq!(
-        verified(&events),
-        vec![(3, true)],
-        "the right password decrypts the stored key"
-    );
-    handle(Some(client(&mock.origin)?), &events, verify(4, "wrong-password")).await;
-    assert_eq!(
-        verified(&events),
-        vec![(4, false)],
-        "a wrong password cannot decrypt it"
-    );
-    assert_eq!(
-        crate::lock(&mock.hits).len(),
-        2,
-        "each answer fetched session-validity once"
-    );
+    for client in [login, resumed] {
+        let session = Arc::new(client);
+        let request = verify(3, "correct-horse-battery");
+        assert!(!format!("{request:?}").contains("correct-horse"));
+        handle(Some(session.clone()), &vault, &events, request).await;
+        assert_eq!(verified(&events), vec![(3, true)]);
+        handle(Some(session), &vault, &events, verify(4, "wrong-password")).await;
+        assert_eq!(verified(&events), vec![(4, false)]);
+    }
     Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn verify_fails_closed_without_a_session_or_on_a_server_error() -> anyhow::Result<()> {
-    let mock = ValidityMock::start(500, "{}".into())?;
+async fn signed_out_or_missing_attributes_stay_locked() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = Arc::new(crate::session::test_vault_with_session(
+        dir.path(),
+        "http://127.0.0.1:1",
+        7,
+    )?);
     let events = test_events();
-    handle(Some(client(&mock.origin)?), &events, verify(5, "any-password")).await;
-    assert_eq!(verified(&events), vec![(5, false)], "a server error never verifies");
-    handle(None, &events, verify(6, "any-password")).await;
-    assert_eq!(verified(&events), vec![(6, false)], "signed out never verifies");
-    assert_eq!(
-        crate::lock(&mock.hits).len(),
-        1,
-        "the signed-out answer made no request"
-    );
+    handle(vault.load()?.map(Arc::new), &vault, &events, verify(5, "any-password")).await;
+    assert_eq!(verified(&events), vec![(5, false)]);
+    for attempt in 6..1006 {
+        handle(None, &vault, &events, verify(attempt, "any-password")).await;
+        assert_eq!(verified(&events), vec![(attempt, false)]);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn recovery_replaces_the_password_for_the_live_and_saved_session() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let entry = keyring::Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default()));
+    let vault = Arc::new(Vault::with_entry(
+        Some(entry),
+        dir.path(),
+        "https://test.invalid",
+        false,
+    ));
+    let (client, _) = vault.save_login(&fixture("old-password")?, true)?;
+    let events = test_events();
+    assert!(vault.load()?.unwrap().verifier.get().is_none());
+    vault.cache_verifier(&client, &(&fixture("new-password")?.key_attributes).into())?;
+    for client in [client, vault.load()?.expect("recovered session")] {
+        let session = Arc::new(client);
+        handle(Some(session.clone()), &vault, &events, verify(2, "old-password")).await;
+        handle(Some(session), &vault, &events, verify(3, "new-password")).await;
+        assert_eq!(verified(&events), vec![(2, false), (3, true)]);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn legacy_session_caches_only_after_success_then_resumes_offline() -> anyhow::Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let dir = tempfile::tempdir()?;
+    let vault = Arc::new(crate::session::test_vault_with_session(dir.path(), &origin, 7)?);
+    let session = Arc::new(vault.load()?.expect("legacy session"));
+    let body = serde_json::json!({
+        "hasSetKeys": true,
+        "keyAttributes": fixture("correct")?.key_attributes,
+    })
+    .to_string();
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().await?;
+            let mut reader = BufReader::new(stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                anyhow::ensure!(reader.read_line(&mut headers).await? != 0);
+            }
+            assert!(headers.starts_with("GET /users/session-validity/v2 HTTP/1.1\r\n"));
+            assert!(
+                headers
+                    .lines()
+                    .any(|h| h.eq_ignore_ascii_case("x-auth-token: test-token"))
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            reader.get_mut().write_all(response.as_bytes()).await?;
+        }
+        anyhow::Ok(())
+    });
+    let events = test_events();
+    handle(Some(session.clone()), &vault, &events, verify(1, "wrong")).await;
+    assert_eq!(verified(&events), vec![(1, false)]);
+    assert!(vault.load()?.unwrap().verifier.get().is_none());
+    handle(Some(session.clone()), &vault, &events, verify(2, "correct")).await;
+    assert_eq!(verified(&events), vec![(2, true)]);
+    tokio::time::timeout(std::time::Duration::from_secs(5), server).await???;
+    handle(Some(session), &vault, &events, verify(3, "correct")).await;
+    handle(vault.load()?.map(Arc::new), &vault, &events, verify(4, "correct")).await;
+    assert_eq!(verified(&events), vec![(3, true), (4, true)]);
     Ok(())
 }

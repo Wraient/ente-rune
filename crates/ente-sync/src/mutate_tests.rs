@@ -355,6 +355,7 @@ pub(super) fn runner_with(dir: &std::path::Path, origin: &str, world: &World, st
         )?,
         thumbnails: Api::new(Http::new()?, ApiConfig::new(origin.into())),
         production: false,
+        verifier: Default::default(),
         token: ente_core::crypto::SecretString::new("test-token".into()),
     });
     runner.scheduler = Scheduler::new(Some(client));

@@ -38,6 +38,10 @@ impl From<AccountsError> for AuthFailureKind {
 pub(crate) enum Output {
     Answer(Answer),
     Commit(Box<AuthenticatedAccount>),
+    Reset(
+        std::sync::Arc<crate::session::Client>,
+        Box<ente_accounts::KeyAttributes>,
+    ),
     /// Account recovery signs in and then owes the password reset
     /// (`web/packages/accounts/pages/recover.tsx:60-78` at ente `82415ed`).
     CommitForPasswordReset(Box<AuthenticatedAccount>),
@@ -202,19 +206,19 @@ async fn change_password(client: &AccountsClient, session: FlowState, password: 
     let FlowState::PasswordReset(pending) = session else {
         return Err(AuthFailureKind::Other);
     };
-    let session_client = client.with_auth_token(pending.token.to_string());
+    let session_client = client.with_auth_token(pending.client.token.to_string());
     match ente_accounts::lifecycle::change_password(
         &session_client,
         ChangePasswordParams {
             password,
-            master_key: pending.master_key,
+            master_key: ente_core::crypto::SecretVec::new(pending.client.master_key.as_bytes().to_vec()),
             key_attributes: pending.key_attributes,
             log_out_other_devices: false,
         },
     )
     .await
     {
-        Ok(_) => Ok(Output::Answer(Answer::PasswordChanged)),
+        Ok(attrs) => Ok(Output::Reset(pending.client, Box::new(attrs))),
         // Official `change-password.tsx:52-59`: insufficient memory shows the dedicated
         // `password_generation_failed` copy; every other failure shows `generic_error` over
         // the same form, so it stays retryable instead of ending the session.

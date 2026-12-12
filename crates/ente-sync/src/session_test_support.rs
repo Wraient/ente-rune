@@ -74,7 +74,7 @@ impl keyring::credential::CredentialApi for WriteFailingCredential {
     }
 }
 
-pub(super) fn test_account(user_id: i64) -> ente_accounts::AuthenticatedAccount {
+pub(crate) fn test_account(user_id: i64) -> ente_accounts::AuthenticatedAccount {
     ente_accounts::AuthenticatedAccount {
         user_id,
         key_attributes: ente_accounts::KeyAttributes {
