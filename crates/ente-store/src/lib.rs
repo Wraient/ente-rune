@@ -125,6 +125,19 @@ impl Store {
     fn from_connection(connection: Connection) -> Result<Self> {
         connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")?;
         connection.create_collation(file_name_order::FILE_NAME_COLLATION, file_name_order::compare)?;
+        // Unicode case folding for search: SQLite `lower()` folds ASCII only, so a
+        // non-ASCII capital ("École", "Пляж") could never match its lowercase query.
+        // The search query side already folds with Rust `to_lowercase`; this
+        // deterministic twin folds the stored side identically, per row, in Rust.
+        connection.create_scalar_function(
+            "ente_fold",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| -> Result<Option<String>> {
+                let text: Option<String> = ctx.get(0)?;
+                Ok(text.map(|text| text.to_lowercase()))
+            },
+        )?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
             0..=6 => {

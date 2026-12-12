@@ -54,6 +54,55 @@ fn fixture_search_text_matches_at_start_or_boundary_over_title_and_caption() -> 
 }
 
 #[test]
+fn fixture_search_text_folds_unicode_case_and_whitespace() -> Result<()> {
+    let mut db = Store::memory()?;
+    db.apply_collections(
+        &[
+            (1, Some(collection(1, "Trip", "album", "visible"))),
+            (2, Some(collection(2, "Événements", "album", "visible"))),
+        ],
+        &[],
+        1,
+    )?;
+    db.apply_files(
+        1,
+        &[
+            titled(60, "École maternelle", 300),
+            titled(61, "Über dem Berg", 200),
+            titled(62, "Пляж у моря", 100),
+            titled(63, "Photo\u{a0}sunset", 50),
+        ],
+        &[],
+        2,
+    )?;
+    db.apply_files(2, &[titled(64, "fete", 400)], &[], 3)?;
+    db.set_captions(&[(62, Some("Закат на Пляже".into()))], None, false)?;
+    // Both query cases fold Unicode-side against the stored capitals: an exact-case
+    // query must match its own stored text, not just ASCII-folded words.
+    assert_eq!(text_ids(&db, "école")?, [60]);
+    assert_eq!(text_ids(&db, "École")?, [60]);
+    assert_eq!(text_ids(&db, "ÉCOLE")?, [60]);
+    assert_eq!(text_ids(&db, "über")?, [61]);
+    assert_eq!(text_ids(&db, "Über")?, [61]);
+    assert_eq!(text_ids(&db, "пляж")?, [62]);
+    assert_eq!(text_ids(&db, "ПЛЯЖ")?, [62]);
+    assert_eq!(text_ids(&db, "закат")?, [62], "caption folding");
+    assert_eq!(text_ids(&db, "пляже")?, [62], "a folded word after a space boundary");
+    assert!(text_ids(&db, "cole")?.is_empty(), "mid-word still does not match");
+    assert_eq!(text_ids(&db, "sunset")?, [63], "NBSP is a JS \\s boundary");
+    let found = db.search_suggestions("événements", &[])?;
+    assert!(
+        found
+            .suggestions
+            .iter()
+            .any(|s| matches!(&s.matches, SearchMatch::Album { id: 2, .. })),
+        "album names fold the same way: {:?}",
+        found.suggestions
+    );
+    Ok(())
+}
+
+#[test]
 fn fixture_search_suggestions_drop_empty_rows_and_keep_official_order() -> Result<()> {
     let mut db = Store::memory()?;
     db.apply_collections(&[(1, Some(collection(1, "Video edits", "album", "visible")))], &[], 1)?;

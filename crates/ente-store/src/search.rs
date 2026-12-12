@@ -130,7 +130,12 @@ const SEARCHABLE_FILE: &str = "f.visibility<>'hidden'
 /// Official's boundary class `[\s.,!?"'_-]` (`worker.ts:66-79`): a match may start at
 /// the beginning of the text or right after one of these characters.
 const BOUNDARY_CHARS: &[char] = &[
-    ' ', '\t', '\n', '\u{b}', '\u{c}', '\r', '.', ',', '!', '?', '"', '\'', '_', '-',
+    ' ', '\t', '\n', '\u{b}', '\u{c}', '\r',
+    // The rest of JS `\s`: NBSP, ogham and en/em spaces, line/paragraph separators,
+    // narrow NBSP, medium mathematical space, ideographic space and the BOM.
+    '\u{a0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}', '\u{2006}',
+    '\u{2007}', '\u{2008}', '\u{2009}', '\u{200a}', '\u{2028}', '\u{2029}', '\u{202f}', '\u{205f}', '\u{3000}',
+    '\u{feff}', '.', ',', '!', '?', '"', '\'', '_', '-',
 ];
 
 /// Whether `needle` (already lowercased) occurs in `haystack` (already lowercased) at
@@ -172,13 +177,14 @@ fn escape_like(text: &str) -> String {
 }
 
 /// SQL fragment (plus its pattern parameters, appended in order) for "`column` contains
-/// the escaped query at a start or boundary". SQLite `lower()` folds ASCII only, so
-/// non-ASCII case folding is a recorded limitation of the SQL matcher.
+/// the escaped query at a start or boundary". `ente_fold` folds both sides with Rust's
+/// Unicode `to_lowercase` (registered in `Store::from_connection`), matching official's
+/// case-insensitive regex (`worker.ts:66-79`); SQLite `lower()` would fold ASCII only.
 fn boundary_sql(column: &str, escaped: &str, patterns: &mut Vec<Value>) -> String {
-    let mut clauses = vec![format!("lower({column}) LIKE ? ESCAPE '\\'")];
+    let mut clauses = vec![format!("ente_fold({column}) LIKE ? ESCAPE '\\'")];
     patterns.push(Value::Text(format!("{escaped}%")));
     for c in BOUNDARY_CHARS {
-        clauses.push(format!("lower({column}) LIKE ? ESCAPE '\\'"));
+        clauses.push(format!("ente_fold({column}) LIKE ? ESCAPE '\\'"));
         let boundary = if *c == '_' { "\\_".to_string() } else { c.to_string() };
         patterns.push(Value::Text(format!("%{boundary}{escaped}%")));
     }
@@ -272,7 +278,7 @@ impl Store {
         }
         let gate = |column: &str, params: &mut Vec<Value>| {
             params.push(Value::Text(format!("%{escaped}%")));
-            format!("lower({column}) LIKE ? ESCAPE '\\'")
+            format!("ente_fold({column}) LIKE ? ESCAPE '\\'")
         };
         let title_gate = gate("f.title", &mut params);
         let caption_gate = gate("f.caption", &mut params);

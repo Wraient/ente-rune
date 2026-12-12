@@ -1651,6 +1651,7 @@ dependencies = [
  "ente-upload",
  "futures-util",
  "image",
+ "jiff",
  "keyring",
  "log",
  "reqwest",

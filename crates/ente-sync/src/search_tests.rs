@@ -9,10 +9,19 @@ use ente_store::{FileType, SearchDate, SearchMatch};
 use serde_json::json;
 use std::sync::Arc;
 
-/// 2024-03-15T12:00:00Z and 2024-12-25T12:00:00Z in epoch microseconds (midday UTC
-/// keeps the same local calendar date at any real-world offset).
+/// 2024-03-15T12:00:00Z in epoch microseconds. Midday on the 15th keeps the same
+/// local month at any real-world offset, so the month pins below are zone-safe.
 const MAR_2024_NOON: i64 = 1_710_504_000_000_000;
-const CHRISTMAS_2024_NOON: i64 = 1_735_128_000_000_000;
+
+/// Local noon on a calendar day in the system zone, in epoch microseconds. Day pins
+/// (like Christmas) must be built this way: no fixed UTC instant falls on the same
+/// local day at every offset from UTC−12 to UTC+14.
+fn local_noon_micros(year: i16, month: i8, day: i8) -> anyhow::Result<i64> {
+    Ok(jiff::civil::DateTime::new(year, month, day, 12, 0, 0, 0)?
+        .to_zoned_datetime(jiff::tz::TimeZone::system())?
+        .timestamp()
+        .as_microsecond())
+}
 
 fn date(year: Option<u16>, month: Option<u8>, day: Option<u8>) -> SearchDate {
     SearchDate::new(year, month, day).expect("valid test date")
@@ -190,7 +199,7 @@ fn fixture_engine_date_suggestions_match_local_dates() -> anyhow::Result<()> {
         1,
         7,
         "visible",
-        metadata("holiday.jpg", 0, CHRISTMAS_2024_NOON),
+        metadata("holiday.jpg", 0, local_noon_micros(2024, 12, 25)?),
         None,
         None,
     )?;

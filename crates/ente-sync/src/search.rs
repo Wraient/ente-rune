@@ -13,7 +13,12 @@ use std::sync::{Arc, Mutex};
 /// Official's boundary class `[\s.,!?"'_-]` (`worker.ts:66-79`): a query matches at the
 /// start of a label or right after one of these characters.
 const BOUNDARY_CHARS: &[char] = &[
-    ' ', '\t', '\n', '\u{b}', '\u{c}', '\r', '.', ',', '!', '?', '"', '\'', '_', '-',
+    ' ', '\t', '\n', '\u{b}', '\u{c}', '\r',
+    // The rest of JS `\s`: NBSP, ogham and en/em spaces, line/paragraph separators,
+    // narrow NBSP, medium mathematical space, ideographic space and the BOM.
+    '\u{a0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}', '\u{2006}',
+    '\u{2007}', '\u{2008}', '\u{2009}', '\u{200a}', '\u{2028}', '\u{2029}', '\u{202f}', '\u{205f}', '\u{3000}',
+    '\u{feff}', '.', ',', '!', '?', '"', '\'', '_', '-',
 ];
 
 /// Lowercase boundary test for the fixed English labels the parser tests (the store

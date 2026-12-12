@@ -33,6 +33,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 image = { workspace = true, features = ["jpeg", "png", "webp"] }
+jiff.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
