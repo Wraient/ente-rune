@@ -243,8 +243,7 @@ fn run_boot(s: &mut State, event: BootEvent, tx: &mut Tx) -> bool {
                 // Each consumer takes its own identity from the shared handle; answers echo it.
                 let albums_owner = handle.query_owner();
                 s.albums.link_engine(handle.clone(), albums_owner);
-                crate::trash_link::link_engine(s, &handle);
-                crate::hidden_link::link_engine(s, &handle);
+                crate::trash_link::link_engines(s, &handle);
                 s.gallery.link_engine(handle);
                 changed = true;
             }

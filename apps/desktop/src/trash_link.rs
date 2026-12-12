@@ -175,6 +175,14 @@ impl TrashLink {
 }
 
 /// Adopt the engine; machines left pending by the old one get a refused reply.
+/// Link both serializer-sharing consumers (Trash/Archive here, Hidden in
+/// `hidden_link`) to one engine handle: the boot arm and the agent driver
+/// each link once through here.
+pub(crate) fn link_engines(s: &mut State, engine: &EngineHandle) {
+    link_engine(s, engine);
+    crate::hidden_link::link_engine(s, engine);
+}
+
 pub(crate) fn link_engine(s: &mut State, engine: &EngineHandle) {
     s.trash_link.owner = Some(engine.query_owner());
     s.trash_link.generation = engine.worker_generation();
