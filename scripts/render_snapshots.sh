@@ -23,6 +23,9 @@ for theme in dark light; do
   snap "albums-empty-$theme" --scene albums-empty --theme "$theme"
   snap "albums-loading-$theme" --scene albums-loading --theme "$theme"
   snap "albums-failed-$theme" --scene albums-failed --theme "$theme"
+  for menu in album-menu album-menu-busy album-menu-failed; do
+    snap "$menu-$theme" --scene "$menu" --theme "$theme" --size 800x600
+  done
   # The sidebar's settled wide panel and narrow drawer; --at lands their first-frame /
   # entrance motion before the capture.
   snap "sidebar-open-$theme" --scene sidebar-open --theme "$theme" --at 0.6
