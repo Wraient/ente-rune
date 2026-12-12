@@ -7,6 +7,9 @@ fn header() -> Header {
     Header {
         id: 37,
         name: "Trip".into(),
+        kind: CollectionKind::Album,
+        share: Share::Owned,
+        sort_by: AlbumSort::Date,
         file_count: 3,
         section: AlbumSection::Normal,
     }
@@ -149,9 +152,70 @@ fn back_cancels_hidden_read_and_late_answers_stay_quiet() {
 fn empty_album_keeps_header_and_back() {}
 
 #[test]
-#[ignore = "AP2 menu eligibility"]
-fn hidden_owned_album_offers_unhide_without_archive() {}
+fn hidden_owned_album_offers_unhide_without_archive() {
+    let hidden = Header {
+        section: AlbumSection::Hidden,
+        ..header()
+    };
+    assert!(!hidden.allows(LibraryVisibility::Archived));
+    assert!(hidden.allows(LibraryVisibility::Visible));
+    let incoming = Header {
+        share: Share::Incoming {
+            role: ente_sync::ShareRole::Viewer,
+        },
+        ..hidden
+    };
+    assert!(incoming.allows(LibraryVisibility::Archived));
+}
+
+#[test]
+#[ignore = "AP2 overflow"]
+fn dismissed_menu_restores_header_focus() {}
 
 #[test]
 #[ignore = "AP3 navigation journey"]
 fn album_suggestion_opens_saved_order_and_back_restores_albums() {}
+
+#[test]
+fn retired_generation_cannot_populate_reopened_empty_album() {
+    let mut state = S::Closed;
+    step(&mut state, E::Open(header(), ticket(1)));
+    assert_eq!(step(&mut state, E::Retire), [Fx::Cancel(ticket(1))]);
+    let current = QueryTicket {
+        generation: 6,
+        attempt: 1,
+    };
+    let empty = || Header {
+        file_count: 0,
+        ..header()
+    };
+    step(&mut state, E::Open(empty(), current));
+    step(&mut state, E::Loaded(ticket(1), Ok(tiles())));
+    assert!(matches!(state, S::Loading { ticket: t, .. } if t == current));
+    step(&mut state, E::Loaded(current, Ok(Box::default())));
+    assert_eq!(
+        state,
+        S::Ready(Window {
+            header: empty(),
+            offset: 0,
+            tiles: Box::default()
+        })
+    );
+}
+
+#[test]
+fn retired_write_cannot_navigate_away_from_new_album() {
+    let mut state = opened();
+    step(&mut state, E::Change(LibraryVisibility::Hidden, 71));
+    assert!(matches!(state, S::Changing { .. }));
+    assert!(step(&mut state, E::Retire).is_empty());
+    step(&mut state, E::Open(Header { id: 99, ..header() }, ticket(2)));
+    assert!(step(&mut state, E::Changed(71, Ok(()))).is_empty());
+    assert!(matches!(
+        state,
+        S::Loading {
+            header: Header { id: 99, .. },
+            ..
+        }
+    ));
+}

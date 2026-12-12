@@ -1,14 +1,19 @@
 //! Open collection contract. See docs/design/album-page.md.
-//! Official 82415edd, web/apps/photos/src/components/gallery/sections/albums/
-//! album-files.ts:95-147 (section summary and ordered membership).
+//! Official 82415edd, web/apps/photos/src/components/gallery/sections/albums/album-files.ts:95-147.
 
-use ente_sync::{AlbumSection, LibraryVisibility, MutateFailure, MutateRequest, Query, QueryFailure, QueryTicket};
+use ente_sync::{
+    AlbumSection, AlbumSort, CollectionKind, LibraryVisibility, MutateFailure, MutateRequest, Query, QueryFailure,
+    QueryTicket, Share,
+};
 
 /// Project a fresh summary from the requested section. Hidden requires a live gate.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Header {
     pub id: i64,
     pub section: AlbumSection,
+    pub kind: CollectionKind,
+    pub share: Share,
+    pub sort_by: AlbumSort,
     pub name: String,
     pub file_count: u64,
 }
@@ -93,8 +98,25 @@ fn load(header: Header, offset: usize, ticket: QueryTicket) -> (AlbumPageState, 
     )
 }
 
-/// Official 82415edd, web/apps/photos/src/components/collections/CollectionHeader.tsx:
-/// 427-441,486-503,558-582,660-697. The menu further restricts targets by album kind and role.
+/// Official 82415edd, web/apps/photos/src/components/collections/CollectionHeader.tsx:523-704.
+/// Shared-in albums get their own menu, including archive even in Hidden.
+impl Header {
+    pub fn allows(&self, target: LibraryVisibility) -> bool {
+        let incoming = matches!(self.share, Share::Incoming { .. });
+        if !incoming && !matches!(self.kind, CollectionKind::Album | CollectionKind::Folder) {
+            return false;
+        }
+        match self.section {
+            AlbumSection::Normal => matches!(target, LibraryVisibility::Archived | LibraryVisibility::Hidden),
+            AlbumSection::Archived => matches!(target, LibraryVisibility::Visible | LibraryVisibility::Hidden),
+            AlbumSection::Hidden => {
+                target == LibraryVisibility::Visible || (incoming && target == LibraryVisibility::Archived)
+            }
+        }
+    }
+}
+
+/// Official 82415edd, web/apps/photos/src/components/collections/CollectionHeader.tsx:427-441,486-503.
 #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub fn step(state: &mut AlbumPageState, event: AlbumPageEvent) -> Vec<AlbumPageEffect> {
     use AlbumPageEffect as Fx;
@@ -111,7 +133,11 @@ pub fn step(state: &mut AlbumPageState, event: AlbumPageEvent) -> Vec<AlbumPageE
         }
         (S::Loading { header, offset, ticket }, E::Loaded(answer, result)) if ticket == answer => {
             let next = match result {
-                Ok(tiles) if tiles.len() <= LIMIT && (offset == 0 || !tiles.is_empty()) => {
+                Ok(tiles)
+                    if tiles.len() <= LIMIT
+                        && (header.file_count == 0) == tiles.is_empty()
+                        && tiles.len() as u64 <= header.file_count.saturating_sub(offset as u64) =>
+                {
                     S::Ready(Window { header, offset, tiles })
                 }
                 Ok(_) => S::Failed {
@@ -123,18 +149,7 @@ pub fn step(state: &mut AlbumPageState, event: AlbumPageEvent) -> Vec<AlbumPageE
             };
             (next, vec![])
         }
-        (S::Ready(window), E::Change(target, attempt))
-            if matches!(
-                (window.header.section, target),
-                (
-                    AlbumSection::Normal,
-                    LibraryVisibility::Archived | LibraryVisibility::Hidden
-                ) | (
-                    AlbumSection::Archived,
-                    LibraryVisibility::Visible | LibraryVisibility::Hidden
-                ) | (AlbumSection::Hidden, LibraryVisibility::Visible)
-            ) =>
-        {
+        (S::Ready(window), E::Change(target, attempt)) if window.header.allows(target) => {
             let request = MutateRequest::SetCollectionVisibility {
                 attempt,
                 collection: window.header.id,
