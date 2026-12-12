@@ -6,8 +6,9 @@
 
 use ente_store::File as StoreFile;
 use ente_sync::MAX_SEARCH_TEXT_BYTES;
-use ente_sync::{SearchMatch, SearchResults};
-use rune::{Key, KeyEvent, Pixels};
+use ente_sync::{SearchMatch, SearchResults, SearchSuggestion};
+use ente_ui::tokens::Palette;
+use rune::{App, AppSpec, Env, Key, KeyEvent, Pixels};
 
 use crate::fixture;
 use crate::machine::{DialogPhase, Results, ResultsPhase, SearchEffect, SearchEvent, SearchState};
@@ -328,6 +329,102 @@ fn visible_thumbs_survive_the_byte_cap() {
     assert!(
         screen.thumb_bytes() > ente_media::ACTIVE_BYTES,
         "the visible set scales the cap"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard reveal: the highlighted suggestion stays inside the 320 pt list, driven through
+// the real view in a headless Rune runtime.
+// ---------------------------------------------------------------------------
+
+/// Eight rows in the 320 pt menu: five fit, so rows six through eight start below the fold.
+fn eight_suggestions() -> Vec<SearchSuggestion> {
+    (0..8u64)
+        .map(|i| SearchSuggestion {
+            matches: SearchMatch::Text(format!("query-{i}")),
+            label: format!("Query {i}"),
+            count: 10 + i,
+            previews: Vec::new(),
+        })
+        .collect()
+}
+
+fn long_suggestion_screen() -> SearchScreen {
+    let mut screen = SearchScreen::new();
+    screen.set_state(SearchState::Composing {
+        input: "query".into(),
+        phase: DialogPhase::Ready {
+            attempt: 1,
+            suggestions: eight_suggestions(),
+            selected: None,
+            truncated: false,
+        },
+        results: None,
+        next_attempt: 2,
+    });
+    screen.resized(1170.0);
+    screen
+}
+
+fn search_test_view(s: &SearchScreen, cx: &mut rune::Cx<SearchScreen>) -> rune::El {
+    let p = Palette::for_dark(cx.system_dark());
+    crate::view::search_view(s, &p, |s: &SearchScreen| s, |s: &mut SearchScreen| s)
+}
+
+fn search_runtime() -> rune::Runtime<SearchScreen> {
+    ente_ui::fonts::register();
+    let size = (1170.0, 710.0);
+    let spec = AppSpec::new(
+        "Search suggestion reveal",
+        size,
+        long_suggestion_screen,
+        search_test_view,
+    );
+    let mut rt = App::new(spec).headless_runtime(size, Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    rt.update(|_, tx| tx.focus("search-input", true));
+    rt.frame(1.0 / 60.0);
+    rt
+}
+
+fn element_rect(rt: &rune::Runtime<SearchScreen>, key: &str) -> [f32; 4] {
+    rt.elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("{key} mounted"))
+        .rect
+}
+
+fn fully_inside(row: [f32; 4], viewport: [f32; 4]) -> bool {
+    row[1] >= viewport[1] - 0.5 && row[1] + row[3] <= viewport[1] + viewport[3] + 0.5
+}
+
+#[test]
+fn keyboard_selection_scrolls_the_highlight_into_view() {
+    let mut rt = search_runtime();
+    for _ in 0..8 {
+        rt.key(KeyEvent::from(Key::Down));
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.selected(), Some(7), "eight Downs select the eighth row");
+    let list = element_rect(&rt, "search-suggestions");
+    let row = element_rect(&rt, "search-suggestion-7");
+    assert!(
+        fully_inside(row, list),
+        "row 7 {row:?} must show fully inside the list {list:?}"
+    );
+
+    // Back up to the first row: the minimal reveal returns the list to offset zero.
+    for _ in 0..7 {
+        rt.key(KeyEvent::from(Key::Up));
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.selected(), Some(0));
+    let row = element_rect(&rt, "search-suggestion-0");
+    assert!(
+        (row[1] - list[1]).abs() < 0.5,
+        "row 0 {row:?} returns to the top of the list {list:?}"
     );
 }
 

@@ -10,7 +10,7 @@ use ente_store::File as StoreFile;
 use ente_ui::tokens::space;
 use rune::{Pixels, TextEdit};
 
-use crate::machine::{MAX_SEARCH_RESULTS, Results, ResultsPhase, SearchEffect, SearchEvent, SearchState};
+use crate::machine::{DialogPhase, MAX_SEARCH_RESULTS, Results, ResultsPhase, SearchEffect, SearchEvent, SearchState};
 use crate::step::step_search;
 
 /// Grid formula shared with the gallery: 4 pt gaps, 24 pt padding, 180 pt tiles, ≥ 4 columns.
@@ -69,6 +69,18 @@ impl SearchScreen {
     pub fn state(&self) -> &SearchState {
         &self.state
     }
+    /// The highlighted suggestion while the menu shows a `Ready` list (react-select's
+    /// `focusedOption`), so the view can keep that row in view.
+    pub fn selected(&self) -> Option<usize> {
+        match &self.state {
+            SearchState::Composing {
+                phase: DialogPhase::Ready { selected, .. },
+                ..
+            } => *selected,
+            _ => None,
+        }
+    }
+
     /// The dialog's text buffer (the machine holds the capped query text).
     pub(crate) fn input_edit(&self) -> &TextEdit {
         &self.input

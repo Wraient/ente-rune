@@ -378,13 +378,20 @@ fn input_box<S: 'static>(
             let text = lens_mut(s).input_text().to_owned();
             lens_mut(s).push(SearchEvent::InputChanged { text });
         })
-        .on_input_key(move |s: &mut S, key: &KeyEvent, _tx| {
-            if let Some(event) = input_key(key, menu_open) {
-                lens_mut(s).push(event);
-                true
-            } else {
-                false
+        .on_input_key(move |s: &mut S, key: &KeyEvent, tx| {
+            let Some(event) = input_key(key, menu_open) else {
+                return false;
+            };
+            let moved = matches!(event, SearchEvent::SelectionMoved { .. });
+            lens_mut(s).push(event);
+            // The official menu is react-select: its `MenuList` scrolls the focused option
+            // into view as the arrows move it, so the highlight never leaves the 320 pt list
+            // (`SearchBar.tsx:763-868`). Rune's reveal scrolls just far enough, the same
+            // minimal move.
+            if moved && let Some(index) = lens_mut(s).selected() {
+                tx.scroll_into_view(format!("search-suggestion-{index}"));
             }
+            true
         });
     row()
         .key("search-input-box")
