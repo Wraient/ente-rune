@@ -607,7 +607,7 @@ pub(crate) fn configure_app(app: App<State>, settle: Duration) -> App<State> {
     // `open-url` forwarding); Rune delivers launch and later-launch links here
     // once `run` names the `ente` scheme and claims the single instance.
     .on_open_url(wiring::passkey_deep_link)
-    .settle_ready(settle, ready)
+    .settle_ready(settle, |s| album_page_scenes::settled(s) || ready(s))
 }
 
 pub fn run() {

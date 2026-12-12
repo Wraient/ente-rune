@@ -31,6 +31,14 @@ pub(crate) fn scenes() -> [Scene; 5] {
     ]
 }
 
+/// The overview is unmounted in these scenes, so it cannot report a measured grid.
+/// The page's synthetic textures are ready before the first layout.
+pub(crate) fn settled(s: &State) -> bool {
+    s.section == Section::Albums
+        && !matches!(s.album_page_fixture.page, AlbumPageState::Closed)
+        && s.album_page_fixture.metrics[0] > 0.0
+}
+
 pub(crate) fn view(s: &State, p: &Palette, width: Width) -> El {
     let calendar = &s.gallery.model.calendar;
     page_view::view(
@@ -175,6 +183,7 @@ mod tests {
             settle(rt);
         };
         settle(&mut rt);
+        assert!(settled(&rt.state));
         press(&mut rt, "album-page-retry");
         assert!(rt.find("album-photo-1").is_some());
         assert!(rt.find("album-photo-24").is_none());
