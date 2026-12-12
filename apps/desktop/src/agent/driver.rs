@@ -22,7 +22,7 @@ use crate::options::Options;
 use crate::{State, boot, configure_app, spec, startup};
 
 /// Frame step for `wait` budgets: 60 Hz virtual time.
-const VIRTUAL_DT: f64 = 1.0 / 60.0;
+pub(super) const VIRTUAL_DT: f64 = 1.0 / 60.0;
 /// Largest real-clock frame step: a long REPL pause must not jump timers by it all.
 const MAX_REAL_DT: f64 = 0.25;
 
@@ -43,7 +43,7 @@ const MAX_DRAG_STEPS: u64 = 120;
 /// small: periodic UI work (a blinking caret) means a long window never fills.
 /// Settlement across async arrivals comes from the tree-hash check in
 /// `wait_satisfied`, not from stretching this window.
-const IDLE_QUIET_FRAMES: u64 = 5;
+pub(super) const IDLE_QUIET_FRAMES: u64 = 5;
 
 /// A live agent session.
 pub struct Driver {
@@ -57,7 +57,7 @@ pub struct Driver {
     scale: f32,
     /// Driver frames pumped; every reply carries it.
     frame: u64,
-    quiet_streak: u64,
+    pub(super) quiet_streak: u64,
     /// Tree hash at the idle threshold; `idle` also requires it unchanged since.
     idle_tree: Option<u64>,
     seed: SeedState,
@@ -65,7 +65,7 @@ pub struct Driver {
     snap_count: u64,
     gpu: Option<GpuCache>,
     /// `--clock real`: wall-time pacing instead of the virtual clock.
-    real_clock: bool,
+    pub(super) real_clock: bool,
     /// Previous pump's wall instant (the real-clock `dt` source).
     last_pump: std::time::Instant,
 }
@@ -464,8 +464,7 @@ impl Driver {
         self.rt.pointer_move(x, y);
         self.rt.pointer_down(x, y);
         self.rt.pointer_up(x, y);
-        self.pump();
-        self.pump();
+        super::pump::pump_settled(self)?;
         Ok(serde_json::json!({"x": x, "y": y, "matched": matched}))
     }
 
@@ -541,8 +540,7 @@ impl Driver {
         let mods = parse_mods(spec.get("mods"))?;
         let key = parse_key(name)?;
         self.rt.key(KeyEvent { key, mods });
-        self.pump();
-        self.pump();
+        super::pump::pump_settled(self)?;
         Ok(serde_json::Value::Object(Default::default()))
     }
 

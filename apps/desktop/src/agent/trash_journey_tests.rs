@@ -626,3 +626,67 @@ fn hidden_hide_failure_journey() {
     wait_idle(&mut driver);
     assert_eq!(snapshot(&mut driver)["hidden"]["ops"], "Idle");
 }
+
+/// Resume-then-Trash regression (real-account sequence): session one signs in
+/// and trashes a photo; session two over the SAME profile resumes from the
+/// saved session (no sign-in commands) and opens Trash. The state read right
+/// after the tap — no pumped `wait` in between — must already show the loaded
+/// page: a tap settles the app before its reply, so the async page answer is
+/// drained by the tap's own frames, not left queued behind a `Loading` that
+/// no-pump snapshot commands (`state`/`tree`) would report forever.
+#[test]
+fn trash_loads_on_resume_right_after_tap() {
+    let mock = MockAccounts::start_with_trash_library("hunter2-agent-sentinel").unwrap();
+    let endpoint = mock.endpoint();
+
+    // Session one: sign in, trash 103, end the session with it saved.
+    let dir = tempfile::tempdir().unwrap();
+    let mut driver = session_trash_on(endpoint.clone(), &dir);
+    sign_in(&mut driver);
+    wait_idle(&mut driver);
+    assert_eq!(snapshot(&mut driver)["gallery"]["items"], 3);
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "tile-select-103" }),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "gallery-selection-trash" }),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "wait", "for": { "key": "gallery-ops-confirm-confirm" }, "timeout_ms": 60_000 }),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "gallery-ops-confirm-confirm" }),
+    );
+    wait_until(&mut driver, "move-to-trash reconcile", |s| s["gallery"]["items"] == 2);
+    wait_idle(&mut driver);
+    // Clean shutdown releases the profile lock so session two can reopen it.
+    driver.finish().unwrap();
+    drop(driver);
+
+    // Session two: same profile resumes the saved session — no sign-in.
+    let mut driver = session_trash_on(endpoint, &dir);
+    wait_idle(&mut driver);
+    let state = snapshot(&mut driver);
+    assert_eq!(state["auth"], "SignedIn", "resumed without sign-in: {state}");
+    assert_eq!(state["gallery"]["items"], 2, "103 trashed before this session: {state}");
+
+    run(&mut driver, &serde_json::json!({ "cmd": "tap", "key": "nav-toggle" }));
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "wait", "for": { "key": "sidebar-trash" }, "timeout_ms": 60_000 }),
+    );
+    run(
+        &mut driver,
+        &serde_json::json!({ "cmd": "tap", "key": "sidebar-trash" }),
+    );
+    // No `wait` here on purpose: the tap must settle the load itself.
+    let state = snapshot(&mut driver);
+    assert_eq!(state["section"], "Trash", "{state}");
+    assert_eq!(state["trash"]["state"], "Ready", "tap settled the page load: {state}");
+    assert_eq!(state["trash"]["items"], 1, "{state}");
+    assert_eq!(state["trash"]["days_left"], "in 30 days", "{state}");
+}
