@@ -48,6 +48,7 @@ pub(crate) fn view(s: &State, p: &Palette, width: Width) -> El {
         |s: &State| &s.album_page_fixture,
         |s| &mut s.album_page_fixture,
         |us| calendar.label(calendar.day(us)),
+        None,
     )
     .unwrap_or_else(|| crate::album_link::overview(s, p, width))
 }

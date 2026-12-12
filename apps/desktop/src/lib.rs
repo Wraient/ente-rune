@@ -569,6 +569,9 @@ pub fn spec() -> AppSpec<State> {
             s.fit.borrow_mut().wake = fit_wake;
             s.gallery.start(&effective);
             s.albums.start(&effective);
+            if album_link::hidden_open(s) {
+                s.album.thumbs.start(&effective);
+            }
             s.report.set_waker(&effective);
         }),
         poll: Some(app_poll),
@@ -675,8 +678,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         return with_drop_hint(root, s, dark, &p);
     }
     if s.root() == Root::Auth {
-        // The auth tree's own root carries the width; the main shell's `root` key
-        // does not exist while it shows.
+        // The auth tree measures its own root.
         let px = cx.layout_with("auth-root", |r| r[2]).unwrap_or(space::WINDOW.0);
         let ap = AuthPalette::for_dark(dark);
         return ente_feature_auth::screen::view(
@@ -777,9 +779,7 @@ fn card(s: &State, p: &Palette, width: Width) -> El {
             |s: &State| &s.archive,
             |s: &mut State| &mut s.archive,
         ),
-        Section::Hidden => {
-            ente_feature_hidden::hidden_view(&s.hidden, p, |s: &State| &s.hidden, |s: &mut State| &mut s.hidden)
-        }
+        Section::Hidden => hidden_link::view(s, p, width),
         _ => col().key("placeholder").grow(1.0).min_h(0.0).w_full().center().child(
             text(format!("{}: coming in a later slice", s.section.title()))
                 .font(type_::BODY)

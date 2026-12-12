@@ -89,7 +89,7 @@ fn summary(id: i64, kind: CollectionKind, name: &str) -> AlbumSummary {
 }
 
 /// `Query::Albums { Hidden }` rows: the default-hidden collection first, then the cards.
-fn hidden_album_rows() -> Vec<AlbumSummary> {
+pub fn hidden_album_rows() -> Vec<AlbumSummary> {
     vec![
         summary(DEFAULT_HIDDEN, CollectionKind::Hidden, "Hidden"),
         summary(ALBUM_TRAVEL, CollectionKind::Album, "Travel"),

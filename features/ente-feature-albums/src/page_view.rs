@@ -30,6 +30,9 @@ static BACK: Icon = Icon {
     body: r#"<path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20z" fill="currentColor"/>"#,
 };
 
+/// A section can supply its own pressable photo, retaining the page's virtual rows.
+pub type Photo<S> = fn(&S, i64, f32, &Palette) -> El;
+
 pub fn view<S: 'static, H: PageHost>(
     host: &H,
     p: &Palette,
@@ -37,6 +40,7 @@ pub fn view<S: 'static, H: PageHost>(
     lens: fn(&S) -> &H,
     lens_mut: fn(&mut S) -> &mut H,
     day: impl Fn(i64) -> String,
+    photo: Option<Photo<S>>,
 ) -> Option<El> {
     let (summary, body) = match host.page() {
         State::Closed => return None,
@@ -48,7 +52,7 @@ pub fn view<S: 'static, H: PageHost>(
             let body = if window.tiles.is_empty() {
                 empty(p, width)
             } else {
-                host.viewport(grid(window, host.metrics(), p, lens, lens_mut, day), p)
+                host.viewport(grid(window, host.metrics(), p, lens, lens_mut, day, photo), p)
             };
             (&window.header, body)
         }
@@ -168,6 +172,7 @@ fn grid<S: 'static, H: PageHost>(
     lens: fn(&S) -> &H,
     lens_mut: fn(&mut S) -> &mut H,
     day: impl Fn(i64) -> String,
+    photo: Option<Photo<S>>,
 ) -> El {
     let grid = Grid::new(width - crate::layout::SCROLLBAR_WIDTH);
     let rows = Rc::new(page_layout::rows(&window.tiles, window.header.sort_by, grid, day));
@@ -188,7 +193,9 @@ fn grid<S: 'static, H: PageHost>(
                 let Some(window) = current(host.page()) else {
                     return el();
                 };
-                build_row(&mounted[i], window, grid, host, &palette)
+                build_row(&mounted[i], window, grid, host, &palette, |id| {
+                    photo.map(|f| f(s, id, grid.tile, &palette))
+                })
             },
         )
         .virtual_overscan(0.35, 0.2)
@@ -227,7 +234,14 @@ fn current(state: &State) -> Option<&Window> {
 
 // 82415edd web/apps/photos/src/components/FileList.tsx:315-370,1215-1219.
 // Multi-day lanes leave a 44 pt column plus the two normal gaps between groups.
-fn build_row(r: &Row, window: &Window, grid: Grid, host: &impl PageHost, p: &Palette) -> El {
+fn build_row(
+    r: &Row,
+    window: &Window,
+    grid: Grid,
+    host: &impl PageHost,
+    p: &Palette,
+    custom: impl Fn(i64) -> Option<El>,
+) -> El {
     let mut lane = row().w_full().px(space::GRID_PADDING).gap(44.0 + 2.0 * GAP);
     match r {
         Row::Dates(dates) => {
@@ -247,6 +261,10 @@ fn build_row(r: &Row, window: &Window, grid: Grid, host: &impl PageHost, p: &Pal
             for group in groups {
                 let mut items = row().gap(GAP);
                 for tile in &window.tiles[group.clone()] {
+                    if let Some(photo) = custom(tile.id) {
+                        items = items.child(photo);
+                        continue;
+                    }
                     let mut photo = block(grid.tile, p).key(format!("album-photo-{}", tile.id));
                     if let Some(pixels) = host.tile_pixels(tile.id) {
                         photo = photo.pixels(pixels);

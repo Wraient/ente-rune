@@ -149,7 +149,7 @@ impl PageService {
         self.advance(AlbumPageEvent::Changed(attempt, result))
     }
 
-    /// The Hidden gate closed (clock expiry, lock, sign-out): a Hidden page retires without
+    /// The Hidden gate closed (lock or sign-out): a Hidden page retires without
     /// a reread; the shell also calls `retire` for sections it leaves.
     pub fn gate_locked(&mut self) -> Vec<PageServiceEffect> {
         self.access = HiddenAccess::Locked;
@@ -399,7 +399,7 @@ impl PageService {
         effects
     }
 
-    fn hidden_open(&self) -> bool {
+    pub fn hidden_open(&self) -> bool {
         if matches!(
             self.lookup,
             LookupState::Scanning {

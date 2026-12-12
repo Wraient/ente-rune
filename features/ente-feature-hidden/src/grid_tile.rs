@@ -2,11 +2,12 @@ use super::*;
 
 /// A pressable tile: press toggles selection (the checkbox mirrors `FileList.tsx:1205-1212`);
 /// video and live-photo badges follow `FileList.tsx:1246-1253`.
-pub(super) fn tile<S: 'static>(
+pub fn tile<S: 'static>(
     s: &HiddenScreen,
     p: &Palette,
     item: &HiddenItem,
     pixels: Option<&rune::Pixels>,
+    size: f32,
     lens_mut: fn(&mut S) -> &mut HiddenScreen,
 ) -> El {
     let id = item.file.id;
@@ -25,7 +26,7 @@ pub(super) fn tile<S: 'static>(
                 hidden.toggle_selection(&item);
             }
         })
-        .size(s.tile(), s.tile())
+        .size(size, size)
         .radius(radius::TILE)
         .fill(p.fill_faint);
     if let Some(pixels) = pixels {

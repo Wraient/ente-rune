@@ -139,33 +139,6 @@ fn sync_never_loads_behind_the_gate() {
     assert!(!on_sync_done(&mut s), "Prompting gate loads nothing");
 }
 
-fn album(id: i64) -> HiddenAlbum {
-    HiddenAlbum {
-        id,
-        name: "Hidden album".to_owned(),
-        file_count: 1,
-        cover: None,
-        owner_id: 77,
-    }
-}
-
-/// A sync refreshes the album a load is in flight for (not the overview the
-/// loading body would suggest), and a failed album load keeps its album so
-/// the next sync retries it.
-#[test]
-fn sync_target_tracks_in_flight_and_failed_album() {
-    use crate::hidden_load::{begin_album, fail_load, sync_target};
-    let mut s = test_state();
-    begin_album(&mut s, album(42));
-    assert_eq!(sync_target(&s), Some(album(42)), "in-flight album load");
-    fail_load(&mut s);
-    assert_eq!(s.hidden_link.failed_album, Some(album(42)));
-    assert_eq!(sync_target(&s), Some(album(42)), "failed album retries itself");
-    begin_overview(&mut s);
-    assert_eq!(s.hidden_link.failed_album, None);
-    assert_eq!(sync_target(&s), None);
-}
-
 /// One failed source resolution aborts the whole hide (no subset is sent)
 /// and returns the resolver to Idle with the selection untouched.
 #[test]

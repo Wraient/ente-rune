@@ -147,7 +147,7 @@ fn header<S: 'static>(s: &HiddenScreen, p: &Palette, lens_mut: fn(&mut S) -> &mu
 
 /// Hidden-mode selection bar: Clear, count, Unhide and Move to trash
 /// (`utils/file-actions.ts:132-141`; trash reuses the shell's file-ops path).
-fn selection_bar<S: 'static>(s: &HiddenScreen, p: &Palette, lens_mut: fn(&mut S) -> &mut HiddenScreen) -> El {
+pub fn selection_bar<S: 'static>(s: &HiddenScreen, p: &Palette, lens_mut: fn(&mut S) -> &mut HiddenScreen) -> El {
     let palette = *p;
     let busy = s.ops_busy();
     let owned = s.selection.iter().filter(|f| f.owner_id == s.user_id).count();
@@ -389,14 +389,14 @@ fn grid_row<S: GridThumbnails>(
         .gap(4.0)
         .items_start();
     for item in &s.body.items()[s.row_range(index)] {
-        lane = lane.child(tile(s, p, item, host.tile_pixels(item.file.id), lens_mut));
+        lane = lane.child(tile(s, p, item, host.tile_pixels(item.file.id), s.tile(), lens_mut));
     }
     lane
 }
 
 #[path = "grid_tile.rs"]
 mod grid_tile;
-use grid_tile::tile;
+pub use grid_tile::tile;
 
 fn skeleton_grid(s: &HiddenScreen, p: &Palette) -> El {
     let columns = s.columns();
@@ -419,7 +419,7 @@ fn skeleton_grid(s: &HiddenScreen, p: &Palette) -> El {
 
 /// The ops dialogs: Unhide's destination selector and the generic failure
 /// (`SelectedFileOptions.tsx:231-237`; `generic_error` / `Try again`, `translation.json:32-33,1134`).
-fn ops_dialog<S: 'static>(s: &HiddenScreen, p: &Palette, lens_mut: fn(&mut S) -> &mut HiddenScreen) -> Option<El> {
+pub fn ops_dialog<S: 'static>(s: &HiddenScreen, p: &Palette, lens_mut: fn(&mut S) -> &mut HiddenScreen) -> Option<El> {
     match &s.ops {
         HiddenOpsState::ChoosingDestination { selector, .. } => Some(destination_dialog(s, *selector, p, lens_mut)),
         HiddenOpsState::Failed { .. } => Some(panel(
