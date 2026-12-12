@@ -61,6 +61,10 @@ enum Sample {
     Failed,
 }
 
+fn ticket(attempt: u64) -> QueryTicket {
+    QueryTicket { generation: 1, attempt }
+}
+
 fn open(s: &mut State, sample: Sample) {
     s.section = Section::Albums;
     s.albums = Albums::fixture_mixed();
@@ -71,12 +75,10 @@ fn open(s: &mut State, sample: Sample) {
     } else {
         AlbumSort::Date
     };
-    let header = summary(count, sort_by);
-    let ticket = QueryTicket {
-        generation: 1,
-        attempt: 1,
-    };
-    page::step(&mut f.page, Event::Open(header, ticket));
+    let lookup = ticket(1);
+    let read = ticket(2);
+    page::step(&mut f.page, Event::Open(summary(count, sort_by), lookup));
+    page::step(&mut f.page, Event::Resolved(lookup, Ok(summary(count, sort_by)), read));
     // Prepare the fixed 24-image (6 MiB) sample before any view or input callback.
     if count > 0 {
         f.pixels = (1..=24).map(|id| (id, pixels(id))).collect();
@@ -87,7 +89,7 @@ fn open(s: &mut State, sample: Sample) {
         Sample::Failed => Err(QueryFailure::Store),
         Sample::Date | Sample::Filename => Ok(tiles(sort_by)),
     };
-    page::step(&mut f.page, Event::Loaded(ticket, answer));
+    page::step(&mut f.page, Event::Loaded(read, answer));
 }
 
 fn summary(count: u64, sort_by: AlbumSort) -> Header {
@@ -146,14 +148,8 @@ impl PageHost for Fixture {
         self.pixels.clear();
     }
     fn retry(&mut self) {
-        let lookup = QueryTicket {
-            generation: 1,
-            attempt: 2,
-        };
-        let read = QueryTicket {
-            generation: 1,
-            attempt: 3,
-        };
+        let lookup = ticket(3);
+        let read = ticket(4);
         page::step(&mut self.page, Event::Retry(lookup));
         page::step(
             &mut self.page,
