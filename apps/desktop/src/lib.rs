@@ -10,6 +10,7 @@
 
 #[cfg(any(debug_assertions, feature = "tooling"))]
 pub(crate) mod agent;
+mod album_menu_scenes;
 mod album_page_scenes;
 #[cfg(test)]
 mod auth_esc_tests;
@@ -208,6 +209,7 @@ pub struct State {
     pub(crate) upload_drop_over: bool,
     pub auth: LoginView,
     pub viewer: ente_feature_viewer::view::ViewerView,
+    menu_scene: Option<ente_feature_albums::page_menu::MenuState>,
     /// Trash/Archive screens + link; gallery file ops run on `gallery_ops`.
     pub trash: ente_feature_trash::view::TrashScreen,
     pub archive: ente_feature_trash::view::ArchiveScreen,
@@ -317,6 +319,7 @@ impl State {
             hidden_link: hidden_link::HiddenLink::default(),
             auth: LoginView::default(),
             viewer: ente_feature_viewer::view::ViewerView::default(),
+            menu_scene: None,
             viewer_mount: ViewerMount::Hidden,
             viewer_timer: viewer_host::ViewerTimer::Idle,
             source_timer: viewer_host::ViewerTimer::Idle,
@@ -407,8 +410,7 @@ pub(crate) fn fixture_login() -> LoginView {
 
 pub fn spec() -> AppSpec<State> {
     // `--snap <png> --scene <name>`; `--theme light|dark` picks the appearance, `--size WxH`
-    // the window; `--fixture N` swaps the account for N synthetic items (when omitted,
-    // `--scene` and headless runs use a synthetic fixture instead of the account engine).
+    // the window. Scenes and headless runs use synthetic items, counted by `--fixture N`.
     let mut scenes: Vec<Scene> = vec![
         ("shell", |s| s.section = Section::Photos),
         ("gallery", |s| s.section = Section::Photos),
@@ -545,6 +547,7 @@ pub fn spec() -> AppSpec<State> {
     scenes.extend(auth_scenes::scenes());
     scenes.extend(viewer_scenes::scenes());
     scenes.extend(upload_scenes::scenes());
+    scenes.extend(album_menu_scenes::scenes());
     AppSpec {
         scenes: Box::leak(scenes.into_boxed_slice()),
         setup: Some(|s, waker| {
@@ -742,6 +745,7 @@ fn main(s: &State, cx: &mut Cx<State>, p: &Palette) -> El {
 fn card(s: &State, p: &Palette, width: Width) -> El {
     let inset = width == Width::Wide;
     let content = match s.section {
+        Section::Albums if let Some(menu) = s.menu_scene => album_menu_scenes::view(menu, p),
         Section::Photos => {
             let overlays = Overlays {
                 scrubber: width == Width::Wide,
