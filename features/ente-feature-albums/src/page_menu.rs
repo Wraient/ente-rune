@@ -121,6 +121,7 @@ static MORE: Icon = Icon {
     body: r#"<path fill="currentColor" d="M4 12a2 2 0 1 0 4 0a2 2 0 1 0-4 0M10 12a2 2 0 1 0 4 0a2 2 0 1 0-4 0M16 12a2 2 0 1 0 4 0a2 2 0 1 0-4 0"/>"#,
 };
 
+#[derive(Clone, Copy)]
 pub enum Input {
     Open,
     Pick(Action),
