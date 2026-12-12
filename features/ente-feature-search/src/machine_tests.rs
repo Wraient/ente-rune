@@ -242,6 +242,111 @@ fn enter_accepts_only_a_highlighted_row() {
 }
 
 #[test]
+fn click_accepts_the_clicked_row_not_the_highlight() {
+    let mut s = SearchState::Composing {
+        input: "x".into(),
+        phase: DialogPhase::Ready {
+            attempt: 1,
+            suggestions: vec![suggestion(text("x"), "x", 3), suggestion(text("xy"), "xy", 2)],
+            selected: Some(0),
+            truncated: false,
+        },
+        results: None,
+        next_attempt: 2,
+    };
+    let fx = step_search(&mut s, SearchEvent::SuggestionActivated { index: 1 });
+    assert_eq!(
+        fx,
+        vec![SearchEffect::FetchResults {
+            attempt: 2,
+            query: text("xy"),
+            offset: 0,
+        }]
+    );
+    assert_eq!(
+        s,
+        SearchState::Showing {
+            results: make_results(
+                text("xy"),
+                "xy",
+                SearchResults {
+                    files: Vec::new(),
+                    total: 2,
+                    next_offset: None,
+                },
+                ResultsPhase::Loading { attempt: 2 },
+            ),
+            next_attempt: 3,
+        }
+    );
+}
+
+#[test]
+fn hover_highlights_the_hovered_row_for_arrows_and_enter() {
+    let mut s = SearchState::Composing {
+        input: "x".into(),
+        phase: DialogPhase::Ready {
+            attempt: 1,
+            suggestions: vec![suggestion(text("x"), "x", 3), suggestion(text("xy"), "xy", 2)],
+            selected: None,
+            truncated: false,
+        },
+        results: None,
+        next_attempt: 2,
+    };
+    assert!(step_search(&mut s, SearchEvent::SuggestionHovered { index: 1 }).is_empty());
+    let SearchState::Composing {
+        phase: DialogPhase::Ready { selected, .. },
+        ..
+    } = &s
+    else {
+        panic!("expected ready: {s:?}");
+    };
+    assert_eq!(*selected, Some(1), "hover moves the one shared highlight");
+    assert_eq!(
+        step_search(&mut s, SearchEvent::AcceptRequested),
+        vec![SearchEffect::FetchResults {
+            attempt: 2,
+            query: text("xy"),
+            offset: 0,
+        }],
+        "Enter accepts the hovered row, like react-select's focusedOption"
+    );
+}
+
+#[test]
+fn stale_or_out_of_range_activation_is_ignored() {
+    let ready = SearchState::Composing {
+        input: "x".into(),
+        phase: DialogPhase::Ready {
+            attempt: 1,
+            suggestions: vec![suggestion(text("x"), "x", 3)],
+            selected: Some(0),
+            truncated: false,
+        },
+        results: None,
+        next_attempt: 2,
+    };
+    let mut s = ready.clone();
+    assert!(step_search(&mut s, SearchEvent::SuggestionActivated { index: 5 }).is_empty());
+    assert_eq!(s, ready, "an out-of-range click accepts nothing");
+    assert!(step_search(&mut s, SearchEvent::SuggestionHovered { index: 5 }).is_empty());
+    assert_eq!(s, ready, "an out-of-range hover highlights nothing");
+    // The rows were replaced (typing again): the old row's index is stale.
+    let mut stale = SearchState::Composing {
+        input: "xy".into(),
+        phase: DialogPhase::Searching { attempt: 2 },
+        results: None,
+        next_attempt: 3,
+    };
+    let before = stale.clone();
+    assert!(step_search(&mut stale, SearchEvent::SuggestionActivated { index: 0 }).is_empty());
+    assert_eq!(stale, before, "a click for replaced rows accepts nothing");
+    assert!(step_search(&mut stale, SearchEvent::SuggestionHovered { index: 0 }).is_empty());
+    assert_eq!(stale, before);
+}
+
+#[test]
 fn dismiss_closes_the_dialog_and_keeps_the_body() {
     let body = make_results(text("x"), "x", page(&[7], 1, None), ResultsPhase::Ready { attempt: 1 });
     let mut s = SearchState::Composing {
@@ -411,6 +516,8 @@ fn unhandled_pairs_stay_quiet() {
             SearchEvent::InputChanged { text: "x".into() },
             SearchEvent::SelectionMoved { delta: 1 },
             SearchEvent::AcceptRequested,
+            SearchEvent::SuggestionHovered { index: 0 },
+            SearchEvent::SuggestionActivated { index: 0 },
             SearchEvent::DismissRequested,
             SearchEvent::SuggestionsAnswered {
                 attempt: 1,
@@ -443,6 +550,8 @@ fn unhandled_pairs_stay_quiet() {
         SearchEvent::InputChanged { text: "y".into() },
         SearchEvent::SelectionMoved { delta: -1 },
         SearchEvent::AcceptRequested,
+        SearchEvent::SuggestionHovered { index: 0 },
+        SearchEvent::SuggestionActivated { index: 0 },
         SearchEvent::DismissRequested,
         SearchEvent::SuggestionsAnswered {
             attempt: 1,

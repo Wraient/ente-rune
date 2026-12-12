@@ -54,7 +54,9 @@ pub enum FileType {
 pub enum SearchMatch {
     /// File name or caption, official's start-or-boundary match (`worker.ts:66-79,158-191`).
     Text(String),
-    /// An album matched by name; the result set is its own view (no album page here yet).
+    /// An album matched by name; the result set is that album's files in the uniform
+    /// search order (`creation_time DESC, id DESC`, like every search result; no album
+    /// page here yet).
     Album { id: i64, name: String },
     /// Local creation-time components (`worker.ts:449-453,491-504`).
     Date(SearchDate),
@@ -63,12 +65,13 @@ pub enum SearchMatch {
 }
 
 impl SearchMatch {
-    /// Bytes this predicate carries from the caller (album names come from the replica).
+    /// Bytes this predicate carries from the caller. `Album` counts 0: the id is the
+    /// identity and the name is replica display data, so a long album name can never
+    /// make its own search refuse at admission and retry forever.
     pub fn text_bytes(&self) -> usize {
         match self {
             Self::Text(text) => text.len(),
-            Self::Album { name, .. } => name.len(),
-            Self::Date(_) | Self::Kind(_) => 0,
+            Self::Album { .. } | Self::Date(_) | Self::Kind(_) => 0,
         }
     }
 }

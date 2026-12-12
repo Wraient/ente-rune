@@ -108,6 +108,17 @@ pub enum SearchEvent {
     SelectionMoved { delta: i8 },
     /// Enter: accept the highlighted suggestion (`SearchBar.tsx:230-266`).
     AcceptRequested,
+    /// Mouse hover over one suggestion row: highlight that row. Official rows are
+    /// hover-driven through react-select's `focusedOption`, the same state the arrow
+    /// keys move (`SearchBar.tsx:763-766` delegates to react-select's `Option`), so
+    /// hover, arrows and Enter share one highlight. An index outside the live rows
+    /// changes nothing.
+    SuggestionHovered { index: usize },
+    /// Mouse click on one suggestion row: accept that row directly, whatever the
+    /// keyboard highlight holds (react-select `onChange` on click,
+    /// `SearchBar.tsx:230-266,345`). An index outside the live rows, or a phase other
+    /// than `Ready` (the rows were replaced), changes nothing.
+    SuggestionActivated { index: usize },
     /// Escape: close the dialog; a showing result body stays (`SearchBar.tsx:325-330`).
     DismissRequested,
     /// One suggestions answer; `attempt` must be the live one.

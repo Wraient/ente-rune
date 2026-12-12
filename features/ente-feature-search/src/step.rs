@@ -2,7 +2,7 @@
 //! pairs change nothing. An answer for an attempt the state no longer holds is unhandled
 //! by construction (the live attempt is compared before any mutation).
 
-use ente_sync::{MAX_SEARCH_TEXT_BYTES, QueryFailure, SearchResults};
+use ente_sync::{MAX_SEARCH_TEXT_BYTES, QueryFailure, SearchMatch, SearchResults};
 
 use crate::machine::{
     DialogPhase, MAX_SEARCH_RESULTS, Results, ResultsPhase, SUGGEST_DELAY_MICROS, SearchEffect, SearchEvent,
@@ -38,6 +38,37 @@ fn composing(input: String, phase: DialogPhase, results: Option<Results>, next_a
 
 fn showing(results: Results, next_attempt: u64) -> SearchState {
     SearchState::Showing { results, next_attempt }
+}
+
+/// The `Showing` transition for one accepted suggestion row (Enter on the highlight, or a
+/// click on that row), or `None` when there is no row to accept or attempts are exhausted.
+fn accept_transition(
+    accepted: Option<(SearchMatch, String, u64)>,
+    next_attempt: u64,
+) -> Option<(SearchState, Vec<SearchEffect>)> {
+    let (query, label, total) = accepted?;
+    let (attempt, after) = mint(next_attempt)?;
+    let effect = SearchEffect::FetchResults {
+        attempt,
+        query: query.clone(),
+        offset: 0,
+    };
+    Some((
+        showing(
+            Results {
+                query,
+                label,
+                page: SearchResults {
+                    files: Vec::new(),
+                    total,
+                    next_offset: None,
+                },
+                phase: ResultsPhase::Loading { attempt },
+            },
+            after,
+        ),
+        vec![effect],
+    ))
 }
 
 /// Applies one result-page answer to the live `Results`, if it answers the live page.
@@ -108,6 +139,8 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
             E::InputChanged { .. }
             | E::SelectionMoved { .. }
             | E::AcceptRequested
+            | E::SuggestionHovered { .. }
+            | E::SuggestionActivated { .. }
             | E::DismissRequested
             | E::SuggestionsAnswered { .. }
             | E::ResultsAnswered { .. }
@@ -198,29 +231,44 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
                         .map(|s| (s.matches.clone(), s.label.clone(), s.count)),
                     DialogPhase::Empty | DialogPhase::Searching { .. } | DialogPhase::Failed { .. } => None,
                 };
-                if let (Some((query, label, total)), Some((attempt, after))) = (accepted, mint(next_attempt)) {
-                    let effect = SearchEffect::FetchResults {
-                        attempt,
-                        query: query.clone(),
-                        offset: 0,
-                    };
-                    *state = showing(
-                        Results {
-                            query,
-                            label,
-                            page: SearchResults {
-                                files: Vec::new(),
-                                total,
-                                next_offset: None,
-                            },
-                            phase: ResultsPhase::Loading { attempt },
-                        },
-                        after,
-                    );
-                    vec![effect]
-                } else {
-                    *state = composing(input, phase, results, next_attempt);
-                    vec![]
+                match accept_transition(accepted, next_attempt) {
+                    Some((next, effects)) => {
+                        *state = next;
+                        effects
+                    }
+                    None => {
+                        *state = composing(input, phase, results, next_attempt);
+                        vec![]
+                    }
+                }
+            }
+            E::SuggestionHovered { index } => {
+                if let DialogPhase::Ready {
+                    suggestions, selected, ..
+                } = &mut phase
+                    && index < suggestions.len()
+                {
+                    *selected = Some(index);
+                }
+                *state = composing(input, phase, results, next_attempt);
+                vec![]
+            }
+            E::SuggestionActivated { index } => {
+                let accepted = match &phase {
+                    DialogPhase::Ready { suggestions, .. } => suggestions
+                        .get(index)
+                        .map(|s| (s.matches.clone(), s.label.clone(), s.count)),
+                    DialogPhase::Empty | DialogPhase::Searching { .. } | DialogPhase::Failed { .. } => None,
+                };
+                match accept_transition(accepted, next_attempt) {
+                    Some((next, effects)) => {
+                        *state = next;
+                        effects
+                    }
+                    None => {
+                        *state = composing(input, phase, results, next_attempt);
+                        vec![]
+                    }
                 }
             }
             E::DismissRequested => {
@@ -346,6 +394,8 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
             E::InputChanged { .. }
             | E::SelectionMoved { .. }
             | E::AcceptRequested
+            | E::SuggestionHovered { .. }
+            | E::SuggestionActivated { .. }
             | E::DismissRequested
             | E::SuggestionsAnswered { .. } => {
                 *state = showing(results, next_attempt);

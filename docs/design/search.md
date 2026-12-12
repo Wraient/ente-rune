@@ -25,10 +25,10 @@ phrases, and the result sort menu.
 | Labels | File types are labelled "Image"/"Video"/"Live photo" (`services/search/index.ts:142-146`); holidays "Christmas", "Christmas Eve", "New Year", "New Year's Eve" (`:135-140`); dates are formatted with `Intl.DateTimeFormat` in the user's locale (`worker.ts:331-343`); text and album suggestions use the query or album name (`worker.ts:144-148,171,190`) | The engine builds English labels (`SearchSuggestion.label`) until the UI has localization; the design's gap row records that |
 | Date parsing | `chrono-node` for natural language, with a custom `dd.mm.yyyy` parser outside en-US (`worker.ts:275-346`), a bare four-digit year (`:348-358`), and the four holiday labels tested against the typed string (`:263-273`). Matching compares the file's local creation components (`:491-504`) | Engine-side parser only for month names, years, month+day and the four holiday words (`SearchDate` holds year/month/day). Weekday, hour and free-text phrases are gaps |
 | File type | `fileType` suggestion matches `file.metadata.fileType` (`worker.ts:438-440`) | `SearchMatch::Kind(FileType)`; `files.kind` already stores `image`/`video`/`livephoto` |
-| Album name | Matching collections by name (`worker.ts:138-148`); selecting a collection suggestion opens the album summary (`sections/search/use-search-navigation.ts:60-65`) | `SearchMatch::Album { id, name }`; the result set is the album's own view (the album page does not exist here yet — recorded difference below) |
+| Album name | Matching collections by name (`worker.ts:138-148`); selecting a collection suggestion opens the album summary (`sections/search/use-search-navigation.ts:60-65`) | `SearchMatch::Album { id, name }`; the result set is that album's files in the uniform search order (`creation_time DESC, id DESC` — the album page does not exist here yet, recorded difference below) |
 | Choosing a photo suggestion | Type/date/file/caption suggestions close the dialog and enter search mode with a result grid (`use-search-navigation.ts:68-72`, `navigation-state.ts:151-168`); the result header shows "Search results", the suggestion label, a count and a newest/oldest menu (`components/gallery/index.tsx:50-100`) | `AcceptRequested` moves to `Showing` and sends `Query::SearchResults` page one; the header is S2's view over `Results.label`/`page.total` |
 | Result set | The search index holds every file from non-hidden collections (`services/search/index.ts:41-61`) with hidden memberships filtered out (`reducer.ts:598-606`); archived files and archived albums stay searchable because only hidden collections/files are removed from `collectionFiles` (`services/search/index.ts:47-52`); results are returned in the index's newest-first order (`reducer.ts:162-165`, `worker.ts:413-426`) | The store matcher excludes trashed, skipped and hidden-membership files, includes archived files, and orders by `creation_time DESC, id DESC` (the replica's timeline order; official breaks ties by modification time, the same gap as the timeline) |
-| Keyboard | Ctrl/Cmd+K opens and focuses; Up/Down move the react-select highlight and Enter selects (the footer hint is `search_navigate_hint` "↑ ↓ to navigate · Enter to select", `:468-479`, translation `:515`); Escape closes the dialog (`:325-330`); Home/End stay text-editing keys (`:686-692`) | `SelectionMoved { delta }`, `AcceptRequested`, `DismissRequested`, `OpenRequested`; the view maps arrows/Enter/Escape (S2), the shell maps Ctrl/Cmd+K (S3). React-select 5.10.2's `focusOption` wraps at both ends (Down from the last goes to the first, Up from the first to the last; from no focus Down selects the first and Up the last). The official menu opens through the `menuIsOpen` prop, not `openMenu`, so `focusedOption` starts null and Enter before an arrow is a no-op; the design keeps that |
+| Keyboard | Ctrl/Cmd+K opens and focuses; Up/Down move the react-select highlight and Enter selects (the footer hint is `search_navigate_hint` "↑ ↓ to navigate · Enter to select", `:468-479`, translation `:515`); Escape closes the dialog (`:325-330`); Home/End stay text-editing keys (`:686-692`) | `SelectionMoved { delta }`, `AcceptRequested`, `SuggestionHovered { index }`, `SuggestionActivated { index }`, `DismissRequested`, `OpenRequested`; the view maps arrows/Enter/Escape and row hover/click (S2), the shell maps Ctrl/Cmd+K (S3). Hover and click indexes name live rows only: an out-of-range or replaced-rows index changes nothing. React-select 5.10.2's `focusOption` wraps at both ends (Down from the last goes to the first, Up from the first to the last; from no focus Down selects the first and Up the last). The official menu opens through the `menuIsOpen` prop, not `openMenu`, so `focusedOption` starts null and Enter before an arrow is a no-op; the design keeps that |
 | Empty and loading | Empty input shows no menu; no matches shows the duck, `search_no_matches` "No matches found!" and `search_try_another` "Try another name, date or description." (`:357-367,505-529`; translations `:514-516`) | `DialogPhase::Empty`/`Ready` with no suggestions renders that state in S2; a failed query is `DialogPhase::Failed` |
 | Copy | `search` "Search", `search_results` "Search results", `search_hint`, `search_no_matches`, `search_try_another`, `search_navigate_hint` (`translation.json:511-522`); labels `album`, `description`, `file_type`, `no_location`, `image`, `video`, `live_photo`, the four holiday names (`:526-531,1066-1072`) | S2 uses these strings verbatim |
 
@@ -43,9 +43,12 @@ the match count and up to three previews, as in the official option row (`Search
 The MVP list is flat in the engine's official order (file type, date, album, text); the category
 tabs and their counts are a recorded gap.
 
-Enter accepts the highlighted row. A photo/date/file-type suggestion closes the dialog and
-shows the result grid; an album suggestion likewise shows the album's own view because this app
-has no album page yet. The grid's header reads "Search results" and the suggestion label with
+Enter accepts the highlighted row; hovering a row highlights it, and clicking a row accepts
+that row directly (official react-select rows are hover- and click-driven,
+`SearchBar.tsx:230-266,345,763-766`). A photo/date/file-type suggestion closes the dialog and
+shows the result grid; an album suggestion likewise shows that album's files in the result
+grid, in the same newest-first order as every search result, because this app has no album
+page yet. The grid's header reads "Search results" and the suggestion label with
 the match count. Esc closes the dialog and leaves a showing result grid in place; Home or any
 other rail/sidebar destination leaves search, dropping the dialog and grid (official leaves
 search the same way, `navigation-state.ts:159-168`). Home/End in the input stay text-editing
@@ -68,7 +71,7 @@ I/O. The engine executes reads on its blocking pool (`docs/design/engine-queries
 | Data | Where it comes from | Store column / seam |
 |---|---|---|
 | File name | Decrypted file metadata during sync (`vendor/ente/photos/src/files.rs:22`, `crates/ente-sync/src/replica.rs:103-114`) | `files.title` (`crates/ente-store/src/migration_001.sql`) |
-| Caption | Decrypted public magic metadata during sync (`vendor/ente/photos/src/files.rs:27`), not stored yet | S1 adds `files.caption` (migration 007) and fills it in `replica.rs`; the design does not scan and decrypt envelopes per search |
+| Caption | Decrypted public magic metadata during sync (`vendor/ente/photos/src/files.rs:27`), not stored yet | S1 adds `files.caption` (migration 007), fills it in `replica.rs` during sync, and backfills pre-existing rows once after the migration (see Matching contract); the design does not scan and decrypt envelopes per search |
 | File kind | File metadata during sync (`files.rs:43-48`) | `files.kind` |
 | Creation date | File metadata during sync | `files.creation_time` (epoch µs); local components via `jiff`, the gallery's date path (`features/ente-feature-gallery/src/dates.rs:4-22`) |
 | Album name | Decrypted collection metadata during sync (`replica.rs:78-88`) | `collections.name`; archived collections are included, hidden ones are not |
@@ -103,8 +106,9 @@ The value types live in `ente-store` (`crates/ente-store/src/search.rs`) and are
 
 - `SearchMatch::Text(String)` — file name or caption, official start-or-boundary match; an
   exact numeric file id also matches the file-name suggestion (official `worker.ts:164-167`).
-- `SearchMatch::Album { id, name }` — album name matched; the page is the album's own view
-  (sort settings included), standing in for the missing album page.
+- `SearchMatch::Album { id, name }` — album name matched; the page is that album's files in
+  the uniform search order (`creation_time DESC, id DESC`), standing in for the missing
+  album page.
 - `SearchMatch::Date(SearchDate)` — local year/month/day, at least one present.
 - `SearchMatch::Kind(FileType)` — image, video or live photo.
 - `SearchSuggestion { matches, label, count, previews }`; `SearchSuggestions { suggestions,
@@ -127,9 +131,19 @@ Matching contract for S1 (official citations above): exclude trashed, skipped an
 hidden-membership files; include archived files and archived albums; match text case-insensitively
 at a start or word boundary in `title` or `caption`; numeric text also matches a file id; album
 names match the same way; dates compare local components; file kinds map the stored kind names.
-Ordering is `creation_time DESC, id DESC`; previews are the first three files in that order.
-Suggestions are bounded to 32 rows (`truncated` when more matched), and result pages are bounded
-by `MAX_QUERY_PAGE`, `MAX_PAGE_BYTES` and the text caps like every other file query.
+Ordering is `creation_time DESC, id DESC` for every result page, album pages included (one
+order; an album's own sort settings are not applied in the search grid); previews are the
+first three files in that order. Suggestions are bounded to 32 rows (`truncated` when more
+matched), and result pages are bounded by `MAX_QUERY_PAGE`, `MAX_PAGE_BYTES` and the text
+caps like every other file query.
+
+Caption backfill (S1, one-time): migration 007 leaves every pre-existing row's `caption`
+NULL, and per-collection diff cursors never resend unchanged files, so filling the column
+only during sync would leave caption search empty for everything a user already has. S1
+therefore decrypts each retained envelope (`Store::file_envelope`,
+`crates/ente-store/src/queries.rs`) through the same `interpret` path sync uses
+(`vendor/ente/photos/src/files.rs:185`) and writes `files.caption` once after migration
+007, before caption search is offered. No type change.
 
 The S0 store stubs answer `Ok` with no suggestions and an empty result page, so no product path
 claims matches before S1. No caller sends a search query in S0.
@@ -191,7 +205,7 @@ constants.
 
 | Slice | Files owned | Scope |
 |---|---|---|
-| S1 | `crates/ente-store/src/search.rs`, `crates/ente-store/src/lib.rs`, `crates/ente-store/src/migration_007.sql` (new), `crates/ente-store/src/store_query_tests.rs`, `crates/ente-sync/src/search.rs` (new), `crates/ente-sync/src/search_tests.rs` (new), `crates/ente-sync/src/query.rs`, `crates/ente-sync/src/replica.rs`, `crates/ente-sync/src/query_fixtures.rs`, `crates/ente-sync/src/query_tests.rs`, `crates/ente-sync/src/lib.rs` | Real matcher and pages behind replica fixtures: caption column + migration and sync fill; text start-or-boundary match over title/caption (+ numeric id); album result pages; date parser (month/year/day + four holidays) and local-component conversion with `jiff`; file kinds; hidden/trash/skipped exclusion; counts, first three previews; bounded pages and `next_offset`. Pin every rule with a mutation table |
+| S1 | `crates/ente-store/src/search.rs`, `crates/ente-store/src/lib.rs`, `crates/ente-store/src/migration_007.sql` (new), `crates/ente-store/src/queries.rs`, `crates/ente-store/src/store_query_tests.rs`, `crates/ente-sync/src/search.rs` (new), `crates/ente-sync/src/search_tests.rs` (new), `crates/ente-sync/src/query.rs`, `crates/ente-sync/src/replica.rs`, `crates/ente-sync/src/query_fixtures.rs`, `crates/ente-sync/src/query_tests.rs`, `crates/ente-sync/src/lib.rs` | Real matcher and pages behind replica fixtures: caption column + migration, sync fill, and the one-time caption backfill decrypting retained envelopes into `files.caption` after migration 007; text start-or-boundary match over title/caption (+ numeric id); album result pages in the uniform search order; date parser (month/year/day + four holidays) and local-component conversion with `jiff`; file kinds; hidden/trash/skipped exclusion; counts, first three previews; bounded pages and `next_offset`. Pin every rule with a mutation table |
 | S2 | `features/ente-feature-search/src/screen.rs` (new), `features/ente-feature-search/src/view.rs` (new), `features/ente-feature-search/src/view_tests.rs` (new), `features/ente-feature-search/src/fixture.rs` (new), `features/ente-feature-search/src/lib.rs`, `features/ente-feature-search/Cargo.toml` | The dialog (input, suggestion rows with covers/previews and counts, loading/empty/failed/hint, focus and key mapping), the result grid and its "Search results" header, and named headless scenes `search-empty`, `search-suggestions`, `search-results`, `search-results-empty`, `search-failed` (light and dark). The shell (S3) runs the timer/query effects and registers scenes and baselines |
 | S3 | `apps/desktop/src/search_link.rs` (new), `apps/desktop/src/search_link_tests.rs` (new), `apps/desktop/src/lib.rs`, `apps/desktop/src/chrome.rs`, `apps/desktop/src/wiring.rs`, `apps/desktop/src/mock_search_tests.rs` (new), `apps/desktop/Cargo.toml`, `tests/agent/search-mock.jsonl` (new), `tests/visual/baselines/` | Last, after S1/S2 merge: rail Search and Ctrl/Cmd+K open the dialog; effect draining (one timer slot replacing the previous, query sends, answer routing by owner/ticket/query, and the session-generation fence that drops answers from a previous session before the reset machine sees them); the result body replaces the section body; leaving a destination drops search; scenes and baselines; agent journey: open with the shortcut, type a caption, choose the text suggestion, open the result grid, pick an album suggestion, leave to Home |
 
@@ -202,8 +216,9 @@ constants.
 | Open search (rail or Ctrl/Cmd+K) | `OpenRequested` -> `FocusInput` (over a body also `ScheduleSuggestions` for its label) | none | UI state only |
 | Type text | `InputChanged` -> `ScheduleSuggestions` (the shell sends the delayed query) | `SearchSuggestions { text }` | `files.title`, `files.caption` (S1 column), `files.kind`, `files.creation_time`; `collections.name`; `memberships`/`trash`/`skipped_*` for exclusion; parser in `ente-sync/src/search.rs`; all local |
 | Move the highlight / press Enter with none / press Esc | `SelectionMoved` / `AcceptRequested` / `DismissRequested` | none | UI state only |
+| Hover / click a suggestion row | `SuggestionHovered { index }` highlights it; `SuggestionActivated { index }` -> `FetchResults` page one for that row | click: `SearchResults { matches, limit: 200, offset: 0 }` | UI state over the live rows; a stale or out-of-range index is ignored |
 | Accept a text, date or file-type suggestion | `AcceptRequested` -> `FetchResults` page one | `SearchResults { matches, limit: 200, offset: 0 }` | the same columns; ordering and previews from `files.creation_time`/`id`; all local |
-| Accept an album suggestion | same, `matches: Album { id, name }` | `SearchResults` with the album's own view | `collections.name`; memberships via the album view; all local. Difference: the files show in the search grid because no album page exists (gap) |
+| Accept an album suggestion | same, `matches: Album { id, name }` | `SearchResults` pages in the uniform search order | `collections.name`; that album's memberships; all local. Difference: the files show in the search grid because no album page exists (gap) |
 | Scroll to the end of the grid | `LoadMoreRequested` -> `FetchResults { offset: next_offset }` | `SearchResults` next page | same snapshot; all local |
 | Retry a failed suggestion/page | `RetryRequested` -> the live surface's fetch with a fresh attempt | the same query | same data; all local |
 | Pick a tile | not the search machine | none | the grid's normal viewer path; thumbnails use the existing engine lanes |
@@ -234,7 +249,8 @@ constants.
   (`components/gallery/index.tsx:84-100`). The MVP grid is newest first; tracked gap.
 - **Album selection** — official opens the album summary (`use-search-navigation.ts:60-65`).
   This app has no album page yet (ledger "Albums, settings: Pending"), so an album suggestion
-  shows the album's own files in the search grid. Intentional difference, no worse than the
+  shows the album's own files in the search grid, newest first like every search result (the
+  album's own sort settings are not applied there). Intentional difference, no worse than the
   album tile presses that already do nothing; the album page remains the tracked gap.
 - **Labels and copy** — official labels come from the user's locale; the engine labels and the
   view copy are English until this app has localization.
@@ -257,5 +273,5 @@ constants.
 
 No product behaviour: the store stubs answer empty, nothing sends `SearchSuggestions` or
 `SearchResults`, and there is no view, scene or shell wiring yet (S1–S3). Transition tests pin
-the pure machine (23 passing, 4 ignored slice stubs). Engine round-trips, the real matcher, the
+the pure machine (26 passing, 4 ignored slice stubs). Engine round-trips, the real matcher, the
 rendered dialog and grid, the shell shortcut and the agent journey wait for their slices.

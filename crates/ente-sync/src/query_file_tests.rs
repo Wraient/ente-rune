@@ -1,5 +1,6 @@
 use super::fixtures::*;
 use super::*;
+use ente_store::SearchSuggestion;
 use serde_json::json;
 
 fn titles(files: &[ente_store::File]) -> Vec<&str> {
@@ -382,4 +383,67 @@ fn fixture_page_and_text_caps_hold() {
     let next = std::mem::size_of::<ente_store::File>() + MAX_TEXT_BYTES;
     assert!(bytes + next > MAX_PAGE_BYTES, "an arbitrary short page would pass");
     assert!(!capped.is_empty());
+}
+
+#[test]
+fn search_pages_get_the_same_byte_cap() {
+    let long_file = |id: i64| ente_store::File {
+        owner_id: 0,
+        id,
+        title: "x".repeat(10_000),
+        creation_time: id,
+        kind: "image".into(),
+        width: None,
+        height: None,
+        visibility: "visible".into(),
+    };
+    let files: Vec<_> = (0..2000).map(long_file).collect();
+    let page = cap_search_page(
+        SearchResults {
+            files,
+            total: 5000,
+            next_offset: Some(2000),
+        },
+        0,
+    );
+    assert!(page.files.len() < 2000, "search page is not byte-capped");
+    assert_eq!(
+        page.next_offset,
+        Some(page.files.len()),
+        "a cut page resumes where the kept prefix ends, skipping nothing"
+    );
+    let bytes: usize = page
+        .files
+        .iter()
+        .map(|file| std::mem::size_of::<ente_store::File>() + file.title.len())
+        .sum();
+    assert!(bytes <= MAX_PAGE_BYTES, "returned search page exceeds the byte budget");
+    let short = |id: i64| ente_store::File {
+        title: "a.jpg".into(),
+        id,
+        ..long_file(id)
+    };
+    let page = cap_search_page(
+        SearchResults {
+            files: vec![short(1)],
+            total: 1,
+            next_offset: None,
+        },
+        0,
+    );
+    assert_eq!(page.next_offset, None, "an uncapped last page keeps the store offset");
+    let capped = cap_suggestions(SearchSuggestions {
+        suggestions: vec![SearchSuggestion {
+            matches: SearchMatch::Text("x".into()),
+            label: "x".into(),
+            count: 1,
+            previews: vec![long_file(1)],
+        }],
+        truncated: false,
+    });
+    assert_eq!(
+        capped.suggestions[0].previews[0].title.len(),
+        MAX_TEXT_BYTES,
+        "preview titles carry the same text cap"
+    );
 }

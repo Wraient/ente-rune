@@ -5,8 +5,11 @@
 mod fields;
 #[path = "query_cancel.rs"]
 mod query_cancel;
+#[path = "query_caps.rs"]
+mod query_caps;
 use fields::*;
 pub(crate) use query_cancel::QueryCancel;
+use query_caps::{cap_files, cap_search_page, cap_suggestions, cap_text};
 
 use crate::lock;
 use crate::session::Client;
@@ -345,13 +348,13 @@ pub(crate) fn execute(
         Query::FileDetails { file } => details(store, session, *file, cancel),
         Query::SearchSuggestions { text } => {
             let suggestions = lock(store).search_suggestions(text).map_err(|_| QueryFailure::Store)?;
-            Ok(QueryAnswer::SearchSuggestions(suggestions))
+            Ok(QueryAnswer::SearchSuggestions(cap_suggestions(suggestions)))
         }
         Query::SearchResults { matches, limit, offset } => {
             let page = lock(store)
                 .search_files(matches, page_limit(*limit), *offset)
                 .map_err(|_| QueryFailure::Store)?;
-            Ok(QueryAnswer::SearchResults(page))
+            Ok(QueryAnswer::SearchResults(cap_search_page(page, *offset)))
         }
     }
 }
@@ -742,34 +745,6 @@ fn details(store: &Mutex<Store>, session: &Client, id: i64, cancel: &QueryCancel
         duration_seconds: u64_field(&original, "duration"),
         albums,
     })))
-}
-
-fn cap_text(text: &mut String, max: usize) {
-    if text.len() <= max {
-        return;
-    }
-    let mut end = max;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    // Allocate the prefix rather than truncating the oversized backing allocation in place.
-    *text = text[..end].to_owned();
-}
-
-fn cap_files(mut files: Vec<File>) -> Vec<File> {
-    let mut bytes = 0usize;
-    let mut kept = 0usize;
-    for file in &mut files {
-        cap_text(&mut file.title, MAX_TEXT_BYTES);
-        let size = std::mem::size_of::<File>() + file.title.len();
-        if kept > 0 && bytes.saturating_add(size) > MAX_PAGE_BYTES {
-            break;
-        }
-        bytes = bytes.saturating_add(size);
-        kept += 1;
-    }
-    files.truncate(kept);
-    files
 }
 
 #[cfg(test)]
