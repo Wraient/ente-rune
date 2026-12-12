@@ -101,7 +101,7 @@ fn pages_aggregate_in_order_until_next_offset_is_absent() {
         &mut state,
         LoaderEvent::Answer {
             ticket: *ticket,
-            query: *query,
+            query: query.clone(),
             result: Ok(page(&[3], None)),
         },
     );

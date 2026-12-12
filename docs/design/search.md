@@ -20,7 +20,7 @@ phrases, and the result sort menu.
 | Concern | Official | Native seam |
 |---|---|---|
 | Entry and shortcut | The rail's Search button (`SearchBar.tsx:120-150`, tooltip `Search (${shortcut})` `:124-127`) or Ctrl/Cmd+K (`⌘K` on macOS, `:86-89`) opens a modal unless Settings is open (`:98-110`); the modal is 621 pt wide with 20 pt padding, radius 20 and a `rgba(0,0,0,0.55)` backdrop (`:152-191`); the input takes focus on open (`:225-228`), placeholder `search_hint` "Search for albums, dates, descriptions, ..." (`:355`; `web/packages/base/locales/en-US/translation.json:522`) | Rail Search opens `SearchState`'s dialog; Ctrl/Cmd+K is the same event. The shell owns the shortcut route (S3); the dialog is the machine's `Composing` state |
-| Suggestion query | Typing is debounced 250 ms (`pDebounce(..., 250)`, `:541-546`); a query shorter than one trimmed character shows no menu (`menuIsOpen={open && !!inputValue.trim()}`, `:353`); matching is case-insensitive at a start or word boundary (`(^|[\s.,!?\"'_-])`, `worker.ts:66-79`) | `SearchEvent::InputChanged` arms the machine's 250 ms timer; `SuggestionsDue` sends `Query::SearchSuggestions`; a newer input replaces the timer and answer attempts |
+| Suggestion query | Typing is debounced 250 ms (`pDebounce(..., 250)`, `:541-546`); a query shorter than one trimmed character shows no menu (`menuIsOpen={open && !!inputValue.trim()}`, `:353`); matching is case-insensitive at a start or word boundary (`(^|[\s.,!?\"'_-])`, `worker.ts:66-79`) | `SearchEvent::InputChanged` arms (or replaces) the machine's one 250 ms `ScheduleSuggestions` timer; the shell sends `Query::SearchSuggestions` when it fires and answers with the same attempt; a newer input replaces the timer and the answer attempt |
 | Suggestion kinds (no ML) | File type (`worker.ts:150-156`), date (`:249-273`), album name (`:138-148`), file name (`:158-173`, also an exact numeric file id `:164-167`), caption from public magic metadata (`:175-191`); camera make/model (`:193-239`), location/city (`:374-401`) and no-location (`:403-406`) need extra local/user-entity data and are deferred; people (`:241-247`) and CLIP (`services/search/index.ts:91-104`) are ML | `SearchMatch::{Kind, Date, Album, Text}`. The engine returns rows in the official order for the implemented kinds: file type, date, album, text (`worker.ts:123-136`) |
 | Labels | File types are labelled "Image"/"Video"/"Live photo" (`services/search/index.ts:142-146`); holidays "Christmas", "Christmas Eve", "New Year", "New Year's Eve" (`:135-140`); dates are formatted with `Intl.DateTimeFormat` in the user's locale (`worker.ts:331-343`); text and album suggestions use the query or album name (`worker.ts:144-148,171,190`) | The engine builds English labels (`SearchSuggestion.label`) until the UI has localization; the design's gap row records that |
 | Date parsing | `chrono-node` for natural language, with a custom `dd.mm.yyyy` parser outside en-US (`worker.ts:275-346`), a bare four-digit year (`:348-358`), and the four holiday labels tested against the typed string (`:263-273`). Matching compares the file's local creation components (`:491-504`) | Engine-side parser only for month names, years, month+day and the four holiday words (`SearchDate` holds year/month/day). Weekday, hour and free-text phrases are gaps |
@@ -142,39 +142,40 @@ the current state and emits no effect, as in trash and hidden.
   body behind it when one is showing (official keeps the same dialog and body mounted).
 - `Showing { results, next_attempt }` — the dialog is closed and the result grid shows.
 
-`DialogPhase`: `Empty` (trimmed input empty), `Waiting { attempt }` (the 250 ms timer is armed;
-`SuggestionsDue` for that attempt sends the query), `Loading { attempt }`, `Ready { attempt,
+`DialogPhase`: `Empty` (trimmed input empty), `Searching { attempt }` (the 250 ms debounce is
+armed or the suggestions query is in flight; the answer echoes the attempt), `Ready { attempt,
 suggestions, selected }` (`selected` starts `None`, like react-select) and `Failed { attempt }`.
 
 `ResultsPhase`: `Loading { attempt }` (page one), `Ready { attempt }` (accumulated pages
-current), `LoadingMore { attempt }` (later page, earlier files stay) and `Failed { attempt,
-retry: First | More }`. `Results { query, label, page, phase }` carries the chosen match, its
-header/input label, the accumulated `SearchResults` and the page phase.
+current), `LoadingMore { attempt }` (later page, earlier files stay) and `Failed { attempt }`.
+`Results { query, label, page, phase }` carries the chosen match, its header/input label, the
+accumulated `SearchResults` and the page phase.
 
-Every asynchronous answer carries its attempt. Typing again mints a Waiting attempt and
-replaces the timer; the old timer's `SuggestionsDue` and the old query's answer are not the live
-attempt and change nothing. The same fencing applies to result pages: accepting another
-suggestion replaces the body and its attempt, and a late page from the old body is ignored.
+Every asynchronous answer carries its attempt. Typing again mints a Searching attempt and
+replaces the timer; the old query's answer is not the live attempt and changes nothing. The same
+fencing applies to result pages: accepting another suggestion replaces the body and its attempt,
+and a late page from the old body is ignored.
 A page answer can land while the dialog is open over the body; it updates the hidden body, so
 closing the dialog shows the right page.
 
 Retry semantics: while the dialog is open, `RetryRequested` retries the failed suggestion query
-(the visible surface); after it closes, the same event retries the failed result page (`First`
-from offset 0, `More` from `next_offset`). Retry never reuses an attempt. Leaving search
-(`ExitRequested`) drops dialog and body; sign-out (`SessionEnded`) resets the machine and its
-attempt counter.
+(the visible surface); after it closes, the same event reloads result page one (a failed
+load-more restarts at the first page, like the trash view's failed reload), never reusing an
+attempt. Leaving search (`ExitRequested`) drops dialog and body; sign-out (`SessionEnded`) resets
+the machine and its attempt counter.
 
 Effects are the two queries and the timer: `ScheduleSuggestions { attempt, text,
-delay_micros }`, `FetchSuggestions { attempt, text }`, `FetchResults { attempt, query, offset }`
-and `FocusInput`. The shell runs them; no I/O happens in `step`. `RESULTS_PAGE = 200` and
-`SUGGEST_DELAY_MICROS = 250_000` are the shared constants.
+delay_micros }` (the shell arms or replaces its one timer, sends when it fires, and answers with
+the attempt), `FetchResults { attempt, query, offset }` and `FocusInput`. The shell runs them; no
+I/O happens in `step`. `RESULTS_PAGE = 200` and `SUGGEST_DELAY_MICROS = 250_000` are the shared
+constants.
 
 ## Slices (S1 and S2 parallel from main after S0; S3 merges last, after S1 and S2; <= 1,000 counted lines each)
 
 | Slice | Files owned | Scope |
 |---|---|---|
 | S1 | `crates/ente-store/src/search.rs`, `crates/ente-store/src/lib.rs`, `crates/ente-store/src/migration_007.sql` (new), `crates/ente-store/src/store_query_tests.rs`, `crates/ente-sync/src/search.rs` (new), `crates/ente-sync/src/search_tests.rs` (new), `crates/ente-sync/src/query.rs`, `crates/ente-sync/src/replica.rs`, `crates/ente-sync/src/query_fixtures.rs`, `crates/ente-sync/src/query_tests.rs`, `crates/ente-sync/src/lib.rs` | Real matcher and pages behind replica fixtures: caption column + migration and sync fill; text start-or-boundary match over title/caption (+ numeric id); album result pages; date parser (month/year/day + four holidays) and local-component conversion with `jiff`; file kinds; hidden/trash/skipped exclusion; counts, first three previews; bounded pages and `next_offset`. Pin every rule with a mutation table |
-| S2 | `features/ente-feature-search/src/screen.rs` (new), `features/ente-feature-search/src/view.rs` (new), `features/ente-feature-search/src/view_tests.rs` (new), `features/ente-feature-search/src/fixture.rs` (new), `features/ente-feature-search/src/lib.rs`, `features/ente-feature-search/Cargo.toml` | The dialog (input, suggestion rows with covers/previews and counts, loading/empty/failed/hint, focus), the result grid and its "Search results" header, the 250 ms timer wiring in the view, and named headless scenes `search-empty`, `search-suggestions`, `search-results`, `search-results-empty`, `search-failed` (light and dark). Scenes and baselines are registered by S3 |
+| S2 | `features/ente-feature-search/src/screen.rs` (new), `features/ente-feature-search/src/view.rs` (new), `features/ente-feature-search/src/view_tests.rs` (new), `features/ente-feature-search/src/fixture.rs` (new), `features/ente-feature-search/src/lib.rs`, `features/ente-feature-search/Cargo.toml` | The dialog (input, suggestion rows with covers/previews and counts, loading/empty/failed/hint, focus and key mapping), the result grid and its "Search results" header, and named headless scenes `search-empty`, `search-suggestions`, `search-results`, `search-results-empty`, `search-failed` (light and dark). The shell (S3) runs the timer/query effects and registers scenes and baselines |
 | S3 | `apps/desktop/src/search_link.rs` (new), `apps/desktop/src/search_link_tests.rs` (new), `apps/desktop/src/lib.rs`, `apps/desktop/src/chrome.rs`, `apps/desktop/src/wiring.rs`, `apps/desktop/src/mock_search_tests.rs` (new), `apps/desktop/Cargo.toml`, `tests/agent/search-mock.jsonl` (new), `tests/visual/baselines/` | Last, after S1/S2 merge: rail Search and Ctrl/Cmd+K open the dialog; effect draining (one timer slot replacing the previous, query sends, answer routing by owner/ticket/query); the result body replaces the section body; leaving a destination drops search; scenes and baselines; agent journey: open with the shortcut, type a caption, choose the text suggestion, open the result grid, pick an album suggestion, leave to Home |
 
 ## Reachability: every user action to its data
@@ -182,7 +183,7 @@ and `FocusInput`. The shell runs them; no I/O happens in `step`. `RESULTS_PAGE =
 | User action | Machine event -> effect | Engine query | Data and source |
 |---|---|---|---|
 | Open search (rail or Ctrl/Cmd+K) | `OpenRequested` -> `FocusInput` (over a body also `ScheduleSuggestions` for its label) | none | UI state only |
-| Type text | `InputChanged` -> `ScheduleSuggestions`; `SuggestionsDue` -> `FetchSuggestions` | `SearchSuggestions { text }` | `files.title`, `files.caption` (S1 column), `files.kind`, `files.creation_time`; `collections.name`; `memberships`/`trash`/`skipped_*` for exclusion; parser in `ente-sync/src/search.rs`; all local |
+| Type text | `InputChanged` -> `ScheduleSuggestions` (the shell sends the delayed query) | `SearchSuggestions { text }` | `files.title`, `files.caption` (S1 column), `files.kind`, `files.creation_time`; `collections.name`; `memberships`/`trash`/`skipped_*` for exclusion; parser in `ente-sync/src/search.rs`; all local |
 | Move the highlight / press Enter with none / press Esc | `SelectionMoved` / `AcceptRequested` / `DismissRequested` | none | UI state only |
 | Accept a text, date or file-type suggestion | `AcceptRequested` -> `FetchResults` page one | `SearchResults { matches, limit: 200, offset: 0 }` | the same columns; ordering and previews from `files.creation_time`/`id`; all local |
 | Accept an album suggestion | same, `matches: Album { id, name }` | `SearchResults` with the album's own view | `collections.name`; memberships via the album view; all local. Difference: the files show in the search grid because no album page exists (gap) |

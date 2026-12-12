@@ -337,6 +337,8 @@ pub(crate) fn metadata(title: &str, file_type: i64, creation_time: i64) -> Value
     })
 }
 
+// reason: fixture call sites build their query inline; a reference would add `&` noise to every call for no runtime gain.
+#[allow(clippy::needless_pass_by_value)]
 pub(crate) fn run_query(world: &World, client: &Client, query: Query) -> Result<QueryAnswer, QueryFailure> {
     execute(&world.store, client, &query, &QueryCancel::never())
 }

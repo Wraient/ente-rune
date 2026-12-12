@@ -25,12 +25,12 @@ async fn review_probe_two_pages_of_one_album_both_answered() -> Result<()> {
     runner.start_query(QueryRequest {
         owner: QueryOwner::test(1),
         ticket: QueryTicket { generation, attempt: 1 },
-        query: page0,
+        query: page0.clone(),
     });
     runner.start_query(QueryRequest {
         owner: QueryOwner::test(1),
         ticket: QueryTicket { generation, attempt: 2 },
-        query: page1,
+        query: page1.clone(),
     });
     while let Some(done) = runner.queries.join_next_with_id().await {
         runner.query_finished(done).await;
@@ -43,8 +43,8 @@ async fn review_probe_two_pages_of_one_album_both_answered() -> Result<()> {
         })
         .collect::<Vec<_>>();
     assert_eq!(answers.len(), 2, "both pages are owed an answer: {answers:?}");
-    assert!(answers.contains(&(1, page0)));
-    assert!(answers.contains(&(2, page1)));
+    assert!(answers.contains(&(1, page0.clone())));
+    assert!(answers.contains(&(2, page1.clone())));
 
     // Another worker generation and attempt zero are stale and change nothing.
     runner.start_query(QueryRequest {
@@ -53,12 +53,12 @@ async fn review_probe_two_pages_of_one_album_both_answered() -> Result<()> {
             generation: generation + 1,
             attempt: 3,
         },
-        query: page0,
+        query: page0.clone(),
     });
     runner.start_query(QueryRequest {
         owner: QueryOwner::test(1),
         ticket: QueryTicket { generation, attempt: 0 },
-        query: page0,
+        query: page0.clone(),
     });
     assert!(runner.queries.is_empty(), "stale requests spawn no work");
     assert!(drain(&runner).is_empty());
@@ -210,7 +210,7 @@ async fn identical_tickets_and_queries_stay_distinguishable_by_owner() -> Result
         })
         .collect::<Vec<_>>();
     assert_eq!(answers.len(), 2, "both consumers are owed an answer: {answers:?}");
-    assert!(answers.contains(&(first, shared_ticket, archive)));
+    assert!(answers.contains(&(first, shared_ticket, archive.clone())));
     assert!(answers.contains(&(second, shared_ticket, archive)));
     runner.teardown().await;
     Ok(())

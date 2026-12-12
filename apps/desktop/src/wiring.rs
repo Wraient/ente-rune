@@ -306,11 +306,15 @@ fn engine_event(s: &mut State, event: EngineEvent, now: f64, tx: &mut Tx) -> boo
             query,
             result,
         } => {
-            if let Some(answered) = crate::trash_link::on_query_answer(s, *owner, *ticket, *query, result.clone()) {
+            if let Some(answered) =
+                crate::trash_link::on_query_answer(s, *owner, *ticket, query.clone(), result.clone())
+            {
                 changed |= answered;
                 return changed;
             }
-            if let Some(answered) = crate::hidden_load::on_query_answer(s, *owner, *ticket, *query, result.clone()) {
+            if let Some(answered) =
+                crate::hidden_load::on_query_answer(s, *owner, *ticket, query.clone(), result.clone())
+            {
                 changed |= answered;
                 return changed;
             }

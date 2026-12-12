@@ -5,7 +5,7 @@ use ente_store::File;
 use ente_sync::{FileType, QueryFailure, SearchMatch, SearchResults, SearchSuggestion, SearchSuggestions};
 
 use crate::machine::{
-    DialogPhase, Results, ResultsPhase, ResultsRetry, SUGGEST_DELAY_MICROS, SearchEffect, SearchEvent, SearchState,
+    DialogPhase, Results, ResultsPhase, SUGGEST_DELAY_MICROS, SearchEffect, SearchEvent, SearchState,
 };
 use crate::step::step_search;
 
@@ -83,7 +83,7 @@ fn open_from_idle_focuses_an_empty_dialog() {
 }
 
 #[test]
-fn typing_debounces_and_drops_stale_timers_and_answers() {
+fn typing_reschedules_and_drops_the_stale_answer() {
     let mut s = SearchState::Composing {
         input: String::new(),
         phase: DialogPhase::Empty,
@@ -102,18 +102,10 @@ fn typing_debounces_and_drops_stale_timers_and_answers() {
     assert!(matches!(
         s,
         SearchState::Composing {
-            phase: DialogPhase::Waiting { attempt: 1 },
+            phase: DialogPhase::Searching { attempt: 1 },
             ..
         }
     ));
-    let fx = step_search(&mut s, SearchEvent::SuggestionsDue { attempt: 1 });
-    assert_eq!(
-        fx,
-        vec![SearchEffect::FetchSuggestions {
-            attempt: 1,
-            text: "be".into()
-        }]
-    );
     let fx = step_search(&mut s, SearchEvent::InputChanged { text: "bea".into() });
     assert_eq!(
         fx,
@@ -124,8 +116,6 @@ fn typing_debounces_and_drops_stale_timers_and_answers() {
         }]
     );
     let before = s.clone();
-    assert!(step_search(&mut s, SearchEvent::SuggestionsDue { attempt: 1 }).is_empty());
-    assert_eq!(s, before, "the replaced timer changes nothing");
     let fx = step_search(
         &mut s,
         SearchEvent::SuggestionsAnswered {
@@ -135,14 +125,6 @@ fn typing_debounces_and_drops_stale_timers_and_answers() {
     );
     assert!(fx.is_empty());
     assert_eq!(s, before, "the answer for the abandoned text changes nothing");
-    let fx = step_search(&mut s, SearchEvent::SuggestionsDue { attempt: 2 });
-    assert_eq!(
-        fx,
-        vec![SearchEffect::FetchSuggestions {
-            attempt: 2,
-            text: "bea".into()
-        }]
-    );
     let fx = step_search(
         &mut s,
         SearchEvent::SuggestionsAnswered {
@@ -359,52 +341,28 @@ fn first_page_answer_fills_the_grid_and_stale_pages_are_dropped() {
 }
 
 #[test]
-fn retry_resends_only_the_failed_page() {
-    let mut more = SearchState::Showing {
+fn retry_reloads_page_one() {
+    let mut failed = SearchState::Showing {
         results: make_results(
             text("x"),
             "x",
             page(&[1], 2, Some(1)),
-            ResultsPhase::Failed {
-                attempt: 1,
-                retry: ResultsRetry::More,
-            },
+            ResultsPhase::Failed { attempt: 1 },
         ),
         next_attempt: 2,
     };
     assert_eq!(
-        step_search(&mut more, SearchEvent::RetryRequested),
+        step_search(&mut failed, SearchEvent::RetryRequested),
         vec![SearchEffect::FetchResults {
             attempt: 2,
-            query: text("x"),
-            offset: 1,
-        }]
-    );
-    let SearchState::Showing { results, .. } = &more else {
-        panic!("expected showing: {more:?}");
-    };
-    assert!(matches!(results.phase, ResultsPhase::LoadingMore { attempt: 2 }));
-
-    let mut first = SearchState::Showing {
-        results: make_results(
-            text("x"),
-            "x",
-            page(&[], 0, None),
-            ResultsPhase::Failed {
-                attempt: 3,
-                retry: ResultsRetry::First,
-            },
-        ),
-        next_attempt: 4,
-    };
-    assert_eq!(
-        step_search(&mut first, SearchEvent::RetryRequested),
-        vec![SearchEffect::FetchResults {
-            attempt: 4,
             query: text("x"),
             offset: 0,
         }]
     );
+    let SearchState::Showing { results, .. } = &failed else {
+        panic!("expected showing: {failed:?}");
+    };
+    assert!(matches!(results.phase, ResultsPhase::Loading { attempt: 2 }));
 
     let mut ready = SearchState::Showing {
         results: make_results(text("x"), "x", page(&[1], 1, None), ResultsPhase::Ready { attempt: 1 }),
@@ -472,7 +430,7 @@ fn reopen_over_results_seeds_the_input_and_requeries() {
         panic!("expected composing: {s:?}");
     };
     assert_eq!(input, "2024");
-    assert!(matches!(phase, DialogPhase::Waiting { attempt: 2 }));
+    assert!(matches!(phase, DialogPhase::Searching { attempt: 2 }));
     assert!(results.is_some(), "the body stays behind the dialog");
 
     let mut exhausted = SearchState::Showing {
@@ -487,17 +445,10 @@ fn reopen_over_results_seeds_the_input_and_requeries() {
 fn suggestion_failure_shows_failed_and_retry_uses_the_live_input() {
     let mut s = SearchState::Composing {
         input: "x".into(),
-        phase: DialogPhase::Waiting { attempt: 1 },
+        phase: DialogPhase::Searching { attempt: 1 },
         results: None,
         next_attempt: 2,
     };
-    assert_eq!(
-        step_search(&mut s, SearchEvent::SuggestionsDue { attempt: 1 }),
-        vec![SearchEffect::FetchSuggestions {
-            attempt: 1,
-            text: "x".into()
-        }]
-    );
     assert!(
         step_search(
             &mut s,
@@ -517,9 +468,10 @@ fn suggestion_failure_shows_failed_and_retry_uses_the_live_input() {
     ));
     assert_eq!(
         step_search(&mut s, SearchEvent::RetryRequested),
-        vec![SearchEffect::FetchSuggestions {
+        vec![SearchEffect::ScheduleSuggestions {
             attempt: 2,
             text: "x".into(),
+            delay_micros: SUGGEST_DELAY_MICROS,
         }]
     );
 }
@@ -530,7 +482,6 @@ fn unhandled_pairs_stay_quiet() {
         vec![
             SearchEvent::InputChanged { text: "x".into() },
             SearchEvent::SelectionMoved { delta: 1 },
-            SearchEvent::SuggestionsDue { attempt: 1 },
             SearchEvent::AcceptRequested,
             SearchEvent::DismissRequested,
             SearchEvent::SuggestionsAnswered {
@@ -562,7 +513,6 @@ fn unhandled_pairs_stay_quiet() {
     for event in [
         SearchEvent::InputChanged { text: "y".into() },
         SearchEvent::SelectionMoved { delta: -1 },
-        SearchEvent::SuggestionsDue { attempt: 1 },
         SearchEvent::AcceptRequested,
         SearchEvent::DismissRequested,
         SearchEvent::SuggestionsAnswered {

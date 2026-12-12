@@ -5,9 +5,25 @@
 use ente_sync::{QueryFailure, SearchResults};
 
 use crate::machine::{
-    DialogPhase, Results, ResultsPhase, ResultsRetry, SUGGEST_DELAY_MICROS, SearchEffect, SearchEvent, SearchState,
-    mint,
+    DialogPhase, Results, ResultsPhase, SUGGEST_DELAY_MICROS, SearchEffect, SearchEvent, SearchState, mint,
 };
+
+fn idle(next_attempt: u64) -> SearchState {
+    SearchState::Idle { next_attempt }
+}
+
+fn composing(input: String, phase: DialogPhase, results: Option<Results>, next_attempt: u64) -> SearchState {
+    SearchState::Composing {
+        input,
+        phase,
+        results,
+        next_attempt,
+    }
+}
+
+fn showing(results: Results, next_attempt: u64) -> SearchState {
+    SearchState::Showing { results, next_attempt }
+}
 
 /// Applies one result-page answer to the live `Results`, if it answers the live page.
 fn apply_results(results: &mut Results, attempt: u64, result: Result<SearchResults, QueryFailure>) {
@@ -22,10 +38,7 @@ fn apply_results(results: &mut Results, attempt: u64, result: Result<SearchResul
                     results.phase = ResultsPhase::Ready { attempt };
                 }
                 Err(_) => {
-                    results.phase = ResultsPhase::Failed {
-                        attempt,
-                        retry: ResultsRetry::First,
-                    };
+                    results.phase = ResultsPhase::Failed { attempt };
                 }
             }
         }
@@ -41,10 +54,7 @@ fn apply_results(results: &mut Results, attempt: u64, result: Result<SearchResul
                     results.phase = ResultsPhase::Ready { attempt };
                 }
                 Err(_) => {
-                    results.phase = ResultsPhase::Failed {
-                        attempt,
-                        retry: ResultsRetry::More,
-                    };
+                    results.phase = ResultsPhase::Failed { attempt };
                 }
             }
         }
@@ -62,17 +72,11 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
     match old {
         S::Idle { next_attempt } => match event {
             E::OpenRequested => {
-                *state = S::Composing {
-                    input: String::new(),
-                    phase: DialogPhase::Empty,
-                    results: None,
-                    next_attempt,
-                };
+                *state = composing(String::new(), DialogPhase::Empty, None, next_attempt);
                 vec![SearchEffect::FocusInput]
             }
             E::InputChanged { .. }
             | E::SelectionMoved { .. }
-            | E::SuggestionsDue { .. }
             | E::AcceptRequested
             | E::DismissRequested
             | E::SuggestionsAnswered { .. }
@@ -80,7 +84,7 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
             | E::RetryRequested
             | E::LoadMoreRequested
             | E::ExitRequested => {
-                *state = S::Idle { next_attempt };
+                *state = idle(next_attempt);
                 vec![]
             }
             E::SessionEnded => {
@@ -96,76 +100,24 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
         } => match event {
             // Already open: focus the input again, like a repeated Ctrl/Cmd+K.
             E::OpenRequested => {
-                *state = S::Composing {
-                    input,
-                    phase,
-                    results,
-                    next_attempt,
-                };
+                *state = composing(input, phase, results, next_attempt);
                 vec![SearchEffect::FocusInput]
             }
             E::InputChanged { text } => {
                 let trimmed = text.trim();
                 if trimmed.is_empty() {
-                    *state = S::Composing {
-                        input: text,
-                        phase: DialogPhase::Empty,
-                        results,
-                        next_attempt,
-                    };
+                    *state = composing(text, DialogPhase::Empty, results, next_attempt);
                     vec![]
                 } else if let Some((attempt, after)) = mint(next_attempt) {
                     let query = trimmed.to_owned();
-                    *state = S::Composing {
-                        input: text,
-                        phase: DialogPhase::Waiting { attempt },
-                        results,
-                        next_attempt: after,
-                    };
+                    *state = composing(text, DialogPhase::Searching { attempt }, results, after);
                     vec![SearchEffect::ScheduleSuggestions {
                         attempt,
                         text: query,
                         delay_micros: SUGGEST_DELAY_MICROS,
                     }]
                 } else {
-                    *state = S::Composing {
-                        input,
-                        phase,
-                        results,
-                        next_attempt,
-                    };
-                    vec![]
-                }
-            }
-            E::SuggestionsDue { attempt } => {
-                if matches!(&phase, DialogPhase::Waiting { attempt: live } if *live == attempt) {
-                    let text = input.trim().to_owned();
-                    if text.is_empty() {
-                        phase = DialogPhase::Empty;
-                        *state = S::Composing {
-                            input,
-                            phase,
-                            results,
-                            next_attempt,
-                        };
-                        vec![]
-                    } else {
-                        phase = DialogPhase::Loading { attempt };
-                        *state = S::Composing {
-                            input,
-                            phase,
-                            results,
-                            next_attempt,
-                        };
-                        vec![SearchEffect::FetchSuggestions { attempt, text }]
-                    }
-                } else {
-                    *state = S::Composing {
-                        input,
-                        phase,
-                        results,
-                        next_attempt,
-                    };
+                    *state = composing(input, phase, results, next_attempt);
                     vec![]
                 }
             }
@@ -194,16 +146,10 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
                         }
                     }
                     DialogPhase::Empty => DialogPhase::Empty,
-                    DialogPhase::Waiting { attempt } => DialogPhase::Waiting { attempt },
-                    DialogPhase::Loading { attempt } => DialogPhase::Loading { attempt },
+                    DialogPhase::Searching { attempt } => DialogPhase::Searching { attempt },
                     DialogPhase::Failed { attempt } => DialogPhase::Failed { attempt },
                 };
-                *state = S::Composing {
-                    input,
-                    phase,
-                    results,
-                    next_attempt,
-                };
+                *state = composing(input, phase, results, next_attempt);
                 vec![]
             }
             E::AcceptRequested => {
@@ -213,10 +159,7 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
                     } => selected
                         .and_then(|i| suggestions.get(i))
                         .map(|s| (s.matches.clone(), s.label.clone(), s.count)),
-                    DialogPhase::Empty
-                    | DialogPhase::Waiting { .. }
-                    | DialogPhase::Loading { .. }
-                    | DialogPhase::Failed { .. } => None,
+                    DialogPhase::Empty | DialogPhase::Searching { .. } | DialogPhase::Failed { .. } => None,
                 };
                 if let (Some((query, label, total)), Some((attempt, after))) = (accepted, mint(next_attempt)) {
                     let effect = SearchEffect::FetchResults {
@@ -224,8 +167,8 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
                         query: query.clone(),
                         offset: 0,
                     };
-                    *state = S::Showing {
-                        results: Results {
+                    *state = showing(
+                        Results {
                             query,
                             label,
                             page: SearchResults {
@@ -235,28 +178,23 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
                             },
                             phase: ResultsPhase::Loading { attempt },
                         },
-                        next_attempt: after,
-                    };
+                        after,
+                    );
                     vec![effect]
                 } else {
-                    *state = S::Composing {
-                        input,
-                        phase,
-                        results,
-                        next_attempt,
-                    };
+                    *state = composing(input, phase, results, next_attempt);
                     vec![]
                 }
             }
             E::DismissRequested => {
                 *state = match results {
-                    Some(results) => S::Showing { results, next_attempt },
-                    None => S::Idle { next_attempt },
+                    Some(results) => showing(results, next_attempt),
+                    None => idle(next_attempt),
                 };
                 vec![]
             }
             E::SuggestionsAnswered { attempt, result } => {
-                if matches!(&phase, DialogPhase::Loading { attempt: live } if *live == attempt) {
+                if matches!(&phase, DialogPhase::Searching { attempt: live } if *live == attempt) {
                     match result {
                         Ok(page) => {
                             phase = DialogPhase::Ready {
@@ -270,12 +208,7 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
                         }
                     }
                 }
-                *state = S::Composing {
-                    input,
-                    phase,
-                    results,
-                    next_attempt,
-                };
+                *state = composing(input, phase, results, next_attempt);
                 vec![]
             }
             // A page can still land while the dialog is open over a showing body.
@@ -284,12 +217,7 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
                 if let Some(results) = results.as_mut() {
                     apply_results(results, attempt, result);
                 }
-                *state = S::Composing {
-                    input,
-                    phase,
-                    results,
-                    next_attempt,
-                };
+                *state = composing(input, phase, results, next_attempt);
                 vec![]
             }
             // The dialog is the visible surface while open, so Retry belongs to its
@@ -298,55 +226,31 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
                 DialogPhase::Failed { attempt: failed } => {
                     let trimmed = input.trim().to_owned();
                     if trimmed.is_empty() {
-                        *state = S::Composing {
-                            input,
-                            phase: DialogPhase::Empty,
-                            results,
-                            next_attempt,
-                        };
+                        *state = composing(input, DialogPhase::Empty, results, next_attempt);
                         vec![]
                     } else if let Some((attempt, after)) = mint(next_attempt) {
-                        *state = S::Composing {
-                            input,
-                            phase: DialogPhase::Loading { attempt },
-                            results,
-                            next_attempt: after,
-                        };
-                        vec![SearchEffect::FetchSuggestions { attempt, text: trimmed }]
+                        *state = composing(input, DialogPhase::Searching { attempt }, results, after);
+                        vec![SearchEffect::ScheduleSuggestions {
+                            attempt,
+                            text: trimmed,
+                            delay_micros: SUGGEST_DELAY_MICROS,
+                        }]
                     } else {
-                        *state = S::Composing {
-                            input,
-                            phase: DialogPhase::Failed { attempt: failed },
-                            results,
-                            next_attempt,
-                        };
+                        *state = composing(input, DialogPhase::Failed { attempt: failed }, results, next_attempt);
                         vec![]
                     }
                 }
-                DialogPhase::Empty
-                | DialogPhase::Waiting { .. }
-                | DialogPhase::Loading { .. }
-                | DialogPhase::Ready { .. } => {
-                    *state = S::Composing {
-                        input,
-                        phase,
-                        results,
-                        next_attempt,
-                    };
+                DialogPhase::Empty | DialogPhase::Searching { .. } | DialogPhase::Ready { .. } => {
+                    *state = composing(input, phase, results, next_attempt);
                     vec![]
                 }
             },
             E::LoadMoreRequested => {
-                *state = S::Composing {
-                    input,
-                    phase,
-                    results,
-                    next_attempt,
-                };
+                *state = composing(input, phase, results, next_attempt);
                 vec![]
             }
             E::ExitRequested => {
-                *state = S::Idle { next_attempt };
+                *state = idle(next_attempt);
                 vec![]
             }
             E::SessionEnded => {
@@ -364,20 +268,10 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
                 let input = results.label.clone();
                 let trimmed = input.trim().to_owned();
                 if trimmed.is_empty() {
-                    *state = S::Composing {
-                        input,
-                        phase: DialogPhase::Empty,
-                        results: Some(results),
-                        next_attempt,
-                    };
+                    *state = composing(input, DialogPhase::Empty, Some(results), next_attempt);
                     vec![SearchEffect::FocusInput]
                 } else if let Some((attempt, after)) = mint(next_attempt) {
-                    *state = S::Composing {
-                        input,
-                        phase: DialogPhase::Waiting { attempt },
-                        results: Some(results),
-                        next_attempt: after,
-                    };
+                    *state = composing(input, DialogPhase::Searching { attempt }, Some(results), after);
                     vec![
                         SearchEffect::FocusInput,
                         SearchEffect::ScheduleSuggestions {
@@ -387,57 +281,40 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
                         },
                     ]
                 } else {
-                    *state = S::Showing { results, next_attempt };
+                    *state = showing(results, next_attempt);
                     vec![]
                 }
             }
             E::InputChanged { .. }
             | E::SelectionMoved { .. }
-            | E::SuggestionsDue { .. }
             | E::AcceptRequested
             | E::DismissRequested
             | E::SuggestionsAnswered { .. } => {
-                *state = S::Showing { results, next_attempt };
+                *state = showing(results, next_attempt);
                 vec![]
             }
             E::ResultsAnswered { attempt, result } => {
                 apply_results(&mut results, attempt, result);
-                *state = S::Showing { results, next_attempt };
+                *state = showing(results, next_attempt);
                 vec![]
             }
             E::RetryRequested => {
-                let retry = match results.phase {
-                    ResultsPhase::Failed { retry, .. } => Some(retry),
-                    ResultsPhase::Loading { .. } | ResultsPhase::Ready { .. } | ResultsPhase::LoadingMore { .. } => {
-                        None
-                    }
-                };
-                let Some(retry) = retry else {
-                    *state = S::Showing { results, next_attempt };
-                    return vec![];
-                };
-                if matches!(retry, ResultsRetry::More) && results.page.next_offset.is_none() {
-                    *state = S::Showing { results, next_attempt };
+                if !matches!(results.phase, ResultsPhase::Failed { .. }) {
+                    *state = showing(results, next_attempt);
                     return vec![];
                 }
                 let Some((attempt, after)) = mint(next_attempt) else {
-                    *state = S::Showing { results, next_attempt };
+                    *state = showing(results, next_attempt);
                     return vec![];
                 };
-                let offset = match retry {
-                    ResultsRetry::First => 0,
-                    ResultsRetry::More => results.page.next_offset.unwrap_or_default(),
-                };
-                results.phase = match retry {
-                    ResultsRetry::First => ResultsPhase::Loading { attempt },
-                    ResultsRetry::More => ResultsPhase::LoadingMore { attempt },
-                };
+                results.phase = ResultsPhase::Loading { attempt };
                 let query = results.query.clone();
-                *state = S::Showing {
-                    results,
-                    next_attempt: after,
-                };
-                vec![SearchEffect::FetchResults { attempt, query, offset }]
+                *state = showing(results, after);
+                vec![SearchEffect::FetchResults {
+                    attempt,
+                    query,
+                    offset: 0,
+                }]
             }
             E::LoadMoreRequested => {
                 if let ResultsPhase::Ready { .. } = results.phase
@@ -446,18 +323,15 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
                 {
                     let query = results.query.clone();
                     results.phase = ResultsPhase::LoadingMore { attempt };
-                    *state = S::Showing {
-                        results,
-                        next_attempt: after,
-                    };
+                    *state = showing(results, after);
                     vec![SearchEffect::FetchResults { attempt, query, offset }]
                 } else {
-                    *state = S::Showing { results, next_attempt };
+                    *state = showing(results, next_attempt);
                     vec![]
                 }
             }
             E::ExitRequested => {
-                *state = S::Idle { next_attempt };
+                *state = idle(next_attempt);
                 vec![]
             }
             E::SessionEnded => {

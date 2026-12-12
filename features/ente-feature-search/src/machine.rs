@@ -1,14 +1,11 @@
-//! Search dialog and result body types ([`crate::step`]).
-//!
-//! Official flow at rev `82415edd`: the rail Search button or Ctrl/Cmd+K opens a modal
-//! (`web/apps/photos/src/components/SearchBar.tsx:86-110,120-191`); the input's suggestions
-//! are debounced 250 ms (`:541-546`) and grouped under category tabs (`:384-481`); choosing
-//! a photo suggestion closes the dialog and shows the result grid (`SearchSection.tsx:44-111`,
+//! Search dialog and result body types ([`crate::step`]). Official at rev `82415edd`: rail
+//! Search or Ctrl/Cmd+K opens a 621 pt modal (`SearchBar.tsx:86-110,120-191`); suggestions are
+//! debounced 250 ms (`:541-546`, official groups them under tabs — a gap here); a photo
+//! suggestion closes the dialog and shows the result grid (`sections/search/SearchSection.tsx:44-111`,
 //! `navigation-state.ts:151-168`); Escape closes the dialog (`SearchBar.tsx:325-330`).
 //!
-//! The engine contract is `Query::SearchSuggestions` then `Query::SearchResults`
-//! (`ente_sync::Query`). Every asynchronous answer carries the attempt it answers; a
-//! different attempt (the user typed again, replaced the page, or left) changes nothing.
+//! Every asynchronous answer carries the attempt it answers; a different attempt (the user
+//! typed again, replaced the page, or left) changes nothing.
 
 use ente_sync::{QueryFailure, SearchMatch, SearchResults, SearchSuggestion, SearchSuggestions};
 
@@ -31,11 +28,9 @@ pub enum DialogPhase {
     /// Trimmed input is empty: no menu (`menuIsOpen={open && !!inputValue.trim()}`
     /// `SearchBar.tsx:353`).
     Empty,
-    /// The input settled; its debounce timer is armed under `attempt` and emits
-    /// `SuggestionsDue` when it fires (`SearchBar.tsx:541-546`).
-    Waiting { attempt: u64 },
-    /// One suggestions query is in flight under `attempt`; a newer attempt supersedes it.
-    Loading { attempt: u64 },
+    /// The input settled; the 250 ms debounce is armed, or the suggestions query is in
+    /// flight under `attempt`. The answer echoes `attempt`.
+    Searching { attempt: u64 },
     /// Suggestions for the live input. `selected` is the highlighted row; react-select
     /// starts with no focused option, so it is `None` until an arrow key selects one.
     Ready {
@@ -47,13 +42,6 @@ pub enum DialogPhase {
     Failed { attempt: u64 },
 }
 
-/// Which page a failed result fetch retries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResultsRetry {
-    First,
-    More,
-}
-
 /// The result body's page phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResultsPhase {
@@ -63,8 +51,8 @@ pub enum ResultsPhase {
     Ready { attempt: u64 },
     /// A later page is in flight; `page.files` still holds the pages before it.
     LoadingMore { attempt: u64 },
-    /// The last fetch failed; Retry resends the same page under a fresh attempt.
-    Failed { attempt: u64, retry: ResultsRetry },
+    /// The last fetch failed; Retry reloads page one under a fresh attempt.
+    Failed { attempt: u64 },
 }
 
 /// The search body: the chosen suggestion, its label (the header and the reopened input),
@@ -111,8 +99,6 @@ pub enum SearchEvent {
     /// One arrow move in the suggestion list: -1 is Up, +1 is Down. Other values are a
     /// no-op.
     SelectionMoved { delta: i8 },
-    /// A suggestion debounce timer fired; only the live `Waiting` attempt proceeds.
-    SuggestionsDue { attempt: u64 },
     /// Enter: accept the highlighted suggestion (`SearchBar.tsx:230-266`).
     AcceptRequested,
     /// Escape: close the dialog; a showing result body stays (`SearchBar.tsx:325-330`).
@@ -140,15 +126,13 @@ pub enum SearchEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SearchEffect {
-    /// The shell arms (or replaces) the one suggestions timer; on fire it sends
-    /// `SearchEvent::SuggestionsDue { attempt }`.
+    /// The shell arms (or replaces) its one suggestions timer, sends the query when it
+    /// fires, and answers with the same `attempt`.
     ScheduleSuggestions {
         attempt: u64,
         text: String,
         delay_micros: u64,
     },
-    /// Ask the engine for suggestions; the answer echoes `attempt`.
-    FetchSuggestions { attempt: u64, text: String },
     /// Ask the engine for one result page; the answer echoes `attempt`.
     FetchResults {
         attempt: u64,

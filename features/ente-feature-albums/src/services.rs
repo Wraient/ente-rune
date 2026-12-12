@@ -158,7 +158,7 @@ impl Albums {
                 if owner != mine || ticket.generation != *generation {
                     return false;
                 }
-                self.answer(*ticket, *query, result.clone())
+                self.answer(*ticket, query.clone(), result.clone())
             }
             EngineEvent::AuthChanged(auth) => match auth {
                 AuthState::SignedIn { .. } => {
