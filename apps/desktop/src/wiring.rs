@@ -78,6 +78,11 @@ pub(crate) fn auth_esc(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.root() == Root::Auth {
         return ente_feature_auth::screen::esc_unfocused(&mut s.auth, ev, tx);
     }
+    // Ctrl/Cmd+K opens (or refocuses) search unless Settings is open
+    // (`SearchBar.tsx:98-110`); `search_link::open` owns the refusal.
+    if crate::search_link::is_open_chord(ev) {
+        return crate::search_link::open(s);
+    }
     // Unfocused Escape on the gallery clears its selection (G1 deferred this shell
     // route; `use-selection-shortcuts.ts:62` at `82415edd`). Focused Escape already
     // cleared it through the gallery view's key preview. The Trash and Archive
@@ -198,6 +203,7 @@ pub(crate) fn app_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= crate::upload_shell::link_tick(s, now, tx);
     changed |= crate::trash_link::tick(s);
     changed |= crate::hidden_link::tick(s);
+    changed |= crate::search_link::tick(s, now, tx);
     changed |= retire_grid(s);
     // The album page is a follow-up slice; consume every press in order so none queue twice.
     while let Some(id) = s.albums.take_open_album() {
@@ -245,6 +251,7 @@ fn run_boot(s: &mut State, event: BootEvent, tx: &mut Tx) -> bool {
                 let albums_owner = handle.query_owner();
                 s.albums.link_engine(handle.clone(), albums_owner);
                 crate::trash_link::link_engines(s, &handle);
+                crate::search_link::link_engine(s, &handle);
                 s.gallery.link_engine(handle);
                 changed = true;
             }
@@ -319,13 +326,21 @@ fn engine_event(s: &mut State, event: EngineEvent, now: f64, tx: &mut Tx) -> boo
                 changed |= answered;
                 return changed;
             }
+            if let Some(answered) =
+                crate::search_link::on_query_answer(s, *owner, *ticket, query.clone(), result.clone())
+            {
+                changed |= answered;
+                return changed;
+            }
         }
         EngineEvent::SyncDone(_) => {
             changed |= crate::trash_link::on_sync_done(s);
+            changed |= crate::search_link::on_sync_done(s, now, Some(&mut *tx));
         }
         EngineEvent::AuthChanged(ente_sync::auth::AuthState::SignedOut) => {
             crate::trash_link::signed_out(s);
             crate::hidden_link::signed_out(s);
+            crate::search_link::signed_out(s);
         }
         _ => {}
     }
@@ -544,6 +559,7 @@ fn retire_grid(s: &mut State) -> bool {
         Section::Trash => s.trash.row_count() > 0,
         Section::Archive => s.archive.row_count() > 0,
         Section::Hidden => s.hidden.row_count() > 0,
+        Section::Search => crate::search_link::wants_thumbs(s),
         _ => false,
     };
     !showing

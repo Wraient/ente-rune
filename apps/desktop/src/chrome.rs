@@ -275,7 +275,15 @@ fn rail_button(section: Section, s: &State, p: &Palette) -> El {
     let button = secondary_button(p, section.key(), section.title())
         .help(section.tooltip())
         .help_side(Side::Right)
-        .on_press(move |s: &mut State| s.section = section);
+        .on_press(move |s: &mut State| {
+            // Rail Search opens the dialog (refused while Settings is open,
+            // `SearchBar.tsx:98-110`); every other rail button just navigates.
+            if section == Section::Search {
+                crate::search_link::open(s);
+            } else {
+                s.section = section;
+            }
+        });
     if active {
         // `aria-pressed`: accent fill, white glyph, no hover change.
         button

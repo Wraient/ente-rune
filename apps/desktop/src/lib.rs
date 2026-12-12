@@ -38,6 +38,7 @@ pub mod options;
 mod report;
 #[cfg(test)]
 mod scrubber_scene_tests;
+mod search_link;
 #[cfg(test)]
 mod shell_tests;
 mod sidebar;
@@ -214,6 +215,8 @@ pub struct State {
     /// The Hidden section screen + link (`hidden_link.rs`, slice H3).
     pub hidden: ente_feature_hidden::screen::HiddenScreen,
     pub(crate) hidden_link: hidden_link::HiddenLink,
+    pub search: ente_feature_search::SearchScreen,
+    pub(crate) search_link: search_link::SearchLink,
     /// Whether the viewer screen is mounted (see [`ViewerMount`]).
     pub viewer_mount: ViewerMount,
     /// The viewer's pending wake.
@@ -312,6 +315,8 @@ impl State {
             trash_link: trash_link::TrashLink::default(),
             hidden: ente_feature_hidden::screen::HiddenScreen::new(0),
             hidden_link: hidden_link::HiddenLink::default(),
+            search: ente_feature_search::SearchScreen::new(),
+            search_link: search_link::SearchLink::default(),
             auth: LoginView::default(),
             viewer: ente_feature_viewer::view::ViewerView::default(),
             viewer_mount: ViewerMount::Hidden,
@@ -346,7 +351,6 @@ impl State {
             auth_logout_requests: 0,
         }
     }
-
     /// The auth machine is the single owner of signed-in state: the gallery shows exactly
     /// while it is `SignedIn` (sign-out dialogs render over the auth tree in this slice).
     /// An opened viewer takes precedence and stays mounted (see `viewer_mount`).
@@ -360,7 +364,6 @@ impl State {
             Root::Auth
         }
     }
-
     fn engine(&self) -> Option<&EngineHandle> {
         self.gallery.engine()
     }
@@ -489,7 +492,6 @@ pub fn spec() -> AppSpec<State> {
                 None,
             );
         }),
-        ("search", |s| s.section = Section::Search),
         ("gallery-empty", |s| {
             s.section = Section::Photos;
             s.gallery = Gallery::fixture(0);
@@ -538,6 +540,7 @@ pub fn spec() -> AppSpec<State> {
     ];
     scenes.extend(trash_link::scenes());
     scenes.extend(hidden_link::scenes());
+    scenes.extend(search_link::scenes());
     scenes.extend(auth_scenes::scenes());
     scenes.extend(viewer_scenes::scenes());
     scenes.extend(upload_scenes::scenes());
@@ -776,6 +779,7 @@ fn card(s: &State, p: &Palette, width: Width) -> El {
         Section::Hidden => {
             ente_feature_hidden::hidden_view(&s.hidden, p, |s: &State| &s.hidden, |s: &mut State| &mut s.hidden)
         }
+        Section::Search => search_link::search_view(s, p),
         _ => col().key("placeholder").grow(1.0).min_h(0.0).w_full().center().child(
             text(format!("{}: coming in a later slice", s.section.title()))
                 .font(type_::BODY)

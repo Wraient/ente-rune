@@ -203,6 +203,11 @@ impl SearchScreen {
         self.visible_rows = rows;
     }
 
+    /// The mounted row range, for the shell's viewport-driven thumbnail admission.
+    pub fn mounted_rows(&self) -> Range<usize> {
+        self.visible_rows.clone()
+    }
+
     pub fn set_thumb(&mut self, id: i64, pixels: Pixels) {
         let protected = self.protected_thumb_ids();
         self.thumbs.insert(id, pixels, &protected);
