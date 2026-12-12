@@ -175,14 +175,25 @@ Machine state: run 3 start load 2.64/2.42/2.98, MemAvailable 3.6 GiB; end
 6.34/5.30/4.06, 3.4 GiB. Run 4 start 2.78/2.24/3.13, 3819 MiB; end
 5.79/3.55/3.43 (MemAvailable not recorded).
 
-**Signed-in: not measured for either app.** Electron signed-in was not run.
-Ente-rune signed-in was attempted with the fat-LTO binary through the agent
-driver (keyring resume, no password login): gates were clear (no
-`cargo`/`rustc`, load1m 3.64, MemAvailable 3,983,988 KiB at 05:13 IST), but the
-binary exits immediately with `--agent needs a tooling or debug build` (the
-agent gate requires `debug_assertions` or the `tooling` feature; neither
-shipping profile enables it, and release-quick exits the same way). No Email
-screen was reached. Signed-in TTFT, RSS and idle CPU remain unavailable.
+**Signed-in, ente-rune only (Electron signed-in not measured).** The fat-LTO
+binary refuses `--agent` (the agent gate needs `debug_assertions` or the
+`tooling` feature), so this used a `release-quick --features tooling` build
+(56,880,088 B) through the agent driver, resuming the keyring session (no
+password login). 3 launches, 05:33–05:35 IST, start load 2.09, MemAvailable
+5.5 GiB; account has 408 items. Launches are warm: the thumbnail disk cache
+and local database were already populated by earlier runs, so this is a warm
+start, not a first sign-in.
+
+| Metric | Launch 1 | Launch 2 | Launch 3 | Median |
+|---|---|---|---|---|
+| Signed in (s) | 0.165 | 0.158 | 0.158 | 0.158 |
+| First tiles ready (s) | 0.165 (24 tiles) | 0.158 (24) | 0.158 (30) | 0.158 |
+| Settled, 290 tiles ready (s) | 2.82 | 2.44 | 2.41 | 2.44 |
+| RSS after 60 s (MiB) | 99.1 | – | – | – |
+| Idle CPU over 60 s (s) | 0.00 | – | – | – |
+
+Times are sampled in 150 ms driver bursts, so sub-burst values are upper
+bounds. RSS and idle CPU were sampled on launch 1 only.
 
 - **Small, incomplete n.** Electron has 2 raw runs and ente-rune 1; run 4 has
   no ente-rune row. Do not quote these as paired medians.
@@ -193,6 +204,6 @@ screen was reached. Signed-in TTFT, RSS and idle CPU remain unavailable.
   gate above (reverted); the 5 GiB disk floor still tripped mid-set twice.
   A short `TMPDIR` on a disk-backed filesystem is required — tmpfs fails the
   disk gate and a long path fails the Xvnc socket limit (fixed separately).
-- **Not like-for-like, signed-out only.** Electron shows its login card and
-  ente-rune its signed-out gallery shell, as above. No signed-in comparison
-  is claimed.
+- **Not like-for-like.** Signed-out rows compare Electron's login card with
+  ente-rune's signed-out gallery shell. Signed-in rows are ente-rune only, on
+  a tooling build and a warm cache; no signed-in comparison is claimed.
