@@ -184,7 +184,7 @@ fn details_failure_aborts_whole_hide() {
             attempt: 1,
         }),
     };
-    assert!(on_details(&mut s, gallery_file(102), Err(QueryFailure::Store)));
+    assert!(on_details(&mut s, gallery_file(102), &Err(QueryFailure::Store)));
     assert!(matches!(s.hidden_link.hide, HideResolve::Idle));
 }
 

@@ -282,7 +282,7 @@ pub(crate) fn on_query_answer(
         PendingKind::Albums { attempt, offset } => on_albums_page(s, attempt, offset, result),
         PendingKind::HiddenFiles { attempt, offset } => on_hidden_page(s, attempt, offset, result),
         PendingKind::AlbumFiles { attempt, album, offset } => on_album_page(s, attempt, album, offset, result),
-        PendingKind::FileDetails { file } => on_details(s, file, result),
+        PendingKind::FileDetails { file } => on_details(s, file, &result),
     };
     Some(changed)
 }
@@ -423,7 +423,7 @@ pub(crate) fn on_hidden_page(
     }
     debug_assert_eq!(accepted_len, page_len);
     match (pending, complete) {
-        (OverviewPending::Both, false) | (OverviewPending::FilesOnly, false) => {
+        (OverviewPending::Both | OverviewPending::FilesOnly, false) => {
             let next = offset + page_len;
             s.hidden_link.load = HiddenLoadState::Overview {
                 attempt,

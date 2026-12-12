@@ -20,7 +20,7 @@
 
 use std::collections::VecDeque;
 
-use ente_feature_hidden::screen::{HiddenAlbum, HiddenBody, HiddenItem, HiddenScreen};
+use ente_feature_hidden::screen::{HiddenAlbum, HiddenBody, HiddenScreen};
 use ente_feature_hidden::{
     HiddenGateEffect, HiddenGateEvent, HiddenGateState, HiddenOpsEffect, HiddenOpsEvent, HiddenOpsState,
     HiddenPasswordEffect,
@@ -250,12 +250,12 @@ pub(crate) fn send_query(s: &mut State, kind: PendingKind, query: Query) -> bool
 pub(crate) fn on_details(
     s: &mut State,
     file: ente_feature_gallery::selection::SelectionFile,
-    result: Result<QueryAnswer, QueryFailure>,
+    result: &Result<QueryAnswer, QueryFailure>,
 ) -> bool {
     let HideResolve::Resolving { resolved, .. } = &mut s.hidden_link.hide else {
         return false;
     };
-    let collection = match &result {
+    let collection = match result {
         Ok(QueryAnswer::FileDetails(details)) => details.albums.first().copied(),
         _ => None,
     };
