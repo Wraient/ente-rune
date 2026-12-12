@@ -1412,3 +1412,13 @@ restore, locked-gate sync guard, attempt tokens, load bounds, failure
 dialog) are part of this PR's own wiring. Splitting them out would stack a
 follow-up on the open PR. The counted total is ~1,241 lines; the label is
 `size-exception`.
+
+## PR #208: size exception for the cross-model review-fix round (2026-12-12)
+
+PR #208 (S2 search dialog, suggestions and results grid) stood at 999 counted lines when the
+cross-model review found a Major: the keyboard-selected suggestion could leave the 320 pt menu
+without scrolling into view. The fix (the dialog's input key handler reveals the selected row
+through Rune's `scroll_into_view`, with a headless runtime test) is part of this PR's own dialog
+behaviour and cannot split without stacking a PR on the open #208; the counted total therefore
+exceeds the 1,000-line budget. The label is `size-exception`.
+
