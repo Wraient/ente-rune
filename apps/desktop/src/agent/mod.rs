@@ -17,6 +17,7 @@ mod driver;
 mod protocol;
 #[cfg(test)]
 mod protocol_tests;
+mod pump;
 mod seed;
 #[cfg(test)]
 mod trash_journey_tests;
