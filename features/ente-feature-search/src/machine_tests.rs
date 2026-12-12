@@ -6,7 +6,7 @@ use ente_sync::{
     FileType, MAX_SEARCH_TEXT_BYTES, QueryFailure, SearchMatch, SearchResults, SearchSuggestion, SearchSuggestions,
 };
 
-use crate::machine::{DialogPhase, MAX_SEARCH_RESULTS, Results, ResultsPhase, SearchEffect, SearchEvent, SearchState};
+use crate::machine::{DialogPhase, Results, ResultsPhase, SearchEffect, SearchEvent, SearchState};
 use crate::step::step_search;
 
 fn file(id: i64) -> File {
@@ -59,12 +59,6 @@ fn make_results(query: SearchMatch, label: &str, page: SearchResults, phase: Res
     }
 }
 
-fn ids(state: &SearchState) -> Vec<i64> {
-    let SearchState::Showing { results, .. } = state else {
-        panic!("not showing: {state:?}");
-    };
-    results.page.files.iter().map(|f| f.id).collect()
-}
 
 #[test]
 fn open_from_idle_focuses_an_empty_dialog() {
