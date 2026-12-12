@@ -19,6 +19,7 @@ mod query;
 mod removal;
 mod replica;
 mod runner;
+mod search;
 mod send_refused;
 mod thumbs;
 pub use thumbs::{ThumbOwner, ThumbRequest};

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 pub(crate) const ORIGIN: &str = "https://test.invalid";
 
 pub(crate) struct World {
-    pub store: Mutex<Store>,
+    pub store: std::sync::Arc<Mutex<Store>>,
     pub master: Key,
     secret: SecretKey,
     user: i64,
@@ -104,7 +104,7 @@ fn file_json(
 impl World {
     pub(crate) fn new() -> anyhow::Result<Self> {
         Ok(Self {
-            store: Mutex::new(Store::memory()?),
+            store: std::sync::Arc::new(Mutex::new(Store::memory()?)),
             master: Key::generate(),
             secret: SecretKey::generate(),
             user: 7,
@@ -118,6 +118,10 @@ impl World {
     pub(crate) fn tick(&mut self) -> i64 {
         self.cursor += 1;
         self.cursor
+    }
+
+    pub(crate) fn collection_key(&self, id: i64) -> Key {
+        Key::from_bytes(*self.collection_keys.get(&id).expect("collection first").as_bytes())
     }
 
     pub(crate) fn client(&self, user_id: i64) -> Client {
@@ -288,6 +292,11 @@ impl World {
             &[],
             cursor,
         )?;
+        // Mirror sync's caption fill: the public caption lands in `files.caption`.
+        let caption = public.as_ref().and_then(|p| p["caption"].as_str()).map(str::to_string);
+        if let Some(caption) = caption {
+            lock(&self.store).set_captions(&[(id, Some(caption))], None, false)?;
+        }
         self.file_json.insert(id, json);
         Ok(())
     }

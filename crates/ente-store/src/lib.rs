@@ -8,37 +8,12 @@ use std::path::Path;
 mod file_name_order;
 mod queries;
 mod search;
+use queries::visible_ids;
 pub use queries::{AlbumStats, MAX_READ_BYTES, MAX_RECORD_BYTES, PseudoStats, TrashRow};
 pub use search::{
     FileType, MAX_SEARCH_SUGGESTIONS, MAX_SEARCH_TEXT_BYTES, SearchDate, SearchMatch, SearchResults, SearchSuggestion,
     SearchSuggestions,
 };
-
-// Evaluate only affected identities inside the page transaction. A connection-local temp
-// table keeps this one query even past SQLite's bound-parameter limit; the store owns its
-// connection, so no other user races on the table.
-fn visible_ids(db: &Connection, ids: impl IntoIterator<Item = i64>) -> Result<std::collections::HashSet<i64>> {
-    let mut unique = std::collections::BTreeSet::new();
-    unique.extend(ids);
-    if unique.is_empty() {
-        return Ok(std::collections::HashSet::new());
-    }
-    db.execute_batch(
-        "CREATE TEMP TABLE IF NOT EXISTS visibility_probe(id INTEGER PRIMARY KEY);
-        DELETE FROM visibility_probe;",
-    )?;
-    {
-        let mut insert = db.prepare("INSERT OR IGNORE INTO visibility_probe(id) VALUES(?)")?;
-        for id in unique {
-            insert.execute([id])?;
-        }
-    }
-    db.prepare(&format!(
-        "SELECT f.id FROM visibility_probe p JOIN files f ON f.id=p.id WHERE {VISIBLE_FILE}"
-    ))?
-    .query_map([], |r| r.get::<_, i64>(0))?
-    .collect()
-}
 
 const MIGRATION_1: &str = include_str!("migration_001.sql");
 const MIGRATION_2: &str = include_str!("migration_002.sql");
@@ -46,6 +21,7 @@ const MIGRATION_3: &str = include_str!("migration_003.sql");
 const MIGRATION_4: &str = include_str!("migration_004.sql");
 const MIGRATION_5: &str = include_str!("migration_005.sql");
 const MIGRATION_6: &str = include_str!("migration_006.sql");
+const MIGRATION_7: &str = include_str!("migration_007.sql");
 
 /// The one rule for what the user may see: a visible file in at least one visible album.
 /// Fail closed on skipped updates: a file with an undecryptable update, or an album with one,
@@ -124,9 +100,10 @@ impl Store {
     fn from_connection(connection: Connection) -> Result<Self> {
         connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")?;
         connection.create_collation(file_name_order::FILE_NAME_COLLATION, file_name_order::compare)?;
+        search::register_ente_fold(&connection)?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
-            0..=5 => {
+            0..=6 => {
                 let pending = [
                     MIGRATION_1,
                     MIGRATION_2,
@@ -134,12 +111,13 @@ impl Store {
                     MIGRATION_4,
                     MIGRATION_5,
                     MIGRATION_6,
+                    MIGRATION_7,
                 ];
                 for migration in &pending[usize::try_from(version).unwrap_or_default()..] {
                     connection.execute_batch(migration)?;
                 }
             }
-            6 => (),
+            7 => (),
             _ => return Err(rusqlite::Error::InvalidQuery),
         }
         Ok(Self(connection))
@@ -581,7 +559,7 @@ mod tests {
         connection.execute_batch(MIGRATION_1)?;
         let db = Store::from_connection(connection)?;
         let version: i64 = db.0.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         let plan: String = db.0.query_row(
             "EXPLAIN QUERY PLAN SELECT file_id FROM memberships WHERE collection_id=1",
             [],
@@ -605,7 +583,7 @@ mod tests {
         }
         let mut db = Store::open(&path)?;
         let version: i64 = db.0.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         assert_eq!(db.counts()?.collections, 1);
         assert_eq!(db.owner()?, None);
         db.set_owner("https://api.ente.io#7")?;

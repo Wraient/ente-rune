@@ -62,7 +62,8 @@ const ALL_FILE: &str = "f.visibility='visible'
 
 /// Titles are cut to 512 characters (at most 2 KiB) in SQL, so a huge stored title is never
 /// copied out; `ente-sync` then caps it to 512 bytes.
-const FILE_COLUMNS: &str = "f.id,substr(f.title,1,512),f.creation_time,f.kind,f.width,f.height,f.visibility,f.owner_id";
+pub(crate) const FILE_COLUMNS: &str =
+    "f.id,substr(f.title,1,512),f.creation_time,f.kind,f.width,f.height,f.visibility,f.owner_id";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AlbumStats {
@@ -106,7 +107,7 @@ pub const MAX_READ_BYTES: usize = 4 << 20;
 
 /// A pagination value for SQLite without wrapping: an offset past `i64::MAX` is past the end,
 /// and a limit past it means every row, exactly what the `usize` asked for.
-fn sql_int(value: usize) -> i64 {
+pub(crate) fn sql_int(value: usize) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
@@ -127,6 +128,35 @@ fn read_bounded<T>(rows: impl Iterator<Item = Result<T>>, size: impl Fn(&T) -> u
     Ok((out, false))
 }
 
+// Evaluate only affected identities inside the page transaction. A connection-local temp
+// table keeps this one query even past SQLite's bound-parameter limit; the store owns its
+// connection, so no other user races on the table.
+pub(crate) fn visible_ids(
+    db: &Connection,
+    ids: impl IntoIterator<Item = i64>,
+) -> Result<std::collections::HashSet<i64>> {
+    let mut unique = std::collections::BTreeSet::new();
+    unique.extend(ids);
+    if unique.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    db.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS visibility_probe(id INTEGER PRIMARY KEY);
+        DELETE FROM visibility_probe;",
+    )?;
+    {
+        let mut insert = db.prepare("INSERT OR IGNORE INTO visibility_probe(id) VALUES(?)")?;
+        for id in unique {
+            insert.execute([id])?;
+        }
+    }
+    db.prepare(&format!(
+        "SELECT f.id FROM visibility_probe p JOIN files f ON f.id=p.id WHERE {VISIBLE_FILE}"
+    ))?
+    .query_map([], |r| r.get::<_, i64>(0))?
+    .collect()
+}
+
 fn collection_row(r: &rusqlite::Row<'_>) -> Result<Collection> {
     Ok(Collection {
         id: r.get(0)?,
@@ -137,7 +167,7 @@ fn collection_row(r: &rusqlite::Row<'_>) -> Result<Collection> {
     })
 }
 
-fn file_row(r: &rusqlite::Row<'_>) -> Result<File> {
+pub(crate) fn file_row(r: &rusqlite::Row<'_>) -> Result<File> {
     Ok(File {
         id: r.get(0)?,
         title: r.get(1)?,
@@ -440,6 +470,87 @@ impl Store {
             .map(|r| r.is_some())
     }
 
+    /// Stored caption bytes are capped like `FileDetails` captions in `ente-sync`
+    /// (`MAX_CAPTION_BYTES` there, 4096): search matches the stored prefix and a huge
+    /// public-metadata caption cannot bloat every replica row.
+    pub const MAX_STORED_CAPTION_BYTES: usize = 4096;
+    /// Write captions (migration 007) in one transaction, optionally advancing the
+    /// one-time backfill cursor or marking the backfill done in the same commit, so a
+    /// crash mid-backfill resumes after the last committed batch and a finished
+    /// backfill never runs again. `None` clears a caption (the file has none).
+    pub fn set_captions(
+        &mut self,
+        captions: &[(i64, Option<String>)],
+        backfill_cursor: Option<i64>,
+        backfill_done: bool,
+    ) -> Result<()> {
+        let tx = self.0.transaction()?;
+        for (id, caption) in captions {
+            tx.execute(
+                "UPDATE files SET caption=?2 WHERE id=?1",
+                params![
+                    id,
+                    caption.as_ref().map(|text| {
+                        let mut end = text.len().min(Self::MAX_STORED_CAPTION_BYTES);
+                        while end > 0 && !text.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        &text[..end]
+                    })
+                ],
+            )?;
+        }
+        if let Some(cursor) = backfill_cursor {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta VALUES('caption_backfill_cursor',?)",
+                [cursor.to_string()],
+            )?;
+        }
+        if backfill_done {
+            tx.execute("INSERT OR REPLACE INTO meta VALUES('caption_backfill_done','1')", [])?;
+        }
+        tx.commit()
+    }
+
+    /// `(cursor, done)` of the one-time caption backfill: files with `id > cursor`
+    /// remain to scan until `done`; once done the backfill is never re-run.
+    pub fn caption_backfill_state(&self) -> Result<(i64, bool)> {
+        let cursor: Option<String> = self
+            .0
+            .query_row("SELECT value FROM meta WHERE key='caption_backfill_cursor'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let done: Option<String> = self
+            .0
+            .query_row("SELECT value FROM meta WHERE key='caption_backfill_done'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok((
+            cursor.and_then(|v| v.parse().ok()).unwrap_or(0),
+            done.as_deref() == Some("1"),
+        ))
+    }
+
+    /// The next bounded batch of file ids the caption backfill must inspect.
+    pub fn caption_backfill_ids(&self, after_id: i64, limit: usize) -> Result<Vec<i64>> {
+        let mut statement = self
+            .0
+            .prepare("SELECT id FROM files WHERE id>?1 ORDER BY id LIMIT ?2")?;
+        let rows = statement.query_map(params![after_id, sql_int(limit)], |r| r.get::<_, i64>(0))?;
+        rows.collect()
+    }
+
+    /// A file's stored caption: the caption text, or `None` when the file has none
+    /// (or no such row). Search matches this column; see `set_captions`.
+    pub fn file_caption(&self, id: i64) -> Result<Option<String>> {
+        self.0
+            .query_row("SELECT caption FROM files WHERE id=?", [id], |r| r.get(0))
+            .optional()
+            .map(Option::flatten)
+    }
+
     /// A file's encrypted envelope and the matching collection's encrypted key. A trashed
     /// file has no membership left, so its trash row carries both from when it was trashed.
     pub fn file_envelope(&self, id: i64) -> Result<Option<(String, String)>> {
@@ -499,6 +610,10 @@ impl Store {
 #[cfg(test)]
 #[path = "store_query_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "store_search_tests.rs"]
+mod search_tests;
 
 #[cfg(test)]
 #[path = "store_trash_tests.rs"]
@@ -577,7 +692,7 @@ mod owner_tests {
         )?;
         let db = Store::from_connection(connection)?;
         let version: i64 = db.0.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         let owners: Vec<(i64, i64)> = db.timeline(10, 0)?.into_iter().map(|f| (f.id, f.owner_id)).collect();
         // The malformed first membership (12, collection 1) does not shadow the
         // valid owner in collection 2; the ownerless envelope (13) stays unknown.

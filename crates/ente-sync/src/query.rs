@@ -131,11 +131,10 @@ pub enum Query {
     Trash { limit: usize, offset: usize },
     /// Decrypted metadata, location and normal album membership for one file.
     FileDetails { file: i64 },
-    /// Suggestion rows for a typed query (`docs/design/search.md`). S1 implements the
-    /// matcher; the S0 answer is empty.
+    /// Suggestion rows for a typed query (`docs/design/search.md`): the engine parses
+    /// date phrases and the store matcher builds kind/date/album/text rows.
     SearchSuggestions { text: String },
-    /// One page of a chosen suggestion's result set. S1 implements the matcher; the S0
-    /// answer is an empty page.
+    /// One page of a chosen suggestion's result set, in the uniform search order.
     SearchResults {
         matches: SearchMatch,
         limit: usize,
@@ -347,7 +346,10 @@ pub(crate) fn execute(
         Query::Trash { limit, offset } => trash(store, session, *limit, *offset, cancel),
         Query::FileDetails { file } => details(store, session, *file, cancel),
         Query::SearchSuggestions { text } => {
-            let suggestions = lock(store).search_suggestions(text).map_err(|_| QueryFailure::Store)?;
+            let dates = crate::search::parse_search_dates(text);
+            let suggestions = lock(store)
+                .search_suggestions(text, &dates)
+                .map_err(|_| QueryFailure::Store)?;
             Ok(QueryAnswer::SearchSuggestions(cap_suggestions(suggestions)))
         }
         Query::SearchResults { matches, limit, offset } => {
@@ -758,3 +760,7 @@ mod tests;
 #[cfg(test)]
 #[path = "query_file_tests.rs"]
 mod file_tests;
+
+#[cfg(test)]
+#[path = "search_tests.rs"]
+mod search_tests;

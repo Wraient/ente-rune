@@ -1,7 +1,7 @@
 //! Fixture tests for the replica album/archive/hidden reads. Synthetic rows, not a service.
 use super::*;
 
-fn collection(id: i64, name: &str, kind: &str, visibility: &str) -> Collection {
+pub(super) fn collection(id: i64, name: &str, kind: &str, visibility: &str) -> Collection {
     Collection {
         id,
         name: name.into(),
@@ -11,7 +11,7 @@ fn collection(id: i64, name: &str, kind: &str, visibility: &str) -> Collection {
     }
 }
 
-fn change_with(id: i64, visibility: &str, creation_time: i64) -> FileChange {
+pub(super) fn change_with(id: i64, visibility: &str, creation_time: i64) -> FileChange {
     FileChange {
         id,
         file: Some(File {
@@ -28,13 +28,13 @@ fn change_with(id: i64, visibility: &str, creation_time: i64) -> FileChange {
     }
 }
 
-fn titled(id: i64, title: &str, creation_time: i64) -> FileChange {
+pub(super) fn titled(id: i64, title: &str, creation_time: i64) -> FileChange {
     let mut change = change_with(id, "visible", creation_time);
     change.file.as_mut().unwrap().title = title.into();
     change
 }
 
-fn ids(files: &[File]) -> Vec<i64> {
+pub(super) fn ids(files: &[File]) -> Vec<i64> {
     files.iter().map(|file| file.id).collect()
 }
 
