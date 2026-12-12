@@ -146,11 +146,13 @@ fn boundary_contains(haystack: &str, needle: &str) -> bool {
         if at == 0 {
             return true;
         }
-        let before = haystack[..at].chars().next_back().expect("needle is not at start");
+        let Some(before) = haystack[..at].chars().next_back() else {
+            return false;
+        };
         if BOUNDARY_CHARS.contains(&before) {
             return true;
         }
-        from = at + haystack[at..].chars().next().expect("find returned a char").len_utf8();
+        from = at + haystack[at..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }
@@ -286,11 +288,11 @@ impl Store {
     }
 
     fn kind_query(kind: FileType) -> (String, String, Vec<Value>) {
-        let stored = KIND_ROWS
-            .iter()
-            .find(|(row, _, _)| *row == kind)
-            .expect("every FileType has a stored row")
-            .2;
+        let stored = match kind {
+            FileType::Image => "image",
+            FileType::Video => "video",
+            FileType::LivePhoto => "livephoto",
+        };
         (
             "files f".to_string(),
             "f.kind=?".to_string(),

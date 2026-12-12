@@ -28,11 +28,13 @@ fn boundary_contains(haystack: &str, needle: &str) -> bool {
         if at == 0 {
             return true;
         }
-        let before = haystack[..at].chars().next_back().expect("needle is not at start");
+        let Some(before) = haystack[..at].chars().next_back() else {
+            return false;
+        };
         if BOUNDARY_CHARS.contains(&before) {
             return true;
         }
-        from = at + haystack[at..].chars().next().expect("find returned a char").len_utf8();
+        from = at + haystack[at..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }
@@ -101,19 +103,18 @@ fn month_name_date(lower: &str) -> Option<(SearchDate, String)> {
             continue;
         }
         if year.is_none() && token.len() == 4 && token.bytes().all(|b| b.is_ascii_digit()) {
-            if let Ok(value) = token.parse::<u16>() {
-                if value != 0 {
-                    year = Some(value);
-                }
+            if let Ok(value) = token.parse::<u16>()
+                && value != 0
+            {
+                year = Some(value);
             }
             continue;
         }
-        if day.is_none() {
-            if let Some(value) = day_token_value(token) {
-                if (1..=31).contains(&value) {
-                    day = Some(value as u8);
-                }
-            }
+        if day.is_none()
+            && let Some(value) = day_token_value(token)
+            && (1..=31).contains(&value)
+        {
+            day = Some(value as u8);
         }
     }
     let date = SearchDate::new(year, Some(*month), day)?;
@@ -140,12 +141,12 @@ pub(crate) fn parse_search_dates(text: &str) -> Vec<(SearchDate, String)> {
         dates.push(parsed);
     }
     // chrono does not parse bare years; official adds them separately (`worker.ts:348-358`).
-    if trimmed.len() == 4 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        if let Ok(year) = trimmed.parse::<u16>() {
-            if let Some(date) = SearchDate::new(Some(year), None, None) {
-                dates.push((date, trimmed.to_string()));
-            }
-        }
+    if trimmed.len() == 4
+        && trimmed.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(year) = trimmed.parse::<u16>()
+        && let Some(date) = SearchDate::new(Some(year), None, None)
+    {
+        dates.push((date, trimmed.to_string()));
     }
     for (label, month, day) in HOLIDAYS {
         if boundary_contains(&label.to_lowercase(), &lower) {
@@ -193,7 +194,9 @@ pub(crate) async fn caption_backfill_batch(
         lock(store).set_captions(&[], None, true)?;
         return Ok(true);
     }
-    let last = *ids.last().expect("a non-empty batch has a last id");
+    let Some(last) = ids.last().copied() else {
+        return Ok(true);
+    };
     let blocking_session = session.clone();
     let blocking_store = store.clone();
     let captions =

@@ -370,7 +370,7 @@ fn fixture_search_perf_100k() -> Result<()> {
     for chunk in 0..20 {
         let mut changes = Vec::with_capacity(5000);
         for i in (chunk * 5000)..((chunk + 1) * 5000) {
-            let id = i64::from(i) + 1;
+            let id = i + 1;
             let mut change = titled(
                 id,
                 &format!("IMG_{i:06}.jpg"),

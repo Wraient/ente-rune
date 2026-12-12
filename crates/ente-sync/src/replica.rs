@@ -93,12 +93,15 @@ pub fn file_changes(
 /// (`vendor/ente/photos/src/files.rs:27,185`), which sync writes to `files.caption`
 /// (migration 007) so search never decrypts envelopes per query. Deleted and skipped
 /// files carry no caption row.
+/// `file_changes` output plus each readable file's `(id, caption)` row for the store.
+pub type FileChangesWithCaptions = (Vec<FileChange>, Vec<(i64, Option<String>)>);
+
 pub fn file_changes_with_captions(
     page: Vec<client::File>,
     key: &Key,
     user_id: i64,
     skipped: &mut Vec<i64>,
-) -> Result<(Vec<FileChange>, Vec<(i64, Option<String>)>)> {
+) -> Result<FileChangesWithCaptions> {
     let mut changes = Vec::with_capacity(page.len());
     let mut captions = Vec::new();
     for remote in page {

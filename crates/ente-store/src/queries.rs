@@ -519,7 +519,7 @@ impl Store {
         self.0
             .query_row("SELECT caption FROM files WHERE id=?", [id], |r| r.get(0))
             .optional()
-            .map(|caption| caption.flatten())
+            .map(Option::flatten)
     }
 
     /// A file's encrypted envelope and the matching collection's encrypted key. A trashed
