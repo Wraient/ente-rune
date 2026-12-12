@@ -2,11 +2,25 @@
 //! pairs change nothing. An answer for an attempt the state no longer holds is unhandled
 //! by construction (the live attempt is compared before any mutation).
 
-use ente_sync::{QueryFailure, SearchResults};
+use ente_sync::{MAX_SEARCH_TEXT_BYTES, QueryFailure, SearchResults};
 
 use crate::machine::{
-    DialogPhase, Results, ResultsPhase, SUGGEST_DELAY_MICROS, SearchEffect, SearchEvent, SearchState, mint,
+    DialogPhase, MAX_SEARCH_RESULTS, Results, ResultsPhase, SUGGEST_DELAY_MICROS, SearchEffect, SearchEvent,
+    SearchState, mint,
 };
+
+/// Caps a pasted query at [`MAX_SEARCH_TEXT_BYTES`] on a UTF-8 boundary, matching the engine's
+/// admission bound.
+fn cap_text(mut text: String) -> String {
+    if text.len() > MAX_SEARCH_TEXT_BYTES {
+        let mut end = MAX_SEARCH_TEXT_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
+}
 
 fn idle(next_attempt: u64) -> SearchState {
     SearchState::Idle { next_attempt }
@@ -34,7 +48,12 @@ fn apply_results(results: &mut Results, attempt: u64, result: Result<SearchResul
             }
             match result {
                 Ok(page) => {
-                    results.page = page;
+                    let over = page.files.len() > MAX_SEARCH_RESULTS;
+                    results.page = SearchResults {
+                        files: page.files.into_iter().take(MAX_SEARCH_RESULTS).collect(),
+                        total: page.total,
+                        next_offset: if over { None } else { page.next_offset },
+                    };
                     results.phase = ResultsPhase::Ready { attempt };
                 }
                 Err(_) => {
@@ -48,9 +67,11 @@ fn apply_results(results: &mut Results, attempt: u64, result: Result<SearchResul
             }
             match result {
                 Ok(page) => {
-                    results.page.files.extend(page.files);
+                    let room = MAX_SEARCH_RESULTS.saturating_sub(results.page.files.len());
+                    let over = page.files.len() > room;
+                    results.page.files.extend(page.files.into_iter().take(room));
                     results.page.total = page.total;
-                    results.page.next_offset = page.next_offset;
+                    results.page.next_offset = if over { None } else { page.next_offset };
                     results.phase = ResultsPhase::Ready { attempt };
                 }
                 Err(_) => {
@@ -104,6 +125,7 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
                 vec![SearchEffect::FocusInput]
             }
             E::InputChanged { text } => {
+                let text = cap_text(text);
                 let trimmed = text.trim();
                 if trimmed.is_empty() {
                     *state = composing(text, DialogPhase::Empty, results, next_attempt);
@@ -131,12 +153,15 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
                         let selected = if delta == 0 || suggestions.is_empty() {
                             selected
                         } else {
+                            let len = suggestions.len();
                             match selected {
-                                // react-select focuses the first option from no focus for
-                                // either arrow, then clamps at both ends.
-                                None => Some(0),
-                                Some(i) if delta > 0 => Some((i + 1).min(suggestions.len() - 1)),
-                                Some(i) => Some(i.saturating_sub(1)),
+                                // react-select wraps at both ends and focuses the first on
+                                // Down / the last on Up from no focus (`focusOption`).
+                                None if delta > 0 => Some(0),
+                                None => Some(len - 1),
+                                Some(i) if delta > 0 => Some((i + 1) % len),
+                                Some(0) => Some(len - 1),
+                                Some(i) => Some(i - 1),
                             }
                         };
                         DialogPhase::Ready {
@@ -318,6 +343,7 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
             }
             E::LoadMoreRequested => {
                 if let ResultsPhase::Ready { .. } = results.phase
+                    && results.page.files.len() < MAX_SEARCH_RESULTS
                     && let Some(offset) = results.page.next_offset
                     && let Some((attempt, after)) = mint(next_attempt)
                 {

@@ -28,7 +28,7 @@ phrases, and the result sort menu.
 | Album name | Matching collections by name (`worker.ts:138-148`); selecting a collection suggestion opens the album summary (`sections/search/use-search-navigation.ts:60-65`) | `SearchMatch::Album { id, name }`; the result set is the album's own view (the album page does not exist here yet — recorded difference below) |
 | Choosing a photo suggestion | Type/date/file/caption suggestions close the dialog and enter search mode with a result grid (`use-search-navigation.ts:68-72`, `navigation-state.ts:151-168`); the result header shows "Search results", the suggestion label, a count and a newest/oldest menu (`components/gallery/index.tsx:50-100`) | `AcceptRequested` moves to `Showing` and sends `Query::SearchResults` page one; the header is S2's view over `Results.label`/`page.total` |
 | Result set | The search index holds every file from non-hidden collections (`services/search/index.ts:41-61`) with hidden memberships filtered out (`reducer.ts:598-606`); archived files and archived albums stay searchable because only hidden collections/files are removed from `collectionFiles` (`services/search/index.ts:47-52`); results are returned in the index's newest-first order (`reducer.ts:162-165`, `worker.ts:413-426`) | The store matcher excludes trashed, skipped and hidden-membership files, includes archived files, and orders by `creation_time DESC, id DESC` (the replica's timeline order; official breaks ties by modification time, the same gap as the timeline) |
-| Keyboard | Ctrl/Cmd+K opens and focuses; Up/Down move the react-select highlight and Enter selects (the footer hint is `search_navigate_hint` "↑ ↓ to navigate · Enter to select", `:468-479`, translation `:515`); Escape closes the dialog (`:325-330`); Home/End stay text-editing keys (`:686-692`) | `SelectionMoved { delta }`, `AcceptRequested`, `DismissRequested`, `OpenRequested`; the view maps arrows/Enter/Escape (S2), the shell maps Ctrl/Cmd+K (S3) |
+| Keyboard | Ctrl/Cmd+K opens and focuses; Up/Down move the react-select highlight and Enter selects (the footer hint is `search_navigate_hint` "↑ ↓ to navigate · Enter to select", `:468-479`, translation `:515`); Escape closes the dialog (`:325-330`); Home/End stay text-editing keys (`:686-692`) | `SelectionMoved { delta }`, `AcceptRequested`, `DismissRequested`, `OpenRequested`; the view maps arrows/Enter/Escape (S2), the shell maps Ctrl/Cmd+K (S3). React-select 5.10.2's `focusOption` wraps at both ends (Down from the last goes to the first, Up from the first to the last; from no focus Down selects the first and Up the last). The official menu opens through the `menuIsOpen` prop, not `openMenu`, so `focusedOption` starts null and Enter before an arrow is a no-op; the design keeps that |
 | Empty and loading | Empty input shows no menu; no matches shows the duck, `search_no_matches` "No matches found!" and `search_try_another` "Try another name, date or description." (`:357-367,505-529`; translations `:514-516`) | `DialogPhase::Empty`/`Ready` with no suggestions renders that state in S2; a failed query is `DialogPhase::Failed` |
 | Copy | `search` "Search", `search_results` "Search results", `search_hint`, `search_no_matches`, `search_try_another`, `search_navigate_hint` (`translation.json:511-522`); labels `album`, `description`, `file_type`, `no_location`, `image`, `video`, `live_photo`, the four holiday names (`:526-531,1066-1072`) | S2 uses these strings verbatim |
 
@@ -54,7 +54,7 @@ keys.
 | Key | Where | Effect |
 |---|---|---|
 | Ctrl/Cmd+K | shell, Settings closed (`SearchBar.tsx:98-110`) | Open the dialog and focus the input, or focus it again when already open |
-| Up/Down | dialog input | Move the suggestion highlight; from no highlight either arrow selects the first row, then both clamp at the ends (react-select) |
+| Up/Down | dialog input | Move the suggestion highlight; from no highlight Down selects the first row and Up the last, then both wrap at the ends (react-select `focusOption`) |
 | Enter | dialog | Accept the highlighted suggestion; no highlight is a no-op |
 | Esc | dialog | Close the dialog; a showing result grid stays |
 | Home/End | dialog input | Text editing (no suggestion navigation) |
@@ -116,7 +116,11 @@ The value types live in `ente-store` (`crates/ente-store/src/search.rs`) and are
 `QueryAnswer::SearchSuggestions`/`SearchResults` are terminal answers: `Event::QueryAnswer` is
 already in the non-evictable set (`crates/ente-sync/src/events.rs:155-176`), so a full event
 queue can never drop the answer a dialog is waiting on. A store failure answers
-`QueryFailure::Store`; nothing search-specific is added to `QueryFailure` (no text in errors).
+`QueryFailure::Store`; a caller-supplied search string over `MAX_SEARCH_TEXT_BYTES = 256`
+(UTF-8 bytes, capped on a boundary by the dialog before it sends) is refused at admission with
+the terminal `QueryFailure::TooLarge`, before the runner clones or spawns the query, so sixteen
+in-flight requests cannot retain megabytes of pasted text. Nothing search-specific enters
+`QueryFailure` with text.
 
 Matching contract for S1 (official citations above): exclude trashed, skipped and
 hidden-membership files; include archived files and archived albums; match text case-insensitively
@@ -149,12 +153,19 @@ suggestions, selected }` (`selected` starts `None`, like react-select) and `Fail
 `ResultsPhase`: `Loading { attempt }` (page one), `Ready { attempt }` (accumulated pages
 current), `LoadingMore { attempt }` (later page, earlier files stay) and `Failed { attempt }`.
 `Results { query, label, page, phase }` carries the chosen match, its header/input label, the
-accumulated `SearchResults` and the page phase.
+accumulated `SearchResults` and the page phase. The grid retains at most `MAX_SEARCH_RESULTS =
+10_000` files: page answers are truncated to the remaining room and the last `next_offset` is
+dropped at the cap, so a broad query stops paging; the header still shows the full `total` and
+the user can refine the query. A page is at most 200 files with 512-byte titles, so the retained
+list is bounded in entries and bytes.
 
 Every asynchronous answer carries its attempt. Typing again mints a Searching attempt and
 replaces the timer; the old query's answer is not the live attempt and changes nothing. The same
 fencing applies to result pages: accepting another suggestion replaces the body and its attempt,
-and a late page from the old body is ignored.
+and a late page from the old body is ignored. The shell owns the session fence above this: it
+routes answers only to the live engine owner and worker generation (the trash/hidden link
+contract) and clears that link on `SessionEnded`, so a reply from a signed-out account can never
+reach the reset machine even if the new session's attempt counter starts at 1 again.
 A page answer can land while the dialog is open over the body; it updates the hidden body, so
 closing the dialog shows the right page.
 
@@ -228,10 +239,15 @@ constants.
 - **Ordering ties** — official breaks equal creation times by modification time
   (`collection-sort.ts:28-44`); the replica does not store modification time, so ties break by
   id, the same difference as the timeline and album pages.
+- **Resource bounds (intentional)** — a search string over 256 bytes is capped by the dialog and
+  refused by engine admission with `QueryFailure::TooLarge`; the grid retains its first 10,000
+  matches and stops paging there. Official accepts arbitrary text and keeps every match in
+  memory. A realistic query is far shorter, and a broad query can be refined; the full `total`
+  still shows, so the bound never hides that more matches exist.
 
 ## Untested here
 
 No product behaviour: the store stubs answer empty, nothing sends `SearchSuggestions` or
 `SearchResults`, and there is no view, scene or shell wiring yet (S1–S3). Transition tests pin
-the pure machine (14 passing, 3 ignored slice stubs). Engine round-trips, the real matcher, the
+the pure machine (17 passing, 3 ignored slice stubs). Engine round-trips, the real matcher, the
 rendered dialog and grid, the shell shortcut and the agent journey wait for their slices.

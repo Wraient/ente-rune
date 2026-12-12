@@ -8,6 +8,10 @@ use crate::{File, Result, Store};
 /// query cannot allocate without limit (official has no cap, `worker.ts:109-136`).
 pub const MAX_SEARCH_SUGGESTIONS: usize = 32;
 
+/// Most bytes a caller-supplied search string may carry. The engine refuses a larger query
+/// before it clones or executes it, and the dialog caps its input at the same bound.
+pub const MAX_SEARCH_TEXT_BYTES: usize = 256;
+
 /// Local calendar components on a file's creation time (official `SearchDateComponents`,
 /// `web/packages/new/photos/services/search/types.ts:99-108` at rev `82415edd`); at least one
 /// is present. Weekday and hour are absent: the MVP parses month, year and day only.
@@ -56,6 +60,17 @@ pub enum SearchMatch {
     Date(SearchDate),
     /// File kind (`worker.ts:438-440`).
     Kind(FileType),
+}
+
+impl SearchMatch {
+    /// Bytes this predicate carries from the caller (album names come from the replica).
+    pub fn text_bytes(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::Album { name, .. } => name.len(),
+            Self::Date(_) | Self::Kind(_) => 0,
+        }
+    }
 }
 
 /// One suggestion row: predicate, English label, total matches and up to three previews

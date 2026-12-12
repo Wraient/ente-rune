@@ -308,3 +308,32 @@ fn details_answer_for_a_file_skipped_during_decrypt_is_not_in_replica() -> Resul
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn oversized_search_text_is_refused_before_work_starts() -> Result<()> {
+    use crate::{Query, QueryFailure, QueryOwner, QueryRequest, QueryTicket};
+    let dir = tempfile::tempdir()?;
+    let mut runner = signed_in_runner(dir.path())?;
+    let generation = runner.worker_generation;
+    runner.start_query(QueryRequest {
+        owner: QueryOwner::test(1),
+        ticket: QueryTicket { generation, attempt: 1 },
+        query: Query::SearchSuggestions {
+            text: "a".repeat(crate::MAX_SEARCH_TEXT_BYTES + 1),
+        },
+    });
+    let events = drain(&runner);
+    assert!(
+        matches!(
+            &events[..],
+            [Event::QueryAnswer {
+                result: Err(QueryFailure::TooLarge),
+                ..
+            }]
+        ),
+        "an oversized search text is one terminal refusal: {events:?}"
+    );
+    assert!(runner.queries.is_empty(), "the refusal spawns no read");
+    runner.teardown().await;
+    Ok(())
+}

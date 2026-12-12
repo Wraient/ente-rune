@@ -9,6 +9,7 @@ pub mod step;
 mod machine_tests;
 
 pub use machine::{
-    DialogPhase, RESULTS_PAGE, Results, ResultsPhase, SUGGEST_DELAY_MICROS, SearchEffect, SearchEvent, SearchState,
+    DialogPhase, MAX_SEARCH_RESULTS, RESULTS_PAGE, Results, ResultsPhase, SUGGEST_DELAY_MICROS, SearchEffect,
+    SearchEvent, SearchState,
 };
 pub use step::step_search;

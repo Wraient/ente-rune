@@ -13,6 +13,10 @@ use ente_sync::{QueryFailure, SearchMatch, SearchResults, SearchSuggestion, Sear
 /// shell pages with the answer's `next_offset`.
 pub const RESULTS_PAGE: usize = 200;
 
+/// Most result entries the grid retains. A broad query stops paging here (the header still
+/// knows `total`); keeping every matching file unbounded would defeat the per-page bound.
+pub const MAX_SEARCH_RESULTS: usize = 10_000;
+
 /// How long typing settles before a suggestions query runs: official debounces the search
 /// worker by 250 ms (`pDebounce(..., 250)`, `SearchBar.tsx:541-546`).
 pub const SUGGEST_DELAY_MICROS: u64 = 250_000;
@@ -93,8 +97,9 @@ impl Default for SearchState {
 pub enum SearchEvent {
     /// Rail Search or Ctrl/Cmd+K while settings are closed (`SearchBar.tsx:98-110`).
     OpenRequested,
-    /// The input text changed (typing, paste or clear). The raw text is kept; the trimmed
-    /// form decides whether a query runs.
+    /// The input text changed (typing, paste or clear). The text is capped at
+    /// `MAX_SEARCH_TEXT_BYTES` on a UTF-8 boundary; the trimmed form decides whether a query
+    /// runs.
     InputChanged { text: String },
     /// One arrow move in the suggestion list: -1 is Up, +1 is Down. Other values are a
     /// no-op.

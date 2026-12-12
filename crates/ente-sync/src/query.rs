@@ -297,6 +297,9 @@ pub enum QueryFailure {
     Store,
     /// The request was retired by sign-out/shutdown before it finished.
     Cancelled,
+    /// A search query carried more text than `MAX_SEARCH_TEXT_BYTES`; terminal, and Retry
+    /// with the same input cannot succeed.
+    TooLarge,
 }
 
 #[derive(Debug)]

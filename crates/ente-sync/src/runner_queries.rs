@@ -2,6 +2,7 @@
 //! answer per admitted request. No per-slot admission state exists: two pages of one album,
 //! or two consumers with equal tickets, both complete and the answer echoes its owner and query.
 use super::*;
+use crate::MAX_SEARCH_TEXT_BYTES;
 use crate::query::{Query, QueryAnswer, QueryCancel, QueryDone, QueryFailure, QueryOwner, QueryRequest, QueryTicket};
 
 /// Concurrent queries; beyond this the caller gets a retryable `Busy` answer, never a queue.
@@ -11,6 +12,15 @@ impl Runner {
     pub(super) fn start_query(&mut self, request: QueryRequest) {
         let QueryRequest { owner, ticket, query } = request;
         if ticket.generation != self.worker_generation || ticket.attempt == 0 {
+            return;
+        }
+        let oversized = match &query {
+            Query::SearchSuggestions { text } => text.len() > MAX_SEARCH_TEXT_BYTES,
+            Query::SearchResults { matches, .. } => matches.text_bytes() > MAX_SEARCH_TEXT_BYTES,
+            _ => false,
+        };
+        if oversized {
+            self.answer_query(owner, ticket, query, Err(QueryFailure::TooLarge));
             return;
         }
         let Some(session) = self.scheduler.session().cloned() else {

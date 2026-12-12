@@ -44,7 +44,8 @@ mod viewer_execution;
 mod viewer_fetch;
 pub use account::AccountRequest;
 pub use ente_store::{
-    FileType, MAX_SEARCH_SUGGESTIONS, SearchDate, SearchMatch, SearchResults, SearchSuggestion, SearchSuggestions,
+    FileType, MAX_SEARCH_SUGGESTIONS, MAX_SEARCH_TEXT_BYTES, SearchDate, SearchMatch, SearchResults, SearchSuggestion,
+    SearchSuggestions,
 };
 pub use mutate::{LibraryVisibility, MutateFailure, MutateRefusal, MutateReply, MutateRequest, SourcedFile};
 pub use query::{

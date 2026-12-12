@@ -2,10 +2,13 @@
 //! matcher (S1), the screen (S2) and the shell wiring plus agent journey (S3).
 
 use ente_store::File;
-use ente_sync::{FileType, QueryFailure, SearchMatch, SearchResults, SearchSuggestion, SearchSuggestions};
+use ente_sync::{
+    FileType, MAX_SEARCH_TEXT_BYTES, QueryFailure, SearchMatch, SearchResults, SearchSuggestion, SearchSuggestions,
+};
 
 use crate::machine::{
-    DialogPhase, Results, ResultsPhase, SUGGEST_DELAY_MICROS, SearchEffect, SearchEvent, SearchState,
+    DialogPhase, MAX_SEARCH_RESULTS, Results, ResultsPhase, SUGGEST_DELAY_MICROS, SearchEffect, SearchEvent,
+    SearchState,
 };
 use crate::step::step_search;
 
@@ -172,7 +175,7 @@ fn empty_input_clears_to_empty_without_a_query() {
 }
 
 #[test]
-fn arrows_select_the_first_row_then_clamp() {
+fn arrows_wrap_at_both_ends() {
     let mut s = SearchState::Composing {
         input: "x".into(),
         phase: DialogPhase::Ready {
@@ -194,13 +197,13 @@ fn arrows_select_the_first_row_then_clamp() {
         *selected
     };
     assert_eq!(step_search(&mut s, SearchEvent::SelectionMoved { delta: -1 }), vec![]);
-    assert_eq!(selected(&s), Some(0), "Up from no focus selects the first row");
+    assert_eq!(selected(&s), Some(1), "Up from no focus selects the last row");
     assert_eq!(step_search(&mut s, SearchEvent::SelectionMoved { delta: -1 }), vec![]);
     assert_eq!(selected(&s), Some(0));
+    assert_eq!(step_search(&mut s, SearchEvent::SelectionMoved { delta: -1 }), vec![]);
+    assert_eq!(selected(&s), Some(1), "Up wraps from the first to the last");
     assert_eq!(step_search(&mut s, SearchEvent::SelectionMoved { delta: 1 }), vec![]);
-    assert_eq!(selected(&s), Some(1));
-    assert_eq!(step_search(&mut s, SearchEvent::SelectionMoved { delta: 1 }), vec![]);
-    assert_eq!(selected(&s), Some(1));
+    assert_eq!(selected(&s), Some(0), "Down wraps from the last to the first");
 }
 
 #[test]
@@ -545,6 +548,82 @@ fn duration_kind_suggestion_maps_to_the_engine_match() {
             offset: 0,
         }]
     );
+}
+
+#[test]
+fn pasted_input_is_capped_before_a_query() {
+    let mut s = SearchState::Composing {
+        input: String::new(),
+        phase: DialogPhase::Empty,
+        results: None,
+        next_attempt: 1,
+    };
+    let long = "a".repeat(MAX_SEARCH_TEXT_BYTES + 10);
+    let fx = step_search(&mut s, SearchEvent::InputChanged { text: long });
+    let [SearchEffect::ScheduleSuggestions { attempt: 1, text, .. }] = fx.as_slice() else {
+        panic!("expected one schedule: {fx:?}");
+    };
+    assert_eq!(text.len(), MAX_SEARCH_TEXT_BYTES);
+    let SearchState::Composing { input, .. } = &s else {
+        panic!("expected composing: {s:?}");
+    };
+    assert_eq!(input.len(), MAX_SEARCH_TEXT_BYTES);
+}
+
+#[test]
+fn loaded_results_stop_at_the_cap() {
+    let full: Vec<File> = (0..MAX_SEARCH_RESULTS as i64).map(file).collect();
+    let mut s = SearchState::Showing {
+        results: make_results(
+            text("x"),
+            "x",
+            SearchResults {
+                files: full,
+                total: (MAX_SEARCH_RESULTS * 2) as u64,
+                next_offset: Some(MAX_SEARCH_RESULTS),
+            },
+            ResultsPhase::Ready { attempt: 1 },
+        ),
+        next_attempt: 2,
+    };
+    assert!(step_search(&mut s, SearchEvent::LoadMoreRequested).is_empty());
+}
+
+#[test]
+fn a_page_past_the_cap_is_truncated() {
+    let nearly: Vec<File> = (0..(MAX_SEARCH_RESULTS - 1) as i64).map(file).collect();
+    let mut s = SearchState::Showing {
+        results: make_results(
+            text("x"),
+            "x",
+            SearchResults {
+                files: nearly,
+                total: (MAX_SEARCH_RESULTS * 2) as u64,
+                next_offset: Some(MAX_SEARCH_RESULTS - 1),
+            },
+            ResultsPhase::LoadingMore { attempt: 1 },
+        ),
+        next_attempt: 2,
+    };
+    assert!(
+        step_search(
+            &mut s,
+            SearchEvent::ResultsAnswered {
+                attempt: 1,
+                result: Ok(page(
+                    &[1, 2, 3],
+                    (MAX_SEARCH_RESULTS * 2) as u64,
+                    Some(MAX_SEARCH_RESULTS + 2)
+                )),
+            },
+        )
+        .is_empty()
+    );
+    let SearchState::Showing { results, .. } = &s else {
+        panic!("expected showing: {s:?}");
+    };
+    assert_eq!(results.page.files.len(), MAX_SEARCH_RESULTS);
+    assert_eq!(results.page.next_offset, None);
 }
 
 #[test]

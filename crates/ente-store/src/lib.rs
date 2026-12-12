@@ -10,7 +10,8 @@ mod queries;
 mod search;
 pub use queries::{AlbumStats, MAX_READ_BYTES, MAX_RECORD_BYTES, PseudoStats, TrashRow};
 pub use search::{
-    FileType, MAX_SEARCH_SUGGESTIONS, SearchDate, SearchMatch, SearchResults, SearchSuggestion, SearchSuggestions,
+    FileType, MAX_SEARCH_SUGGESTIONS, MAX_SEARCH_TEXT_BYTES, SearchDate, SearchMatch, SearchResults, SearchSuggestion,
+    SearchSuggestions,
 };
 
 // Evaluate only affected identities inside the page transaction. A connection-local temp
