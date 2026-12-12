@@ -268,6 +268,26 @@ fn leaving_search_drops_queued_work() {
 }
 
 #[test]
+fn only_the_latest_suggestion_schedule_stays_queued() {
+    let mut screen = SearchScreen::new();
+    screen.push(SearchEvent::OpenRequested);
+    for text in ["c", "ch", "chr"] {
+        screen.push(SearchEvent::InputChanged { text: text.into() });
+    }
+    let effects = screen.take_effects();
+    let schedules: Vec<&SearchEffect> = effects
+        .iter()
+        .filter(|effect| matches!(effect, SearchEffect::ScheduleSuggestions { .. }))
+        .collect();
+    assert_eq!(schedules.len(), 1, "one timer slot, one queued schedule");
+    assert!(matches!(
+        schedules[0],
+        SearchEffect::ScheduleSuggestions { text, .. } if text == "chr"
+    ));
+    assert!(effects.contains(&SearchEffect::FocusInput), "other effects stay queued");
+}
+
+#[test]
 fn a_shrunk_page_never_slices_past_the_end() {
     let mut screen = SearchScreen::new();
     screen.resized(1170.0);

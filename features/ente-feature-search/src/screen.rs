@@ -90,6 +90,14 @@ impl SearchScreen {
     /// One press/key handler: step and queue the effects for the shell.
     pub fn push(&mut self, event: SearchEvent) {
         let effects = self.dispatch(event);
+        // One timer slot: a newer schedule replaces every queued one (no stale queries stack).
+        if effects
+            .iter()
+            .any(|effect| matches!(effect, SearchEffect::ScheduleSuggestions { .. }))
+        {
+            self.outbox
+                .retain(|effect| !matches!(effect, SearchEffect::ScheduleSuggestions { .. }));
+        }
         self.outbox.extend(effects);
     }
     /// Drains the effects the shell still has to run.
@@ -142,11 +150,9 @@ impl SearchScreen {
             false
         }
     }
-
     pub fn measured(&self) -> bool {
         self.grid_width > 0.0
     }
-
     pub fn columns(&self) -> usize {
         columns_for(self.grid_width)
     }
