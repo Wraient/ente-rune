@@ -239,3 +239,40 @@ fn locking_hidden_retires_the_page_and_memberships() {
         assert!(rt.find("hidden-tile-103").is_none());
     });
 }
+
+#[test]
+fn hidden_album_refreshes_after_trash_and_sign_out_drops_the_new_window() {
+    with_album(|rt, wake| {
+        open_hidden_album(rt, wake);
+        click(rt, "hidden-tile-103");
+        click(rt, "hidden-trash");
+        click(rt, "gallery-ops-confirm-confirm");
+        wait_for_signal(
+            rt,
+            wake,
+            "hidden album after trash",
+            |s| matches!(s.album.page(), Page::Ready(w) if w.header.file_count == 2),
+        );
+        assert!(rt.find("hidden-tile-103").is_none());
+        assert!(rt.state.hidden.selection.is_empty());
+        assert!(!rt.state.hidden.body.items().iter().any(|item| item.file.id == 103));
+        rt.update(|s, _| s.album.seek(1, 0.0));
+        wait_for_signal(
+            rt,
+            wake,
+            "next hidden window",
+            |s| matches!(s.album.page(), Page::Ready(w) if w.offset == 1),
+        );
+        click(rt, "hidden-tile-101");
+        let [file] = rt.state.hidden.selection.as_slice() else {
+            panic!("expected a selected membership")
+        };
+        assert_eq!((file.id, file.collection_id), (101, 42));
+        rt.state.test_event = Some(EngineEvent::AuthChanged(ente_sync::auth::AuthState::SignedOut));
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(rt.state.album.page(), Page::Closed));
+        assert!(rt.state.hidden.body.items().is_empty());
+        assert!(rt.state.hidden.selection.is_empty());
+        assert!(rt.state.album.thumbs.model.tiles.window.is_empty());
+    });
+}
