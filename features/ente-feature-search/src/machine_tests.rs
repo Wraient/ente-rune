@@ -635,5 +635,9 @@ fn engine_search_suggestions_and_results() {}
 fn search_screen_renders_every_state() {}
 
 #[test]
+#[ignore = "S3: the shell drops answers from the previous session generation before they reach the reset machine"]
+fn shell_drops_answers_from_the_previous_session() {}
+
+#[test]
 #[ignore = "S3: shell shortcut and dialog wiring, then the agent search journey"]
 fn shell_wires_search_and_agent_journey() {}

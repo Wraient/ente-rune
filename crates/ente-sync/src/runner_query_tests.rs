@@ -323,15 +323,20 @@ async fn oversized_search_text_is_refused_before_work_starts() -> Result<()> {
         },
     });
     let events = drain(&runner);
-    assert!(
-        matches!(
-            &events[..],
-            [Event::QueryAnswer {
-                result: Err(QueryFailure::TooLarge),
-                ..
-            }]
-        ),
-        "an oversized search text is one terminal refusal: {events:?}"
+    let [
+        Event::QueryAnswer {
+            query: Query::SearchSuggestions { text },
+            result: Err(QueryFailure::TooLarge),
+            ..
+        },
+    ] = &events[..]
+    else {
+        panic!("an oversized search text is one terminal refusal: {events:?}");
+    };
+    assert_eq!(
+        text.len(),
+        crate::MAX_SEARCH_TEXT_BYTES,
+        "the refusal echoes a bounded query, never the oversized paste"
     );
     assert!(runner.queries.is_empty(), "the refusal spawns no read");
     runner.teardown().await;

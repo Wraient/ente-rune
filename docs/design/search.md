@@ -119,8 +119,9 @@ queue can never drop the answer a dialog is waiting on. A store failure answers
 `QueryFailure::Store`; a caller-supplied search string over `MAX_SEARCH_TEXT_BYTES = 256`
 (UTF-8 bytes, capped on a boundary by the dialog before it sends) is refused at admission with
 the terminal `QueryFailure::TooLarge`, before the runner clones or spawns the query, so sixteen
-in-flight requests cannot retain megabytes of pasted text. Nothing search-specific enters
-`QueryFailure` with text.
+in-flight requests cannot retain megabytes of pasted text. The refusal echoes a query copy whose
+search text is cut to the same 256-byte bound, so the non-evictable answer cannot retain the
+rejected paste either. Nothing search-specific enters `QueryFailure` with text.
 
 Matching contract for S1 (official citations above): exclude trashed, skipped and
 hidden-membership files; include archived files and archived albums; match text case-insensitively
@@ -187,7 +188,7 @@ constants.
 |---|---|---|
 | S1 | `crates/ente-store/src/search.rs`, `crates/ente-store/src/lib.rs`, `crates/ente-store/src/migration_007.sql` (new), `crates/ente-store/src/store_query_tests.rs`, `crates/ente-sync/src/search.rs` (new), `crates/ente-sync/src/search_tests.rs` (new), `crates/ente-sync/src/query.rs`, `crates/ente-sync/src/replica.rs`, `crates/ente-sync/src/query_fixtures.rs`, `crates/ente-sync/src/query_tests.rs`, `crates/ente-sync/src/lib.rs` | Real matcher and pages behind replica fixtures: caption column + migration and sync fill; text start-or-boundary match over title/caption (+ numeric id); album result pages; date parser (month/year/day + four holidays) and local-component conversion with `jiff`; file kinds; hidden/trash/skipped exclusion; counts, first three previews; bounded pages and `next_offset`. Pin every rule with a mutation table |
 | S2 | `features/ente-feature-search/src/screen.rs` (new), `features/ente-feature-search/src/view.rs` (new), `features/ente-feature-search/src/view_tests.rs` (new), `features/ente-feature-search/src/fixture.rs` (new), `features/ente-feature-search/src/lib.rs`, `features/ente-feature-search/Cargo.toml` | The dialog (input, suggestion rows with covers/previews and counts, loading/empty/failed/hint, focus and key mapping), the result grid and its "Search results" header, and named headless scenes `search-empty`, `search-suggestions`, `search-results`, `search-results-empty`, `search-failed` (light and dark). The shell (S3) runs the timer/query effects and registers scenes and baselines |
-| S3 | `apps/desktop/src/search_link.rs` (new), `apps/desktop/src/search_link_tests.rs` (new), `apps/desktop/src/lib.rs`, `apps/desktop/src/chrome.rs`, `apps/desktop/src/wiring.rs`, `apps/desktop/src/mock_search_tests.rs` (new), `apps/desktop/Cargo.toml`, `tests/agent/search-mock.jsonl` (new), `tests/visual/baselines/` | Last, after S1/S2 merge: rail Search and Ctrl/Cmd+K open the dialog; effect draining (one timer slot replacing the previous, query sends, answer routing by owner/ticket/query); the result body replaces the section body; leaving a destination drops search; scenes and baselines; agent journey: open with the shortcut, type a caption, choose the text suggestion, open the result grid, pick an album suggestion, leave to Home |
+| S3 | `apps/desktop/src/search_link.rs` (new), `apps/desktop/src/search_link_tests.rs` (new), `apps/desktop/src/lib.rs`, `apps/desktop/src/chrome.rs`, `apps/desktop/src/wiring.rs`, `apps/desktop/src/mock_search_tests.rs` (new), `apps/desktop/Cargo.toml`, `tests/agent/search-mock.jsonl` (new), `tests/visual/baselines/` | Last, after S1/S2 merge: rail Search and Ctrl/Cmd+K open the dialog; effect draining (one timer slot replacing the previous, query sends, answer routing by owner/ticket/query, and the session-generation fence that drops answers from a previous session before the reset machine sees them); the result body replaces the section body; leaving a destination drops search; scenes and baselines; agent journey: open with the shortcut, type a caption, choose the text suggestion, open the result grid, pick an album suggestion, leave to Home |
 
 ## Reachability: every user action to its data
 
@@ -249,5 +250,5 @@ constants.
 
 No product behaviour: the store stubs answer empty, nothing sends `SearchSuggestions` or
 `SearchResults`, and there is no view, scene or shell wiring yet (S1–S3). Transition tests pin
-the pure machine (17 passing, 3 ignored slice stubs). Engine round-trips, the real matcher, the
+the pure machine (17 passing, 4 ignored slice stubs). Engine round-trips, the real matcher, the
 rendered dialog and grid, the shell shortcut and the agent journey wait for their slices.

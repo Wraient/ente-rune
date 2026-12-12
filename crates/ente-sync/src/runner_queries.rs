@@ -2,8 +2,41 @@
 //! answer per admitted request. No per-slot admission state exists: two pages of one album,
 //! or two consumers with equal tickets, both complete and the answer echoes its owner and query.
 use super::*;
-use crate::MAX_SEARCH_TEXT_BYTES;
 use crate::query::{Query, QueryAnswer, QueryCancel, QueryDone, QueryFailure, QueryOwner, QueryRequest, QueryTicket};
+use crate::{MAX_SEARCH_TEXT_BYTES, SearchMatch};
+
+/// Caps a search string on the UTF-8 boundary, for the bounded echo of a refused query.
+fn bounded_text(text: &str) -> String {
+    let mut end = text.len().min(MAX_SEARCH_TEXT_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+/// A refused query is echoed with its caller text bounded, so a terminal `TooLarge` answer
+/// in the non-evictable queue cannot retain the oversized paste it refuses.
+fn bounded_echo(query: &Query) -> Query {
+    match query {
+        Query::SearchSuggestions { text } => Query::SearchSuggestions {
+            text: bounded_text(text),
+        },
+        Query::SearchResults { matches, limit, offset } => Query::SearchResults {
+            matches: match matches {
+                SearchMatch::Text(text) => SearchMatch::Text(bounded_text(text)),
+                SearchMatch::Album { id, name } => SearchMatch::Album {
+                    id: *id,
+                    name: bounded_text(name),
+                },
+                SearchMatch::Date(date) => SearchMatch::Date(*date),
+                SearchMatch::Kind(kind) => SearchMatch::Kind(*kind),
+            },
+            limit: *limit,
+            offset: *offset,
+        },
+        other => other.clone(),
+    }
+}
 
 /// Concurrent queries; beyond this the caller gets a retryable `Busy` answer, never a queue.
 pub(crate) const MAX_QUERY_TASKS: usize = 16;
@@ -20,7 +53,7 @@ impl Runner {
             _ => false,
         };
         if oversized {
-            self.answer_query(owner, ticket, query, Err(QueryFailure::TooLarge));
+            self.answer_query(owner, ticket, bounded_echo(&query), Err(QueryFailure::TooLarge));
             return;
         }
         let Some(session) = self.scheduler.session().cloned() else {
