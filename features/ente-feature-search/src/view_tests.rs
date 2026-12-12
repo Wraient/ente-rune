@@ -7,7 +7,7 @@
 use ente_store::File as StoreFile;
 use ente_sync::MAX_SEARCH_TEXT_BYTES;
 use ente_sync::{SearchMatch, SearchResults};
-use rune::{Key, KeyEvent};
+use rune::{Key, KeyEvent, Pixels};
 
 use crate::fixture;
 use crate::machine::{DialogPhase, Results, ResultsPhase, SearchEffect, SearchEvent, SearchState};
@@ -238,6 +238,54 @@ fn memory_counts_match_the_official_plural_and_grouping() {
     assert_eq!(memories(1), "1 memory");
     assert_eq!(memories(406), "406 memories");
     assert_eq!(memories(10_000), "10,000 memories");
+}
+
+#[test]
+fn leaving_search_drops_queued_work() {
+    let mut screen = SearchScreen::new();
+    screen.push(SearchEvent::OpenRequested);
+    screen.take_effects();
+    screen.push(SearchEvent::InputChanged { text: "ch".into() });
+    screen.open(101);
+    screen.push(SearchEvent::SessionEnded);
+    assert!(screen.take_effects().is_empty(), "no query survives sign-out");
+    assert_eq!(screen.take_opened(), None, "no viewer request survives sign-out");
+
+    let mut screen = fixture::search_scene("search-results");
+    screen.open(101);
+    screen.push(SearchEvent::ExitRequested);
+    assert_eq!(screen.take_opened(), None, "leaving search drops the viewer request");
+}
+
+#[test]
+fn visible_thumbs_survive_the_byte_cap() {
+    let mut screen = SearchScreen::new();
+    screen.resized(1170.0);
+    screen.set_state(SearchState::Showing {
+        results: showing((1..=6).map(file).collect(), 6, None),
+        next_attempt: 2,
+    });
+    let pixels = || {
+        let pixels = Pixels::new();
+        pixels.set(1450, 1450, vec![0u8; 1450 * 1450 * 4]);
+        pixels
+    };
+    // A ring thumb goes first; the six on-screen tiles then exceed ACTIVE_BYTES together.
+    screen.set_thumb(99, pixels());
+    screen.set_visible_rows(0..1);
+    for id in 1..=6 {
+        screen.set_thumb(id, pixels());
+    }
+    assert_eq!(screen.thumb_count(), 6);
+    assert!(screen.thumb(99).is_none(), "the off-screen ring thumb is evicted");
+    assert!(
+        (1..=6).all(|id| screen.thumb(id).is_some()),
+        "every on-screen thumb stays"
+    );
+    assert!(
+        screen.thumb_bytes() > ente_media::ACTIVE_BYTES,
+        "the visible set scales the cap"
+    );
 }
 
 // ---------------------------------------------------------------------------

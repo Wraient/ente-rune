@@ -1,13 +1,13 @@
 //! Rendering for the search dialog and result grid over [`crate::screen::SearchScreen`].
 //!
 //! Official at rev `82415edd`, `SearchBar.tsx`: the 621 pt card with 20 pt padding, radius 20
-//! and `rgba(0,0,0,0.55)` backdrop (`:152-191`); the 52 pt control with the search glyph and
-//! `search_hint` (`:548-565,685-707`); the 320 pt menu list 24 pt below the control (`:570-591`);
-//! 56 pt rows with a 40 pt cover or glyph, `type · count`, up to three 36 pt previews and the
-//! chevron (`:763-868`); the "↑ ↓ to navigate · Enter to select" footer (`:460-479`); the duck
-//! and `search_no_matches`/`search_try_another` when nothing matches (`:505-529`). The grid is
-//! the gallery's, headed `Search results` (`components/gallery/index.tsx:57-100`), with the
-//! album empty state when empty (`FileList.tsx:373-383`, `AlbumEmptyState.tsx:9-119`).
+//! and `rgba(0,0,0,0.55)` backdrop (`:152-191`); the 52 pt control with the `search_hint`
+//! placeholder (`:548-565,685-707`); the 320 pt menu list 24 pt below (`:570-591`); 56 pt rows
+//! with a 40 pt cover or glyph, `type · count`, up to three 36 pt previews and the chevron
+//! (`:763-868`); the "↑ ↓ to navigate · Enter to select" footer (`:460-479`); the duck and
+//! `search_no_matches`/`search_try_another` (`:505-529`). The grid is the gallery's, headed
+//! `Search results` (`components/gallery/index.tsx:57-100`), with the album empty state
+//! (`FileList.tsx:373-383`, `AlbumEmptyState.tsx:9-119`).
 
 use std::borrow::Cow;
 
@@ -78,8 +78,7 @@ pub fn search_view<S: 'static>(
     root
 }
 
-/// The result header: `Search results` over the chosen suggestion's label and full match
-/// count (`components/gallery/index.tsx:57-100`; the sort menu is a recorded gap).
+/// `Search results` over the chosen suggestion's label and full count (sort menu: gap).
 fn header(results: &Results, p: &Palette) -> El {
     col()
         .key("search-header")
@@ -87,7 +86,6 @@ fn header(results: &Results, p: &Palette) -> El {
         .px(space::GRID_PADDING)
         .pt(12.0)
         .pb(12.0)
-        .gap(2.0)
         .child(
             text("Search results")
                 .key("search-results-title")
@@ -109,7 +107,6 @@ fn header(results: &Results, p: &Palette) -> El {
         )
 }
 
-/// The app's `Couldn't load …` + `Try again` banner (trash/hidden pattern).
 fn error_banner<S: 'static>(p: &Palette, lens_mut: fn(&mut S) -> &mut SearchScreen) -> El {
     let palette = *p;
     row()
@@ -185,7 +182,10 @@ fn grid<S: 'static>(
         )
         .virtual_rows_version(s.rows_version)
         .virtual_overscan(0.35, 0.2)
-        .on_visible_rows(move |s: &mut S, range| lens_mut(s).request_more_if_at_end(range.end))
+        .on_visible_rows(move |s: &mut S, range| {
+            lens_mut(s).set_visible_rows(range.clone());
+            lens_mut(s).request_more_if_at_end(range.end)
+        })
 }
 
 fn grid_row<S: 'static>(s: &SearchScreen, p: &Palette, index: usize, lens_mut: fn(&mut S) -> &mut SearchScreen) -> El {
@@ -592,7 +592,6 @@ fn suggestion_row<S: 'static>(
     contents.child(icon(&CHEVRON, 12.0).color(palette.text_muted))
 }
 
-/// A 40 pt album cover or 36 pt preview; the empty fill shows while its thumb is pending.
 fn thumb_box(s: &SearchScreen, file: Option<&StoreFile>, index: usize, size: f32, corner: f32, p: &Palette) -> El {
     let mut box_el = el()
         .key(format!("search-thumb-{index}-{}", file.map_or(0, |file| file.id)))
