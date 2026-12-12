@@ -257,5 +257,5 @@ constants.
 
 No product behaviour: the store stubs answer empty, nothing sends `SearchSuggestions` or
 `SearchResults`, and there is no view, scene or shell wiring yet (S1–S3). Transition tests pin
-the pure machine (22 passing, 4 ignored slice stubs). Engine round-trips, the real matcher, the
+the pure machine (23 passing, 4 ignored slice stubs). Engine round-trips, the real matcher, the
 rendered dialog and grid, the shell shortcut and the agent journey wait for their slices.

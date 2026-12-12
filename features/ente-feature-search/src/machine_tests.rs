@@ -381,6 +381,37 @@ fn suggestion_failure_shows_failed_and_retry_uses_the_live_input() {
 }
 
 #[test]
+fn truncated_suggestions_keep_the_flag() {
+    let mut s = SearchState::Composing {
+        input: "x".into(),
+        phase: DialogPhase::Searching { attempt: 1 },
+        results: None,
+        next_attempt: 2,
+    };
+    assert!(
+        step_search(
+            &mut s,
+            SearchEvent::SuggestionsAnswered {
+                attempt: 1,
+                result: Ok(SearchSuggestions {
+                    suggestions: vec![suggestion(text("x"), "x", 40)],
+                    truncated: true,
+                }),
+            },
+        )
+        .is_empty()
+    );
+    let SearchState::Composing {
+        phase: DialogPhase::Ready { truncated, .. },
+        ..
+    } = &s
+    else {
+        panic!("expected ready: {s:?}");
+    };
+    assert!(truncated, "the engine's cap flag reaches the view");
+}
+
+#[test]
 fn unhandled_pairs_stay_quiet() {
     let events = || {
         vec![
