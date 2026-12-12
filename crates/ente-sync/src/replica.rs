@@ -85,7 +85,21 @@ pub fn file_changes(
     user_id: i64,
     skipped: &mut Vec<i64>,
 ) -> Result<Vec<FileChange>> {
+    Ok(file_changes_with_captions(page, key, user_id, skipped)?.0)
+}
+
+/// [`file_changes`] plus each readable file's caption from public magic metadata
+/// (`vendor/ente/photos/src/files.rs:27,185`), which sync writes to `files.caption`
+/// (migration 007) so search never decrypts envelopes per query. Deleted and skipped
+/// files carry no caption row.
+pub fn file_changes_with_captions(
+    page: Vec<client::File>,
+    key: &Key,
+    user_id: i64,
+    skipped: &mut Vec<i64>,
+) -> Result<(Vec<FileChange>, Vec<(i64, Option<String>)>)> {
     let mut changes = Vec::with_capacity(page.len());
+    let mut captions = Vec::new();
     for remote in page {
         let id = remote.id;
         let file = if remote.is_deleted() {
@@ -97,6 +111,7 @@ pub fn file_changes(
                 skipped.push(id);
                 continue;
             };
+            captions.push((id, f.caption.clone()));
             Some(File {
                 id,
                 owner_id: remote.owner_id,
@@ -114,7 +129,7 @@ pub fn file_changes(
             remote_json: serde_json::to_string(&remote)?,
         });
     }
-    Ok(changes)
+    Ok((changes, captions))
 }
 
 /// Per gallery generation, the bounded set of ids already reported removed. After every
@@ -217,6 +232,10 @@ pub async fn sync(
     ledger: Arc<Mutex<RemovalLedger>>,
 ) -> Result<()> {
     let mut skipped = Skipped::default();
+    // One-time caption backfill for rows synced before migration 007 (diff cursors
+    // never resend them); a no-op once done. Runs here, on the sync task's blocking
+    // pool, before any diff stage commits new rows.
+    crate::search::caption_backfill(session.clone(), store.clone()).await?;
     let result = sync_stages(session, &store, events, &mut skipped, epoch, &ledger).await;
     skipped.report(events);
     let changed = result?;
@@ -327,11 +346,15 @@ async fn sync_stages(
             let key = key.clone();
             let user_id = session.user_id;
             let mut skipped_here = Vec::new();
-            let (changes, skipped_here) = tokio::task::spawn_blocking(move || {
-                file_changes(page.files, &key, user_id, &mut skipped_here).map(|c| (c, skipped_here))
+            let (changes, captions, skipped_here) = tokio::task::spawn_blocking(move || {
+                file_changes_with_captions(page.files, &key, user_id, &mut skipped_here)
+                    .map(|(c, captions)| (c, captions, skipped_here))
             })
             .await??;
             let removed = lock(store).apply_files(collection.id, &changes, &skipped_here, next)?;
+            if !captions.is_empty() {
+                lock(store).set_captions(&captions, None, false)?;
+            }
             let committed = !changes.is_empty() || !skipped_here.is_empty();
             if committed {
                 changed = true;
