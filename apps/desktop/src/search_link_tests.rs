@@ -48,8 +48,10 @@ fn open_enters_search_and_dismiss_returns_to_the_previous_section() {
 
 #[test]
 fn open_is_refused_while_settings_is_open() {
-    let mut s = State::default();
-    s.section = Section::Settings;
+    let mut s = State {
+        section: Section::Settings,
+        ..State::default()
+    };
     assert!(!open(&mut s), "SearchBar.tsx:98-110: no dialog over Settings");
     assert_eq!(s.section, Section::Settings);
     assert!(matches!(s.search.state(), SearchState::Idle { .. }));
