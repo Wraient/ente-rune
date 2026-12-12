@@ -35,7 +35,7 @@ pub(crate) async fn fetch(
     fn error(_: impl std::fmt::Display) -> ViewerFailure {
         ViewerFailure::Transient
     }
-    if !lock(&store).is_visible(ticket.file_id).map_err(error)? {
+    if !lock(&store).is_viewable(ticket.file_id).map_err(error)? {
         return Err(ViewerFailure::Permanent);
     }
     let (remote, key) = media::envelope(&store, &session, ticket.file_id).map_err(error)?;
@@ -159,7 +159,7 @@ pub(crate) async fn fetch(
     // Publish-time gate on the blocking worker (never the dispatcher): sync may
     // have hidden or removed the file while this fetch streamed. A rejection
     // drops the lease with the file; a store error stays retryable.
-    match lock(&store).is_visible(ticket.file_id) {
+    match lock(&store).is_viewable(ticket.file_id) {
         Ok(true) => {}
         Ok(false) => return Err(ViewerFailure::Permanent),
         Err(_) => return Err(ViewerFailure::Transient),

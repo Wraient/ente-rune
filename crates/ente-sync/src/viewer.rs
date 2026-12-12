@@ -77,7 +77,7 @@ struct Backend {
 impl FetchBackend for Backend {
     fn visible(&self, file_id: i64) -> Result<bool, ViewerFailure> {
         lock(&self.store)
-            .is_visible(file_id)
+            .is_viewable(file_id)
             .map_err(|_| ViewerFailure::Transient)
     }
     fn fetch(

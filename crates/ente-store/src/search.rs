@@ -118,7 +118,7 @@ pub struct SearchResults {
 /// collection (`reducer.ts:598-606` via `services/search/index.ts:47-52`), not itself
 /// hidden, and a member of at least one non-skipped collection. Archived files and
 /// archived-album members stay searchable (only hidden is removed from the index).
-const SEARCHABLE_FILE: &str = "f.visibility<>'hidden'
+pub(crate) const SEARCHABLE_FILE: &str = "f.visibility<>'hidden'
     AND NOT EXISTS (SELECT 1 FROM trash t WHERE t.file_id=f.id)
     AND NOT EXISTS (SELECT 1 FROM skipped_files s WHERE s.file_id=f.id)
     AND NOT EXISTS (SELECT 1 FROM memberships h JOIN collections hc ON hc.id=h.collection_id
