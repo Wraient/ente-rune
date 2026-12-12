@@ -190,7 +190,7 @@ pub(crate) enum Answer {
     Resent,
     /// A login's session, or the post-recovery session still owing its password reset.
     SignedIn(Arc<Client>, CredentialStorage, Option<Box<PendingPasswordReset>>),
-    PasswordChanged,
+    PasswordChanged(Box<KeyAttributes>),
     Outcome(AuthOutcome),
 }
 pub(crate) enum ExecutionState {

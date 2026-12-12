@@ -60,7 +60,7 @@ impl AuthEnv {
         tokio::runtime::Handle::current().block_on(self.barrier.during());
         self.gate.wipe(|| clear_local(&self.store, &self.config.cache_dir))?;
         let pending = password_reset.then(|| Box::new(PendingPasswordReset::from_account(account)));
-        let (client, storage) = self.vault.save(account)?;
+        let (client, storage) = self.vault.save_login(account, password_reset)?;
         Ok(Answer::SignedIn(Arc::new(client), storage, pending))
     }
 }

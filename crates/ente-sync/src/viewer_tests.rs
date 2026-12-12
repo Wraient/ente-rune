@@ -529,6 +529,7 @@ fn blocking_fetch_admission_rechecks_absolute_clock() {
                 ente_core::http::ApiConfig::new("https://test.invalid".into()),
             ),
             production: false,
+            verifier: Default::default(),
             token: ente_core::crypto::SecretString::new("test-token".into()),
         });
         let store = Arc::new(Mutex::new(ente_store::Store::memory().unwrap()));

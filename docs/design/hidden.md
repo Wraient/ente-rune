@@ -82,12 +82,13 @@ answers `Event::PasswordVerified { attempt, ok }`, which the shell maps
 to `ReauthAnswered { attempt, ok, now }`; a failed answer stays
 Prompting for another try, as official keeps the dialog open on a bad
 password. H1 implements the command in `crates/ente-sync/src/account.rs`:
-fetch `GET /users/session-validity/v2` → `keyAttributes`
-(`vendor/ente/accounts/src/models.rs:262`), derive the KEK (argon2id
-over `kekSalt` at the stored limits, the `verify-master-password.ts:36-48`
-step), secretbox-decrypt `encryptedKey` (`:80-98`); `ok` is exactly
-"decrypts". Until H1 the stub answers `ok: false`, so the gate cannot
-open. The app-lock prompt remains the tracked ledger gap (no app lock
+use the session's saved attributes offline
+(`web/apps/photos/src/components/AuthenticateUser.tsx:35-58,71-77` at `82415edd`),
+derive the KEK with Argon2id over `kekSalt` at the stored limits, then
+secretbox-decrypt `encryptedKey`
+(`web/packages/accounts/services/verify-master-password.ts:36-48,80-93`).
+A legacy session without attributes resumes but needs a fresh sign-in to unlock Hidden.
+The app-lock prompt remains the tracked ledger gap (no app lock
 exists yet); when it lands it answers the same event. Navigation away
 keeps the window; sign-out forgets it (`SessionEnded`).
 
@@ -161,7 +162,7 @@ expired. The unhide selector carries its own identity
 
 | Slice | Files owned | Scope |
 |---|---|---|
-| H1 | `crates/ente-sync/src/mutate.rs`, `crates/ente-sync/src/mutate_tests.rs`, `crates/ente-sync/src/account.rs`, `crates/ente-sync/src/account_tests.rs` (new), `crates/ente-sync/src/runner.rs`, `crates/ente-sync/src/events.rs` | Real `HideFiles`/`UnhideFiles` behind a mock server: default-hidden find-or-create, per-carried-source move/remove grouping (skip default-hidden source), key re-wrap, legacy own-hidden clear on unhide, batching, partial-commit retry skip, one terminal reply each, sync-after-mutation reconcile; `VerifyPassword` execution (session-validity fetch, KEK derive, secretbox decrypt) behind the same mock |
+| H1 | `crates/ente-sync/src/mutate.rs`, `crates/ente-sync/src/mutate_tests.rs`, `crates/ente-sync/src/account.rs`, `crates/ente-sync/src/account_tests.rs` (new), `crates/ente-sync/src/runner.rs`, `crates/ente-sync/src/events.rs` | Real `HideFiles`/`UnhideFiles` behind a mock server: default-hidden find-or-create, per-carried-source move/remove grouping (skip default-hidden source), key re-wrap, legacy own-hidden clear on unhide, batching, partial-commit retry skip, one terminal reply each, sync-after-mutation reconcile; `VerifyPassword` execution offline (saved attributes, KEK derivation, secretbox decryption) |
 | H2 | `features/ente-feature-hidden/src/screen.rs` (new), `view.rs` (new), `view_tests.rs` (new), `fixture.rs` (new), `machine.rs`, `step.rs`, `machine_tests.rs`, `lib.rs`, `Cargo.toml`, `features/ente-feature-gallery/src/selection.rs`, `features/ente-feature-gallery/src/view.rs`, `apps/desktop/src/trash_link.rs` (intent `match` arm only), `tests/visual/baselines/` | Hidden screen (Hidden items grid over `Query::Hidden`, hidden-albums list over `Query::Albums { Hidden }` filtering `kind == CollectionKind::Hidden`, album files via `AlbumFiles`), selection bar in hidden mode (Unhide opening the destination selector, Move to trash through the shell's trash path, Hide entry points in All/album/search), password dialog (secure buffer, explicit verifying phase, reveal reset per prompt, sends `VerifyPassword`); scenes registered by H3. Deferred bar actions are parity gaps in [`docs/parity/ledger.md`](../parity/ledger.md) |
 | H3 | `apps/desktop/src/hidden_link.rs` (new), `apps/desktop/src/lib.rs`, `apps/desktop/src/sidebar.rs`, `apps/desktop/src/trash_link.rs` (slot/drain re-edit after H2), `apps/desktop/src/wiring.rs`, `apps/desktop/src/mock_trash_tests.rs`, `apps/desktop/src/mock_accounts_tests.rs`, `apps/desktop/Cargo.toml`, `tests/visual/baselines/` | Last, after H1/H2 merge: sidebar Hidden entry through the gate, effect draining (serialized mutations, replies routed to issuer), `PasswordVerified` routing to the gate, gallery Hide/Unhide intents, move-files/remove-files in the desktop mock, agent journey, baselines |
 

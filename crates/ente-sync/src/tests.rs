@@ -201,6 +201,7 @@ async fn serve_cached_thumbnail(store: Store) -> Result<Option<Vec<u8>>> {
             ApiConfig::new("https://test.invalid".into()),
         ),
         production: false,
+        verifier: Default::default(),
         token: ente_core::crypto::SecretString::new("test-token".into()),
     };
     media::thumbnail(
@@ -575,6 +576,7 @@ async fn committed_collection_removal_is_reported_before_following_page_fails() 
         )?,
         thumbnails: ente_core::http::Api::new(ente_core::http::Http::new()?, ApiConfig::new(origin)),
         production: false,
+        verifier: Default::default(),
         token: ente_core::crypto::SecretString::new("test-token".into()),
     };
     let store = Arc::new(Mutex::new(replica_with_file(33)?));

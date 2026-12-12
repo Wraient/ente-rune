@@ -282,6 +282,7 @@ async fn viewer_engine_fetch_with(case: ViewerTransfer, blob_accept_timeout: Dur
         )?,
         thumbnails: Api::new(Http::new()?, ApiConfig::new(origin.clone())),
         production: false,
+        verifier: Default::default(),
         token: ente_core::crypto::SecretString::new("test-token".into()),
     });
     runner.scheduler = Scheduler::new(Some(client));

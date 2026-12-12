@@ -4,17 +4,7 @@ use anyhow::Context;
 fn private_fallback_roundtrip_endpoint_binding_and_clear() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let vault = Vault::with_entry(None, dir.path(), "https://test.invalid", true);
-    let saved = SavedSession {
-        origin: vault.origin.clone(),
-        user_id: 7,
-        token: "test-token".into(),
-        master_key: vec![1; 32],
-        secret_key: vec![2; 32],
-        recovery_key: vec![3; 32],
-        generation: 0,
-        epoch: None,
-    };
-    private_write(&vault.fallback, serde_json::to_string(&saved)?.as_bytes())?;
+    private_write(&vault.fallback, saved(7, 0)?.as_bytes())?;
     let loaded = vault.load()?.unwrap();
     assert_eq!(loaded.user_id, 7);
     assert_eq!(loaded.master_key.as_bytes(), &[1; 32]);
@@ -50,6 +40,7 @@ fn saved(user_id: i64, generation: u64) -> Result<String> {
         master_key: vec![1; 32],
         secret_key: vec![2; 32],
         recovery_key: vec![3; 32],
+        verifier: None,
         generation,
         epoch: None,
     })?)
@@ -524,7 +515,8 @@ fn keyring_save_is_rolled_back_when_the_old_fallback_cannot_be_removed() -> Resu
 
 #[path = "session_test_support.rs"]
 mod support;
-use support::{AfterSet, DeleteFailingCredential, delete_failing_vault, test_account};
+use crate::test_support::test_account;
+use support::{AfterSet, DeleteFailingCredential, delete_failing_vault};
 
 #[test]
 fn failed_save_with_failed_rollback_never_resumes() -> Result<()> {

@@ -390,7 +390,14 @@ impl Runner {
                 self.auth = auth::step(&self.auth, AuthEvent::Challenge(previous.clone())).0;
                 AuthOutcome::ResendSent
             }
-            Answer::PasswordChanged => {
+            Answer::PasswordChanged(attrs) => {
+                if let Some(client) = self.scheduler.session().cloned() {
+                    let vault = self.vault.clone();
+                    let result = tokio::task::spawn_blocking(move || vault.finish_reset(&client, &attrs)).await;
+                    if let Err(error) = result.map_err(anyhow::Error::from).and_then(|r| r) {
+                        self.events.error(Operation::SaveSession, error);
+                    }
+                }
                 self.flow = FlowState::Empty;
                 self.auth = auth::step(&self.auth, AuthEvent::Challenge(previous.clone())).0;
                 AuthOutcome::PasswordChanged

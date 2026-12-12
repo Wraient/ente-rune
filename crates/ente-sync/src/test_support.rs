@@ -52,3 +52,31 @@ pub(crate) fn test_vault_with_session(data_dir: &Path, origin: &str, user_id: i6
     vault.store(&session::fixture_session_json(origin, user_id)?)?;
     Ok(vault)
 }
+
+#[cfg(test)]
+pub(crate) fn test_account(user_id: i64) -> ente_accounts::AuthenticatedAccount {
+    ente_accounts::AuthenticatedAccount {
+        user_id,
+        key_attributes: ente_accounts::KeyAttributes {
+            kek_salt: String::new(),
+            encrypted_key: String::new(),
+            key_decryption_nonce: String::new(),
+            public_key: String::new(),
+            encrypted_secret_key: String::new(),
+            secret_key_decryption_nonce: String::new(),
+            mem_limit: 0,
+            ops_limit: 0,
+            master_key_encrypted_with_recovery_key: None,
+            master_key_decryption_nonce: None,
+            recovery_key_encrypted_with_master_key: None,
+            recovery_key_decryption_nonce: None,
+        },
+        secrets: ente_accounts::AccountSecrets {
+            token: b"test-token".to_vec(),
+            master_key: vec![1; 32],
+            secret_key: vec![2; 32],
+            public_key: vec![],
+        },
+        recovery_key: "ab".repeat(32),
+    }
+}

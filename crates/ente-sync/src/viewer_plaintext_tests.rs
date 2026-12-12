@@ -386,6 +386,7 @@ async fn install_failure_through_fetch_child() -> Result<()> {
         )?,
         thumbnails: Api::new(Http::new()?, ApiConfig::new("https://test.invalid".into())),
         production: false,
+        verifier: Default::default(),
         token: ente_core::crypto::SecretString::new("test-token".into()),
     });
     let (progress, _) = tokio::sync::watch::channel(crate::FetchProgress::Preparing);

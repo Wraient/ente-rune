@@ -15,10 +15,13 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 #[cfg(test)]
 #[path = "session_faults.rs"]
 mod faults;
+#[path = "session_password.rs"]
+mod password;
 #[cfg(test)]
 pub(crate) use faults::Fault;
 #[cfg(test)]
 use faults::FaultQueue;
+pub(crate) use password::PasswordVerifier;
 
 #[derive(Serialize, Deserialize, ZeroizeOnDrop)]
 struct SavedSession {
@@ -28,6 +31,8 @@ struct SavedSession {
     master_key: Vec<u8>,
     secret_key: Vec<u8>,
     recovery_key: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verifier: Option<PasswordVerifier>,
     /// One more than the newest generation in either backend at save time, so the
     /// newest save wins without trusting the wall clock. Older records lack it (0).
     #[serde(default)]
@@ -61,6 +66,7 @@ pub struct Client {
     pub session: Session,
     pub thumbnails: Api,
     pub production: bool,
+    pub(crate) verifier: std::sync::OnceLock<PasswordVerifier>,
     /// Wire auth token, retained for the blocking upload transport.
     pub(crate) token: SecretString,
 }
@@ -393,27 +399,6 @@ impl Vault {
         }
     }
 
-    /// Reports where the session was saved, if anywhere.
-    pub fn save(&self, account: &AuthenticatedAccount) -> Result<(Client, CredentialStorage)> {
-        let (epoch, generation) = self.reserve_generation()?;
-        let saved = SavedSession {
-            origin: self.origin.clone(),
-            user_id: account.user_id,
-            token: b64::encode_url_safe(&account.secrets.token),
-            master_key: account.secrets.master_key.clone(),
-            secret_key: account.secrets.secret_key.clone(),
-            recovery_key: ente_accounts::auth::recovery_key_from_mnemonic_or_hex(&account.recovery_key)?.to_vec(),
-            generation,
-            epoch: Some(epoch),
-        };
-        let text = Zeroizing::new(serde_json::to_string(&saved)?);
-        // Build before committing: invalid keys or client setup must not report a
-        // failed login after its credentials have become resumable.
-        let client = saved.to_session()?;
-        let storage = self.store(&text)?;
-        Ok((client, storage))
-    }
-
     /// One record per endpoint, like the keyring entry: cleaning up another endpoint's
     /// session in the same data directory never clears this endpoint's record.
     fn tombstone(&self) -> PathBuf {
@@ -660,6 +645,7 @@ impl SavedSession {
             )?,
             thumbnails: Api::new(Http::new()?, thumb_config),
             production,
+            verifier: self.verifier.clone().map(Into::into).unwrap_or_default(),
             token: SecretString::new(self.token.clone()),
         })
     }
@@ -785,6 +771,7 @@ pub(crate) fn fixture_session_json(origin: &str, user_id: i64) -> Result<String>
         master_key: vec![1; 32],
         secret_key: vec![2; 32],
         recovery_key: vec![3; 32],
+        verifier: None,
         generation: 1,
         epoch: None,
     };

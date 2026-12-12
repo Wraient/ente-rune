@@ -214,7 +214,7 @@ async fn change_password(client: &AccountsClient, session: FlowState, password: 
     )
     .await
     {
-        Ok(_) => Ok(Output::Answer(Answer::PasswordChanged)),
+        Ok(attrs) => Ok(Output::Answer(Answer::PasswordChanged(Box::new(attrs)))),
         // Official `change-password.tsx:52-59`: insufficient memory shows the dedicated
         // `password_generation_failed` copy; every other failure shows `generic_error` over
         // the same form, so it stays retryable instead of ending the session.
