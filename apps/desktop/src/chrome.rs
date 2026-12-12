@@ -265,8 +265,8 @@ fn rail_icon(section: Section) -> &'static Icon {
         Section::Links => &icons::LINKS,
         Section::Map => &icons::MAP,
         Section::Settings => &icons::SETTINGS,
-        // Trash/Archive have no rail entry (sidebar destinations); arms keep the match total.
-        Section::Trash | Section::Archive => &icons::ALBUMS,
+        // Trash/Archive/Hidden have no rail entry (sidebar destinations); arms keep the match total.
+        Section::Trash | Section::Archive | Section::Hidden => &icons::ALBUMS,
     }
 }
 

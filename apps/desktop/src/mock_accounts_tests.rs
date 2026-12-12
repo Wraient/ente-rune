@@ -351,8 +351,9 @@ impl MockAccounts {
             "updationTime": 1_700_000_000_000_000_i64,
         });
         let trash_lib = matches!(sync, MockSync::TrashLibrary)
-            .then(|| Arc::new(Mutex::new(crate::mock_trash_tests::TrashLib::new())));
+            .then(|| Arc::new(Mutex::new(crate::mock_trash_tests::TrashLib::new(collection.clone()))));
         let bodies = MockBodies {
+            key_attributes: key_attributes.clone(),
             verify: verify_body,
             totp: totp_body,
             recovery: recovery_body,
@@ -518,6 +519,7 @@ fn hex_bytes(text: &str) -> Vec<u8> {
 }
 
 struct MockBodies {
+    key_attributes: serde_json::Value,
     verify: String,
     totp: String,
     recovery: String,
@@ -568,8 +570,17 @@ fn route(
         } else {
             Vec::new()
         };
+        let collection_id: i64 = request
+            .split("collectionID=")
+            .nth(1)
+            .and_then(|v| v.split(['&', ' ']).next())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
         match (method, path) {
             ("GET", "/collections/v2") => {
+                if let Some(lib) = &bodies.trash_lib {
+                    return ("200 OK", crate::mock_trash_tests::collections_page(lib, since));
+                }
                 return ("200 OK", serde_json::json!({"collections": album}).to_string());
             }
             // Files diff per collection and trash diff (empty unless TrashLibrary).
@@ -578,7 +589,7 @@ fn route(
                     let body = if path == "/trash/v2/diff" {
                         crate::mock_trash_tests::trash_diff(lib, since)
                     } else {
-                        crate::mock_trash_tests::files_diff(lib, since)
+                        crate::mock_trash_tests::files_diff(lib, collection_id, since)
                     };
                     return ("200 OK", body);
                 }
@@ -734,6 +745,10 @@ fn route(
                 .to_string(),
             )
         }
+        ("GET", "/users/session-validity/v2") => (
+            "200 OK",
+            serde_json::json!({"hasSetKeys": true, "keyAttributes": bodies.key_attributes}).to_string(),
+        ),
         ("POST", "/users/logout") => ("200 OK", "{}".into()),
         _ => ("404 Not Found", "{\"code\":\"NOT_FOUND\"}".into()),
     }

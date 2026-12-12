@@ -26,6 +26,8 @@ mod boot;
 #[cfg(test)]
 mod boot_tests;
 mod chrome;
+mod hidden_link;
+mod hidden_load;
 #[cfg(any(test, debug_assertions, feature = "tooling"))]
 mod mock_accounts_tests;
 #[cfg(any(test, debug_assertions, feature = "tooling"))]
@@ -94,7 +96,6 @@ use ente_feature_gallery::calendar_clock::{self, MidnightEffect, MidnightEvent, 
 use ente_feature_gallery::dates::Calendar;
 use ente_feature_gallery::machine::GalleryEvent;
 use ente_feature_gallery::scrubber::Overlays;
-use ente_feature_gallery::selection::SelectionActions;
 use ente_feature_upload::{UploadPanel, UploadUiEffect, UploadUiState};
 #[cfg(test)]
 use ente_sync::Config;
@@ -120,6 +121,7 @@ pub enum Section {
     Settings,
     Trash,
     Archive,
+    Hidden,
 }
 
 impl Section {
@@ -134,6 +136,7 @@ impl Section {
             Section::Settings => "rail-settings",
             Section::Trash => "rail-trash",
             Section::Archive => "rail-archive",
+            Section::Hidden => "rail-hidden",
         }
     }
 
@@ -149,6 +152,7 @@ impl Section {
             Section::Settings => "Settings",
             Section::Trash => "Trash",
             Section::Archive => "Archive",
+            Section::Hidden => "Hidden",
         }
     }
 
@@ -207,6 +211,9 @@ pub struct State {
     pub archive: ente_feature_trash::view::ArchiveScreen,
     pub gallery_ops: ente_feature_trash::FileOpsState,
     pub(crate) trash_link: trash_link::TrashLink,
+    /// The Hidden section screen + link (`hidden_link.rs`, slice H3).
+    pub hidden: ente_feature_hidden::screen::HiddenScreen,
+    pub(crate) hidden_link: hidden_link::HiddenLink,
     /// Whether the viewer screen is mounted (see [`ViewerMount`]).
     pub viewer_mount: ViewerMount,
     /// The viewer's pending wake.
@@ -303,6 +310,8 @@ impl State {
             archive: ente_feature_trash::view::ArchiveScreen::new(0, 0),
             gallery_ops: ente_feature_trash::FileOpsState::default(),
             trash_link: trash_link::TrashLink::default(),
+            hidden: ente_feature_hidden::screen::HiddenScreen::new(0),
+            hidden_link: hidden_link::HiddenLink::default(),
             auth: LoginView::default(),
             viewer: ente_feature_viewer::view::ViewerView::default(),
             viewer_mount: ViewerMount::Hidden,
@@ -528,6 +537,7 @@ pub fn spec() -> AppSpec<State> {
         }),
     ];
     scenes.extend(trash_link::scenes());
+    scenes.extend(hidden_link::scenes());
     scenes.extend(auth_scenes::scenes());
     scenes.extend(viewer_scenes::scenes());
     scenes.extend(upload_scenes::scenes());
@@ -672,8 +682,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(panel) = upload_panel(s, &p, dark, window) {
         root = root.child(panel);
     }
-    if s.section == Section::Photos
-        && let Some(dialog) = trash_dialog::gallery_ops_dialog(s, &p)
+    if matches!(s.section, Section::Photos | Section::Hidden)
+        && let Some(dialog) =
+            trash_dialog::gallery_ops_dialog(s, &p).or_else(|| trash_dialog::hidden_failed_dialog(s, &p))
     {
         root = root.child(dialog);
     }
@@ -734,14 +745,8 @@ fn card(s: &State, p: &Palette, width: Width) -> El {
             };
             // The link holds one mutation in flight and the file-ops machine ignores new
             // requests while `Pending`; render the bar's actions disabled instead of letting a
-            // second press do nothing. Exhaustive over the file-ops machine, no wildcard.
-            let actions = match s.gallery_ops {
-                ente_feature_trash::FileOpsState::Pending { .. } => SelectionActions::Pending,
-                ente_feature_trash::FileOpsState::Idle { .. }
-                | ente_feature_trash::FileOpsState::Confirming { .. }
-                | ente_feature_trash::FileOpsState::ChoosingDestination { .. }
-                | ente_feature_trash::FileOpsState::Failed { .. } => SelectionActions::Ready,
-            };
+            // second press do nothing. A hidden hide in flight disables the bar the same way.
+            let actions = hidden_link::bar_actions(s);
             ente_feature_gallery::view::view(
                 &s.gallery,
                 p,
@@ -768,6 +773,9 @@ fn card(s: &State, p: &Palette, width: Width) -> El {
             |s: &State| &s.archive,
             |s: &mut State| &mut s.archive,
         ),
+        Section::Hidden => {
+            ente_feature_hidden::hidden_view(&s.hidden, p, |s: &State| &s.hidden, |s: &mut State| &mut s.hidden)
+        }
         _ => col().key("placeholder").grow(1.0).min_h(0.0).w_full().center().child(
             text(format!("{}: coming in a later slice", s.section.title()))
                 .font(type_::BODY)

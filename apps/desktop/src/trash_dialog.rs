@@ -1,12 +1,13 @@
 //! Gallery file-ops dialogs (shell copy of the feature-private MiniDialog shape):
 //! official copy at `82415edd`, `translation.json:215-218` and `:32-33,338,1134`.
 
+use ente_feature_hidden::{HiddenOpsEvent, HiddenOpsState};
 use ente_feature_trash::machine::{ConfirmKind, FileOpsEvent, FileOpsState};
 use ente_ui::icons;
 use ente_ui::tokens::{Palette, radius, type_};
 use rune::{Color, El, col, el, icon, row, text};
 
-use crate::State;
+use crate::{Section, State};
 
 /// The gallery ops dialog when the machine awaits the user (confirm or failure).
 pub(crate) fn gallery_ops_dialog(s: &State, p: &Palette) -> Option<El> {
@@ -157,4 +158,106 @@ fn dialog_button(key: String, label: &str, primary: bool, danger: bool, p: Palet
             .child(text(label.to_owned()).font(type_::SMALL).color(p.text))
     };
     button
+}
+
+/// The hidden ops failure dialog for outside the Hidden section (a Hide
+/// started from All): the feature renders its own dialog inside Hidden
+/// (`view.rs` ops_dialog), so the shell mirrors that MiniDialog here with
+/// Try again / Cancel on the ops machine. Official toasts the failure and
+/// keeps the action available (`generic_error`, `translation.json:32-33`).
+pub(crate) fn hidden_failed_dialog(s: &State, p: &Palette) -> Option<El> {
+    if s.section != Section::Photos || !matches!(s.hidden.ops, HiddenOpsState::Failed { .. }) {
+        return None;
+    }
+    let button = |key: &str, label: &str, primary: bool, event: HiddenOpsEvent| {
+        let mut button = el()
+            .key(key.to_owned())
+            .role("button")
+            .label(label.to_owned())
+            .focusable(true)
+            .press_on_return()
+            .radius(if primary { 20.0 } else { ente_ui::tokens::radius::BUTTON })
+            .focus_ring(1.0, 2.0, p.accent)
+            .on_press(move |s: &mut State| match event {
+                HiddenOpsEvent::RetryRequested => {
+                    crate::hidden_link::retry_failed(s);
+                }
+                HiddenOpsEvent::FailureDismissed => {
+                    crate::hidden_link::dismiss_failed(s);
+                }
+                // Only the two failure events above are ever constructed here.
+                _ => {}
+            });
+        button = if primary {
+            button.min_w(104.0).h(44.0).px(20.0).center().fill(p.accent).child(
+                text(label.to_owned())
+                    .font(ente_ui::tokens::type_::BODY)
+                    .color(p.on_accent),
+            )
+        } else {
+            button
+                .px(16.0)
+                .py(8.0)
+                .fill(p.fill_faint)
+                .hover_fill(p.fill_faint_hover)
+                .child(text(label.to_owned()).font(ente_ui::tokens::type_::SMALL).color(p.text))
+        };
+        button
+    };
+    Some(
+        el().key("hidden-failed")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .fill(Color::BLACK.alpha(0.5))
+            .backdrop_blur(30.0)
+            .center()
+            .child(
+                col()
+                    .key("hidden-failed-panel")
+                    .role("dialog")
+                    .label("Something went wrong".to_owned())
+                    .modal_tx(true, move |s: &mut State, _: &mut rune::Tx| {
+                        crate::hidden_link::dismiss_failed(s);
+                    })
+                    .w_full()
+                    .max_w(440.0)
+                    .gap(16.0)
+                    .padding(24.0)
+                    .radius(ente_ui::tokens::radius::DIALOG)
+                    .fill(p.paper2)
+                    .child(
+                        row()
+                            .gap(12.0)
+                            .items_center()
+                            .child(icon(&ente_ui::icons::ALERT_CIRCLE, 28.0).color(p.text_muted))
+                            .child(
+                                text("Something went wrong".to_owned())
+                                    .font(ente_ui::tokens::type_::H6)
+                                    .color(p.text),
+                            ),
+                    )
+                    .child(
+                        text("Something went wrong, please try again".to_owned())
+                            .font(ente_ui::tokens::type_::SMALL)
+                            .color(p.text_muted)
+                            .wrap(),
+                    )
+                    .child(
+                        row()
+                            .gap(12.0)
+                            .justify_end()
+                            .child(button(
+                                "hidden-failed-cancel",
+                                "Cancel",
+                                false,
+                                HiddenOpsEvent::FailureDismissed,
+                            ))
+                            .child(button(
+                                "hidden-failed-confirm",
+                                "Try again",
+                                true,
+                                HiddenOpsEvent::RetryRequested,
+                            )),
+                    ),
+            ),
+    )
 }
