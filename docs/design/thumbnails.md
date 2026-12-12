@@ -37,6 +37,12 @@ sets, soft budgets and global retry timer kept producing review findings (PR #4 
 
 ## Model
 
+`GridState::Timeline` takes its viewport from Photos. In `GridState::Section`, Hidden,
+Trash and Archive supply visible file IDs through `GridThumbnails`. They borrow the
+same live pixel handles with no prefetch ring. A timeline refresh can still replace
+Photos metadata, but only a new grid viewport or session reset retires section tiles.
+An empty viewport cancels work on exit. Photos resumes on its next visible-row event.
+
 `enum Activity { Active, Resting }` — explicit; never inferred from the cache budget.
 
 Timeline tombstones (removed entries kept for a `FilesRestored`) are metadata outside these
