@@ -49,7 +49,7 @@ pub(crate) fn view(s: &State, p: &Palette, width: Width) -> El {
         |s| &mut s.album_page_fixture,
         |us| calendar.label(calendar.day(us)),
     )
-    .unwrap_or_else(|| ente_feature_albums::view::view(&s.albums, p, |s: &State| &s.albums, |s| &mut s.albums, width))
+    .unwrap_or_else(|| crate::album_link::overview(s, p, width))
 }
 
 #[derive(Clone, Copy)]

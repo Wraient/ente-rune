@@ -11,6 +11,12 @@ use std::{borrow::Cow, rc::Rc};
 
 pub trait PageHost: GridThumbnails {
     fn page(&self) -> &State;
+    fn controls(&self, _p: &Palette) -> Option<El> {
+        None
+    }
+    fn viewport(&self, content: El, _p: &Palette) -> El {
+        content
+    }
     fn back(&mut self);
     fn retry(&mut self);
     /// Logical viewport width and device scale.
@@ -42,7 +48,7 @@ pub fn view<S: 'static, H: PageHost>(
             let body = if window.tiles.is_empty() {
                 empty(p, width)
             } else {
-                grid(window, host.metrics(), p, lens, lens_mut, day)
+                host.viewport(grid(window, host.metrics(), p, lens, lens_mut, day), p)
             };
             (&window.header, body)
         }
@@ -113,14 +119,19 @@ fn header<S: 'static, H: PageHost>(
         }
         bar = bar.child(cover);
     }
-    bar.child(
+    let bar = bar.child(
         col()
             .min_w(0.0)
             .grow(1.0)
             .gap(2.0)
             .child(text(h.name.clone()).font(type_::H3_GALLERY).color(p.text).truncate())
             .child(text(memories(h.file_count)).font(type_::SMALL_LINE).color(p.text_muted)),
-    )
+    );
+    if let Some(menu) = host.controls(p) {
+        bar.child(menu)
+    } else {
+        bar
+    }
 }
 
 // 82415edd web/packages/base/locales/en-US/translation.json:547-549

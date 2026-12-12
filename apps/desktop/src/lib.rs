@@ -10,6 +10,7 @@
 
 #[cfg(any(debug_assertions, feature = "tooling"))]
 pub(crate) mod agent;
+mod album_link;
 mod album_menu_scenes;
 mod album_page_scenes;
 #[cfg(test)]
@@ -196,11 +197,9 @@ pub enum Root {
 pub struct State {
     pub section: Section,
     pub gallery: Gallery,
-    /// The Albums overview machine and its paged query/cover services.
+    album: album_link::AlbumLink,
     pub albums: Albums,
     album_page_fixture: album_page_scenes::Fixture,
-    /// The upload panel: the session machine and its effect outbox; the shell
-    /// feeds it picker and drop events (`upload_shell`).
     pub upload: UploadPanel,
     /// Effects the upload machine produced that the engine link (slice U4,
     /// `upload_link.rs`) has not run yet.
@@ -305,6 +304,7 @@ impl State {
         };
         Self {
             section: Section::Photos,
+            album: album_link::AlbumLink::new(&gallery),
             gallery,
             albums,
             album_page_fixture: Default::default(),
@@ -373,6 +373,7 @@ impl State {
 
     #[cfg(test)]
     fn shutdown_engine(&mut self) {
+        self.album.retire();
         let boot = std::mem::replace(&mut self.boot, BootState::Fixture);
         match boot {
             BootState::Resuming(engine) | BootState::Ready(engine) | BootState::Failed(engine) => {
@@ -601,6 +602,7 @@ pub(crate) fn configure_app(app: App<State>, settle: Duration) -> App<State> {
         }
     })
     .on_rest(|s, _| {
+        s.album.thumbs.rest();
         s.gallery.rest();
         false
     })
@@ -765,7 +767,7 @@ fn card(s: &State, p: &Palette, width: Width) -> El {
                 width,
             )
         }
-        Section::Albums => album_page_scenes::view(s, p, width),
+        Section::Albums => album_link::view(s, p, width),
         Section::Trash => {
             ente_feature_trash::view::trash_view(&s.trash, p, |s: &State| &s.trash, |s: &mut State| &mut s.trash)
         }

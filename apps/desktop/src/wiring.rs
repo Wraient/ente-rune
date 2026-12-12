@@ -34,7 +34,7 @@ pub(crate) fn ready(s: &State) -> bool {
             ));
     let section_ready = match s.section {
         Section::Photos => s.gallery.settled(),
-        Section::Albums => s.albums.settled(),
+        Section::Albums => crate::album_link::settled(s),
         Section::Trash | Section::Archive | Section::Hidden => crate::trash_link::section_ready(s),
         _ => true,
     };
@@ -56,7 +56,7 @@ pub(crate) fn section_settled(s: &State) -> bool {
     match s.root() {
         Root::Main => match s.section {
             Section::Photos => s.gallery.settled(),
-            Section::Albums => s.albums.settled(),
+            Section::Albums => crate::album_link::settled(s),
             Section::Trash | Section::Archive | Section::Hidden => crate::trash_link::section_ready(s),
             Section::Search | Section::Feed | Section::Links | Section::Map | Section::Settings => true,
         },
@@ -199,10 +199,7 @@ pub(crate) fn app_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= crate::trash_link::tick(s);
     changed |= crate::hidden_link::tick(s);
     changed |= retire_grid(s);
-    // The album page is a follow-up slice; consume every press in order so none queue twice.
-    while let Some(id) = s.albums.take_open_album() {
-        log::info!("albums: opening album {id} is a later slice");
-    }
+    changed |= crate::album_link::tick(s, now, tx);
     changed |= refresh_calendar(
         s,
         ente_feature_gallery::calendar_clock::MidnightEvent::Poll { clock: now },
@@ -291,6 +288,9 @@ fn engine_event(s: &mut State, event: EngineEvent, now: f64, tx: &mut Tx) -> boo
         changed |= crate::upload_link::on_reply(s, reply, tx);
         return changed;
     }
+    if crate::album_link::owns(s, &event) {
+        return crate::album_link::answer(s, event, now, tx);
+    }
     // Trash/Archive/Hidden link answers; foreign owners fall through below.
     match &event {
         EngineEvent::Mutate(reply) => {
@@ -321,9 +321,11 @@ fn engine_event(s: &mut State, event: EngineEvent, now: f64, tx: &mut Tx) -> boo
             }
         }
         EngineEvent::SyncDone(_) => {
+            changed |= crate::album_link::synced(s);
             changed |= crate::trash_link::on_sync_done(s);
         }
         EngineEvent::AuthChanged(ente_sync::auth::AuthState::SignedOut) => {
+            s.album.retire();
             crate::trash_link::signed_out(s);
             crate::hidden_link::signed_out(s);
         }
@@ -334,7 +336,10 @@ fn engine_event(s: &mut State, event: EngineEvent, now: f64, tx: &mut Tx) -> boo
         EngineEvent::Error {
             operation: Operation::Engine,
             ..
-        } => Some(BootEvent::WorkerLost),
+        } => {
+            s.album.retire();
+            Some(BootEvent::WorkerLost)
+        }
         _ => None,
     };
     if let Some(event) = boot_event {
