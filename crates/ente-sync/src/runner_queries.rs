@@ -31,14 +31,15 @@ impl Runner {
         };
         let store = self.store.clone();
         let cancel = QueryCancel::new(self.query_epoch.clone());
+        let executed = query.clone();
         let abort = self.queries.spawn(async move {
             // Store I/O and envelope decryption run on the blocking pool, never the async/UI thread.
             let result = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                let result = crate::query::execute(&store, &session, query, &cancel);
+                let result = crate::query::execute(&store, &session, &executed, &cancel);
                 // Rechecked inside the blocking read, so the runner's dispatch loop never
                 // waits on a store lock when it joins this task.
-                recheck_details(&store, query, result)
+                recheck_details(&store, &executed, result)
             })
             .await
             .unwrap_or(Err(QueryFailure::Store));
@@ -95,7 +96,7 @@ impl Runner {
 /// Runs on the blocking pool only.
 pub(super) fn recheck_details(
     store: &Mutex<Store>,
-    query: Query,
+    query: &Query,
     result: Result<QueryAnswer, QueryFailure>,
 ) -> Result<QueryAnswer, QueryFailure> {
     let Query::FileDetails { file } = query else {
@@ -104,7 +105,7 @@ pub(super) fn recheck_details(
     if !matches!(&result, Ok(QueryAnswer::FileDetails(_))) {
         return result;
     }
-    match lock(store).is_available(file) {
+    match lock(store).is_available(*file) {
         Ok(true) => result,
         Ok(false) => Err(QueryFailure::NotInReplica),
         Err(_) => Err(QueryFailure::Store),

@@ -150,12 +150,12 @@ async fn equal_tickets_from_two_callers_echo_their_distinct_queries() -> Result<
     runner.start_query(QueryRequest {
         owner: QueryOwner::test(1),
         ticket: shared_ticket,
-        query: archive,
+        query: archive.clone(),
     });
     runner.start_query(QueryRequest {
         owner: QueryOwner::test(1),
         ticket: shared_ticket,
-        query: hidden,
+        query: hidden.clone(),
     });
     while let Some(done) = runner.queries.join_next_with_id().await {
         runner.query_finished(done).await;
@@ -190,12 +190,12 @@ async fn identical_tickets_and_queries_stay_distinguishable_by_owner() -> Result
     runner.start_query(QueryRequest {
         owner: first,
         ticket: shared_ticket,
-        query: archive,
+        query: archive.clone(),
     });
     runner.start_query(QueryRequest {
         owner: second,
         ticket: shared_ticket,
-        query: archive,
+        query: archive.clone(),
     });
     while let Some(done) = runner.queries.join_next_with_id().await {
         runner.query_finished(done).await;
@@ -297,13 +297,13 @@ fn details_answer_for_a_file_skipped_during_decrypt_is_not_in_replica() -> Resul
     let query = Query::FileDetails { file: 33 };
     let decrypted = || Ok(QueryAnswer::FileDetails(Box::new(details(33))));
     assert!(matches!(
-        super::super::query_plumbing::recheck_details(&store, query, decrypted()),
+        super::super::query_plumbing::recheck_details(&store, &query, decrypted()),
         Ok(QueryAnswer::FileDetails(_))
     ));
     // Sync marks the file skipped after the read decrypted it but before publication.
     lock(&store).apply_files(1, &[], &[33], 3)?;
     assert_eq!(
-        super::super::query_plumbing::recheck_details(&store, query, decrypted()).err(),
+        super::super::query_plumbing::recheck_details(&store, &query, decrypted()).err(),
         Some(QueryFailure::NotInReplica)
     );
     Ok(())

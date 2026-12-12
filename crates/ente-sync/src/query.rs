@@ -10,7 +10,7 @@ pub(crate) use query_cancel::QueryCancel;
 
 use crate::lock;
 use crate::session::Client;
-use ente_store::{File, Store, TrashRow};
+use ente_store::{File, SearchMatch, SearchResults, SearchSuggestions, Store, TrashRow};
 use serde_json::Value;
 use std::sync::Mutex;
 
@@ -51,7 +51,7 @@ impl QueryOwner {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryRequest {
     pub owner: QueryOwner,
     pub ticket: QueryTicket,
@@ -106,7 +106,7 @@ pub enum PseudoCollectionKind {
     Trash,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Query {
     /// Albums in one section, with real offset paging.
     Albums {
@@ -128,6 +128,16 @@ pub enum Query {
     Trash { limit: usize, offset: usize },
     /// Decrypted metadata, location and normal album membership for one file.
     FileDetails { file: i64 },
+    /// Suggestion rows for a typed query (`docs/design/search.md`). S1 implements the
+    /// matcher; the S0 answer is empty.
+    SearchSuggestions { text: String },
+    /// One page of a chosen suggestion's result set. S1 implements the matcher; the S0
+    /// answer is an empty page.
+    SearchResults {
+        matches: SearchMatch,
+        limit: usize,
+        offset: usize,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -137,6 +147,8 @@ pub enum QueryAnswer {
     Trash(TrashList),
     /// Boxed because the details payload is much larger than the other answers.
     FileDetails(Box<FileDetails>),
+    SearchSuggestions(SearchSuggestions),
+    SearchResults(SearchResults),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -301,33 +313,43 @@ pub(crate) fn page_limit(limit: usize) -> usize {
 pub(crate) fn execute(
     store: &Mutex<Store>,
     session: &Client,
-    query: Query,
+    query: &Query,
     cancel: &QueryCancel,
 ) -> Result<QueryAnswer, QueryFailure> {
     if cancel.is_cancelled() {
         return Err(QueryFailure::Cancelled);
     }
     match query {
-        Query::Albums { section, limit, offset } => albums(store, session, section, limit, offset),
+        Query::Albums { section, limit, offset } => albums(store, session, *section, *limit, *offset),
         Query::AlbumFiles {
             collection,
             limit,
             offset,
-        } => album_files(store, session, collection, limit, offset),
+        } => album_files(store, session, *collection, *limit, *offset),
         Query::Archive { limit, offset } => {
             let files = lock(store)
-                .archive(page_limit(limit), offset)
+                .archive(page_limit(*limit), *offset)
                 .map_err(|_| QueryFailure::Store)?;
             Ok(QueryAnswer::Files(cap_files(files)))
         }
         Query::Hidden { limit, offset } => {
             let files = lock(store)
-                .hidden(page_limit(limit), offset)
+                .hidden(page_limit(*limit), *offset)
                 .map_err(|_| QueryFailure::Store)?;
             Ok(QueryAnswer::Files(cap_files(files)))
         }
-        Query::Trash { limit, offset } => trash(store, session, limit, offset, cancel),
-        Query::FileDetails { file } => details(store, session, file, cancel),
+        Query::Trash { limit, offset } => trash(store, session, *limit, *offset, cancel),
+        Query::FileDetails { file } => details(store, session, *file, cancel),
+        Query::SearchSuggestions { text } => {
+            let suggestions = lock(store).search_suggestions(text).map_err(|_| QueryFailure::Store)?;
+            Ok(QueryAnswer::SearchSuggestions(suggestions))
+        }
+        Query::SearchResults { matches, limit, offset } => {
+            let page = lock(store)
+                .search_files(matches, page_limit(*limit), *offset)
+                .map_err(|_| QueryFailure::Store)?;
+            Ok(QueryAnswer::SearchResults(page))
+        }
     }
 }
 
