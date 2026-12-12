@@ -84,10 +84,7 @@ impl SearchScreen {
         self.sync_rows();
         self.prune_thumbs();
         // Leaving search drops queued work (`ExitRequested`/`SessionEnded`/dismissal to Idle).
-        if matches!(self.state, SearchState::Idle { .. }) {
-            self.outbox.clear();
-            self.opened = None;
-        }
+        self.drop_work_if_idle();
         effects
     }
     /// One press/key handler: step and queue the effects for the shell.
@@ -105,6 +102,14 @@ impl SearchScreen {
         self.sync_input();
         self.sync_rows();
         self.prune_thumbs();
+        self.drop_work_if_idle();
+    }
+
+    fn drop_work_if_idle(&mut self) {
+        if matches!(self.state, SearchState::Idle { .. }) {
+            self.outbox.clear();
+            self.opened = None;
+        }
     }
     /// The result body showing behind the dialog, or the grid itself.
     pub fn results(&self) -> Option<&Results> {
@@ -156,7 +161,9 @@ impl SearchScreen {
 
     pub(crate) fn row_range(&self, index: usize) -> Range<usize> {
         let columns = self.columns();
-        let start = index * columns;
+        // An index from a page the state has since shrunk clamps to an empty range instead of
+        // slicing past the live files.
+        let start = index.saturating_mul(columns).min(self.files().len());
         start..(start + columns).min(self.files().len())
     }
 

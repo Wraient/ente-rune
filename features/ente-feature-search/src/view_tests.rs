@@ -255,6 +255,29 @@ fn leaving_search_drops_queued_work() {
     screen.open(101);
     screen.push(SearchEvent::ExitRequested);
     assert_eq!(screen.take_opened(), None, "leaving search drops the viewer request");
+
+    // A shell reset through `set_state` drops the same queued work.
+    let mut screen = SearchScreen::new();
+    screen.push(SearchEvent::OpenRequested);
+    screen.take_effects();
+    screen.push(SearchEvent::InputChanged { text: "ch".into() });
+    screen.open(101);
+    screen.set_state(SearchState::Idle { next_attempt: 1 });
+    assert!(screen.take_effects().is_empty());
+    assert_eq!(screen.take_opened(), None);
+}
+
+#[test]
+fn a_shrunk_page_never_slices_past_the_end() {
+    let mut screen = SearchScreen::new();
+    screen.resized(1170.0);
+    screen.set_state(SearchState::Showing {
+        results: showing((1..=3).map(file).collect(), 3, None),
+        next_attempt: 2,
+    });
+    let range = screen.row_range(10);
+    assert_eq!(range, 3..3);
+    assert_eq!(&screen.files()[range], &[]);
 }
 
 #[test]
