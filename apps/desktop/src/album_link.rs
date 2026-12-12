@@ -52,6 +52,7 @@ enum ScrollEffect {
     Seek(usize),
 }
 
+#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 fn step(state: &mut ScrollState, event: ScrollEvent) -> Vec<ScrollEffect> {
     use ScrollState as S;
     match (&*state, event) {
@@ -473,4 +474,37 @@ pub(crate) fn reply(s: &mut State, collection: i64, menu_attempt: u64, reply: Mu
     let effects = s.album.service.changed(reply.attempt(), result);
     let menu = page_menu::step(&mut s.album.menu, MenuEvent::Changed(menu_attempt, result));
     run(s, effects) || !menu.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restoring_a_short_window_cannot_ping_pong_between_queries() {
+        let mut scroll = ScrollState::Mounting;
+        let visible = |first, end| ScrollEvent::Visible {
+            first,
+            end,
+            offset: 240,
+            len: 33,
+            count: 400,
+        };
+        for _ in 0..1000 {
+            assert!(step(&mut scroll, visible(0, 33)).is_empty());
+        }
+        assert!(matches!(
+            step(&mut scroll, visible(15, 33)).as_slice(),
+            [ScrollEffect::Seek(255)]
+        ));
+        assert!(step(&mut scroll, visible(5, 20)).is_empty());
+        assert!(matches!(
+            step(&mut scroll, visible(0, 15)).as_slice(),
+            [ScrollEffect::Seek(112)]
+        ));
+        assert!(matches!(scroll, ScrollState::Prepending { anchor: 240 }));
+        for _ in 0..1000 {
+            assert!(step(&mut scroll, visible(0, 15)).is_empty());
+        }
+    }
 }
