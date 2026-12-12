@@ -583,6 +583,10 @@ impl Store {
 mod tests;
 
 #[cfg(test)]
+#[path = "store_search_tests.rs"]
+mod search_tests;
+
+#[cfg(test)]
 #[path = "store_trash_tests.rs"]
 mod trash_tests;
 
