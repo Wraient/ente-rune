@@ -369,9 +369,11 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
             next_attempt,
         } => match event {
             // Reopen over the result body with its label in the input; official's kept
-            // input re-runs suggestions on focus (`SearchBar.tsx:315-323`).
+            // input re-runs suggestions on focus (`SearchBar.tsx:315-323`). The restored text
+            // is capped at the engine's bound like any typed paste (#206), or a long album
+            // name would schedule a query admission refuses as TooLarge.
             E::OpenRequested => {
-                let input = results.label.clone();
+                let input = cap_text(results.label.clone());
                 let trimmed = input.trim().to_owned();
                 if trimmed.is_empty() {
                     *state = composing(input, DialogPhase::Empty, Some(results), next_attempt);

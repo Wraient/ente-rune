@@ -1,0 +1,303 @@
+//! Search view behaviour over the screen model: the dialog's event mapping, the input cap,
+//! hover/click naming live rows, grid paging and viewer requests, and the scene fixtures.
+//! These pin user-visible outcomes, not builder wiring; the shell's timer/query routing is S3.
+
+#![forbid(unsafe_code)]
+
+use ente_store::File as StoreFile;
+use ente_sync::MAX_SEARCH_TEXT_BYTES;
+use ente_sync::{SearchMatch, SearchResults};
+use rune::{Key, KeyEvent};
+
+use crate::fixture;
+use crate::machine::{DialogPhase, Results, ResultsPhase, SearchEffect, SearchEvent, SearchState};
+use crate::screen::SearchScreen;
+use crate::view::{input_key, memories};
+
+fn file(id: i64) -> StoreFile {
+    StoreFile {
+        id,
+        owner_id: 7,
+        title: format!("photo-{id}.jpg"),
+        creation_time: 1_700_000_000_000_000 - id * 1_000_000,
+        kind: "image".into(),
+        width: Some(4000),
+        height: Some(3000),
+        visibility: "visible".into(),
+    }
+}
+
+fn showing(files: Vec<StoreFile>, total: u64, next_offset: Option<usize>) -> Results {
+    Results {
+        query: SearchMatch::Text("x".into()),
+        label: "x".into(),
+        page: SearchResults {
+            files,
+            total,
+            next_offset,
+        },
+        phase: ResultsPhase::Ready { attempt: 1 },
+    }
+}
+
+fn key(key: Key) -> KeyEvent {
+    KeyEvent::from(key)
+}
+
+#[test]
+fn opening_the_dialog_starts_an_empty_composition() {
+    let mut screen = SearchScreen::new();
+    screen.push(SearchEvent::OpenRequested);
+    assert_eq!(
+        screen.state(),
+        &SearchState::Composing {
+            input: String::new(),
+            phase: DialogPhase::Empty,
+            results: None,
+            next_attempt: 1,
+        }
+    );
+    assert_eq!(screen.take_effects(), vec![SearchEffect::FocusInput]);
+}
+
+#[test]
+fn typing_arms_the_official_debounce() {
+    let mut screen = SearchScreen::new();
+    screen.push(SearchEvent::OpenRequested);
+    screen.take_effects();
+    screen.push(SearchEvent::InputChanged { text: "  chr ".into() });
+    assert!(matches!(
+        screen.state(),
+        SearchState::Composing {
+            phase: DialogPhase::Searching { attempt: 1 },
+            next_attempt: 2,
+            ..
+        }
+    ));
+    assert_eq!(screen.input_text(), "  chr ");
+    assert_eq!(
+        screen.take_effects(),
+        vec![SearchEffect::ScheduleSuggestions {
+            attempt: 1,
+            text: "chr".into(),
+            delay_micros: crate::machine::SUGGEST_DELAY_MICROS,
+        }]
+    );
+}
+
+#[test]
+fn an_oversized_paste_is_capped_on_a_char_boundary() {
+    let mut screen = SearchScreen::new();
+    screen.push(SearchEvent::OpenRequested);
+    screen.take_effects();
+    screen.push(SearchEvent::InputChanged { text: "é".repeat(200) });
+    assert_eq!(screen.input_text().len(), MAX_SEARCH_TEXT_BYTES);
+    assert!(screen.input_text().is_char_boundary(MAX_SEARCH_TEXT_BYTES));
+    let effects = screen.take_effects();
+    let [SearchEffect::ScheduleSuggestions { text, .. }] = effects.as_slice() else {
+        panic!("expected one suggestions schedule");
+    };
+    assert_eq!(text, screen.input_text(), "the query carries the capped text");
+}
+
+#[test]
+fn reopening_over_results_caps_the_restored_label() {
+    // An album name over the engine's bound must not schedule a query admission refuses as
+    // TooLarge (#206); 200 two-byte chars are cut at the 256-byte boundary.
+    let label = "é".repeat(200);
+    let mut screen = SearchScreen::new();
+    screen.set_state(SearchState::Showing {
+        results: Results {
+            query: SearchMatch::Album {
+                id: 9,
+                name: label.clone(),
+            },
+            label,
+            page: SearchResults {
+                files: Vec::new(),
+                total: 1,
+                next_offset: None,
+            },
+            phase: ResultsPhase::Ready { attempt: 1 },
+        },
+        next_attempt: 2,
+    });
+    screen.push(SearchEvent::OpenRequested);
+    assert_eq!(screen.input_text().len(), MAX_SEARCH_TEXT_BYTES);
+    assert!(screen.input_text().is_char_boundary(MAX_SEARCH_TEXT_BYTES));
+    let effects = screen.take_effects();
+    assert!(effects.contains(&SearchEffect::FocusInput));
+    let scheduled = effects.iter().find_map(|effect| match effect {
+        SearchEffect::ScheduleSuggestions { text, .. } => Some(text),
+        _ => None,
+    });
+    assert_eq!(scheduled.map(String::as_str), Some(screen.input_text()));
+}
+
+#[test]
+fn dialog_keys_map_to_the_s0_events() {
+    assert_eq!(
+        input_key(&key(Key::Down), true),
+        Some(SearchEvent::SelectionMoved { delta: 1 })
+    );
+    assert_eq!(
+        input_key(&key(Key::Up), true),
+        Some(SearchEvent::SelectionMoved { delta: -1 })
+    );
+    assert_eq!(input_key(&key(Key::Enter), true), Some(SearchEvent::AcceptRequested));
+    assert_eq!(input_key(&key(Key::Escape), true), Some(SearchEvent::DismissRequested));
+    // Home/End stay text-editing keys (`SearchBar.tsx:686-692`).
+    assert_eq!(input_key(&key(Key::Home), true), None);
+    assert_eq!(input_key(&key(Key::End), true), None);
+    // Arrows only move the highlight while the menu is open; Enter and Escape still work.
+    assert_eq!(input_key(&key(Key::Down), false), None);
+    assert_eq!(input_key(&key(Key::Up), false), None);
+    assert_eq!(input_key(&key(Key::Enter), false), Some(SearchEvent::AcceptRequested));
+    assert_eq!(input_key(&key(Key::Escape), false), Some(SearchEvent::DismissRequested));
+}
+
+#[test]
+fn a_tile_press_requests_the_viewer() {
+    let mut screen = SearchScreen::new();
+    screen.set_state(SearchState::Showing {
+        results: showing((1..=3).map(file).collect(), 3, None),
+        next_attempt: 2,
+    });
+    screen.open(102);
+    assert_eq!(screen.take_opened(), Some(102));
+    assert_eq!(screen.take_opened(), None);
+}
+
+#[test]
+fn the_grid_pages_only_while_showing_and_at_the_end() {
+    let mut screen = SearchScreen::new();
+    screen.resized(1170.0);
+    let results = showing((1..=8).map(file).collect(), 8, Some(8));
+    screen.set_state(SearchState::Showing {
+        results: results.clone(),
+        next_attempt: 2,
+    });
+    assert_eq!(screen.row_count(), 2);
+    assert!(!screen.request_more_if_at_end(1), "not at the last row");
+    assert!(screen.request_more_if_at_end(2));
+    assert!(matches!(
+        screen.state(),
+        SearchState::Showing {
+            results: Results {
+                phase: ResultsPhase::LoadingMore { .. },
+                ..
+            },
+            ..
+        }
+    ));
+    assert!(matches!(
+        screen.take_effects().as_slice(),
+        [SearchEffect::FetchResults { offset: 8, .. }]
+    ));
+
+    // The dialog over the same body is modal: its scroll must not page the hidden grid.
+    let mut screen = SearchScreen::new();
+    screen.resized(1170.0);
+    screen.set_state(SearchState::Composing {
+        input: "x".into(),
+        phase: DialogPhase::Empty,
+        results: Some(results),
+        next_attempt: 2,
+    });
+    assert!(!screen.request_more_if_at_end(2));
+    assert!(screen.take_effects().is_empty());
+}
+
+#[test]
+fn the_input_buffer_follows_the_machine() {
+    let mut screen = SearchScreen::new();
+    screen.set_state(SearchState::Composing {
+        input: "restored".into(),
+        phase: DialogPhase::Empty,
+        results: None,
+        next_attempt: 2,
+    });
+    assert_eq!(screen.input_text(), "restored");
+    screen.push(SearchEvent::SessionEnded);
+    assert!(matches!(screen.state(), SearchState::Idle { next_attempt: 1 }));
+    assert!(screen.input_text().is_empty());
+}
+
+#[test]
+fn previews_are_pruned_when_the_dialog_closes() {
+    let mut screen = fixture::search_scene("search-suggestions");
+    assert!(screen.thumb_count() > 0, "the scene binds preview thumbs");
+    screen.push(SearchEvent::DismissRequested);
+    assert!(matches!(screen.state(), SearchState::Idle { .. }));
+    assert_eq!(screen.thumb_count(), 0);
+}
+
+#[test]
+fn memory_counts_match_the_official_plural_and_grouping() {
+    assert_eq!(memories(0), "No memories");
+    assert_eq!(memories(1), "1 memory");
+    assert_eq!(memories(406), "406 memories");
+    assert_eq!(memories(10_000), "10,000 memories");
+}
+
+// ---------------------------------------------------------------------------
+// PNG dump harness: one headless `--snap` run per scene, dark and light, for manual review.
+// Ignored by default; run with
+// `cargo test -p ente-feature-search -- --ignored dump_scene_pngs`.
+// ---------------------------------------------------------------------------
+
+static NEXT_DUMP: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+
+struct DumpHarness {
+    screen: SearchScreen,
+}
+
+fn dump_init() -> DumpHarness {
+    let name = NEXT_DUMP
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+        .unwrap_or("search-empty");
+    DumpHarness {
+        screen: fixture::search_scene(name),
+    }
+}
+
+fn dump_view(h: &DumpHarness, cx: &mut rune::Cx<DumpHarness>) -> rune::El {
+    let p = ente_ui::tokens::Palette::for_dark(cx.system_dark());
+    crate::view::search_view(
+        &h.screen,
+        &p,
+        |h: &DumpHarness| &h.screen,
+        |h: &mut DumpHarness| &mut h.screen,
+    )
+}
+
+fn dump(name: &'static str, theme: Option<&'static str>, out: &std::path::Path) {
+    if let Ok(mut slot) = NEXT_DUMP.lock() {
+        *slot = Some(name);
+    }
+    let spec = rune::AppSpec::new("Search scenes", ente_ui::tokens::space::WINDOW, dump_init, dump_view);
+    let mut args = vec![
+        "dump".to_owned(),
+        "--snap".to_owned(),
+        out.to_string_lossy().into_owned(),
+    ];
+    if let Some(theme) = theme {
+        args.push("--theme".to_owned());
+        args.push(theme.to_owned());
+    }
+    rune::tooling::headless(rune::App::new(spec), rune::tooling::Args::parse_from(args));
+    assert!(out.exists(), "snap wrote {out:?}");
+}
+
+#[test]
+#[ignore = "renders search scene PNGs under /tmp/ente-search-scenes for manual review"]
+fn dump_scene_pngs() {
+    let dir = std::path::PathBuf::from("/tmp/ente-search-scenes");
+    let _ = std::fs::create_dir_all(&dir);
+    for &name in fixture::SCENES {
+        dump(name, None, &dir.join(format!("{name}.png")));
+        dump(name, Some("light"), &dir.join(format!("{name}-light.png")));
+    }
+}
