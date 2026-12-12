@@ -15,8 +15,8 @@
 
 use std::borrow::Cow;
 
-use ente_ui::icons;
 use ente_ui::tokens::{Palette, radius, space, type_};
+use ente_ui::{GridThumbnails, icons};
 use rune::{Align, Autofill, Color, El, GrowthSpec, Icon, ScrollSpec, Tx, col, el, icon, row, text, text_input};
 
 use crate::machine::{
@@ -40,7 +40,7 @@ static BACK: Icon = Icon {
 };
 
 /// The Hidden section for app state `S`, reached through `lens`.
-pub fn hidden_view<S: 'static>(
+pub fn hidden_view<S: GridThumbnails>(
     s: &HiddenScreen,
     p: &Palette,
     lens: fn(&S) -> &HiddenScreen,
@@ -53,7 +53,12 @@ pub fn hidden_view<S: 'static>(
         .w_full()
         .fill(p.bg)
         .on_layout_tx(move |s: &mut S, rect: [f32; 4], tx| {
-            if !lens_mut(s).resized(rect[2]) {
+            let screen = lens_mut(s);
+            if screen.grid_scale != tx.scale() {
+                screen.grid_scale = tx.scale();
+                screen.rows_version += 1;
+                screen.resized(rect[2]);
+            } else if !screen.resized(rect[2]) {
                 tx.live_only();
             }
         })
@@ -314,7 +319,7 @@ fn album_card<S: 'static>(
         )
 }
 
-fn viewport<S: 'static>(
+fn viewport<S: GridThumbnails>(
     s: &HiddenScreen,
     p: &Palette,
     lens: fn(&S) -> &HiddenScreen,
@@ -340,7 +345,7 @@ fn viewport<S: 'static>(
         .child(inner)
 }
 
-fn grid<S: 'static>(
+fn grid<S: GridThumbnails>(
     s: &HiddenScreen,
     p: &Palette,
     lens: fn(&S) -> &HiddenScreen,
@@ -356,13 +361,27 @@ fn grid<S: 'static>(
             s.row_count(),
             tile_row(tile),
             move |s: &S, i| Cow::Owned(lens(s).row_key(i)),
-            move |s: &S, i| grid_row(lens(s), &palette, i, lens_mut),
+            move |s: &S, i| grid_row(s, lens(s), &palette, i, lens_mut),
         )
         .virtual_rows_version(s.rows_version)
         .virtual_overscan(0.35, 0.2)
+        .on_visible_rows(move |s: &mut S, range| {
+            let screen = lens(s);
+            let ids = range
+                .flat_map(|i| screen.row_range(i))
+                .map(|i| screen.body.items()[i].file.id)
+                .collect();
+            s.show_tiles(ids, screen.tile(), screen.grid_scale)
+        })
 }
 
-fn grid_row<S: 'static>(s: &HiddenScreen, p: &Palette, index: usize, lens_mut: fn(&mut S) -> &mut HiddenScreen) -> El {
+fn grid_row<S: GridThumbnails>(
+    host: &S,
+    s: &HiddenScreen,
+    p: &Palette,
+    index: usize,
+    lens_mut: fn(&mut S) -> &mut HiddenScreen,
+) -> El {
     let mut lane = row()
         .w_full()
         .h(tile_row(s.tile()))
@@ -370,85 +389,14 @@ fn grid_row<S: 'static>(s: &HiddenScreen, p: &Palette, index: usize, lens_mut: f
         .gap(4.0)
         .items_start();
     for item in &s.body.items()[s.row_range(index)] {
-        lane = lane.child(tile(s, p, item, s.tile(), lens_mut));
+        lane = lane.child(tile(s, p, item, host.tile_pixels(item.file.id), lens_mut));
     }
     lane
 }
 
-/// A pressable tile: press toggles selection (the checkbox mirrors `FileList.tsx:1205-1212`);
-/// video and live-photo badges follow `FileList.tsx:1246-1253`.
-fn tile<S: 'static>(
-    s: &HiddenScreen,
-    p: &Palette,
-    item: &HiddenItem,
-    size: f32,
-    lens_mut: fn(&mut S) -> &mut HiddenScreen,
-) -> El {
-    let id = item.file.id;
-    let selected = s.selection.iter().any(|f| f.id == id);
-    let selecting = selected || !s.selection.is_empty();
-    let mut t = el()
-        .key(format!("hidden-tile-{id}"))
-        .role("button")
-        .label(item.file.title.clone())
-        .focusable(true)
-        .press_on_return()
-        .on_press(move |s: &mut S| {
-            let hidden = lens_mut(s);
-            let item = hidden.body.items().iter().find(|item| item.file.id == id).cloned();
-            if let Some(item) = item {
-                hidden.toggle_selection(&item);
-            }
-        })
-        .size(size, size)
-        .radius(radius::TILE)
-        .fill(p.fill_faint);
-    if let Some(pixels) = s.thumb(id) {
-        t = t.pixels(pixels);
-    }
-    if selecting {
-        let mut check = el()
-            .key(format!("hidden-check-{id}"))
-            .size(20.0, 20.0)
-            .radius(10.0)
-            .pin(Some(6.0), Some(6.0), None, None)
-            .center()
-            .a11y_hidden();
-        check = if selected {
-            check.fill(p.accent).child(icon(&icons::CHECK, 14.0).color(p.on_accent))
-        } else {
-            check.border(1.5, Color::WHITE).opacity(0.9)
-        };
-        t = t.child(check);
-    }
-    let glyph = match item.file.kind.as_str() {
-        "video" => Some(&icons::PLAY_CIRCLE_OUTLINE),
-        "livephoto" => Some(&icons::ALBUM_OUTLINED),
-        _ => None,
-    };
-    if let Some(glyph) = glyph {
-        t = t.child(
-            el().key(format!("hidden-kind-{id}"))
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .px(5.0)
-                .py(5.0)
-                .justify_end()
-                .items_end()
-                .clip_rounded(radius::TILE)
-                .linear_gradient(
-                    std::f32::consts::PI * 7.0 / 4.0,
-                    [
-                        (0.0, Color::BLACK.alpha(0.14)),
-                        (0.3, Color::BLACK.alpha(0.05)),
-                        (0.5, Color::TRANSPARENT),
-                    ],
-                )
-                .a11y_hidden()
-                .child(icon(glyph, 20.0).color(Color::WHITE)),
-        );
-    }
-    t
-}
+#[path = "grid_tile.rs"]
+mod grid_tile;
+use grid_tile::tile;
 
 fn skeleton_grid(s: &HiddenScreen, p: &Palette) -> El {
     let columns = s.columns();

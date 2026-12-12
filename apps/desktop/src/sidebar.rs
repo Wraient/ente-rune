@@ -424,12 +424,8 @@ fn panel_body(s: &State, p: &Palette, narrow: bool) -> El {
         .px(if narrow { 0.0 } else { PANEL_PAD })
         .gap(16.0)
         .child(header)
-        .child(
-            text(format!("{title} navigation is coming in a later slice"))
-                .font(type_::SMALL_LINE)
-                .color(p.text_faint)
-                .wrap(),
-        )
+        // web/apps/photos/src/components/gallery/sections/albums/AlbumsNavigation.tsx:151-181
+        // @82415edd presents the section title and navigation without explanatory copy.
         .children(shortcuts(s, p))
 }
 

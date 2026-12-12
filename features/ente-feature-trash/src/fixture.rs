@@ -1,6 +1,6 @@
 //! Offline Trash/Archive scenes: fixture pages and selections enter through the real
 //! [`crate::step`] transitions; no direct state writes, workers, files, network or credentials.
-//! Thumbnails are synthetic pixels by item id (`ente_media::synthetic`), bound as [`rune::Pixels`].
+//! Desktop scenes decode through the gallery. Only isolated view tests pre-bind synthetic pixels.
 //! T4 registers these builders as `--scene`s; [`SCENES`] lists every name.
 //!
 //! Owners are nonzero throughout, including one mixed-owner selection (`mixed_owner_selection`
@@ -8,9 +8,11 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
 use ente_media::synthetic;
 use ente_store::File as StoreFile;
 use ente_sync::{FileKind as SyncFileKind, MutateFailure, MutateRefusal, MutateReply, TrashItem};
+#[cfg(test)]
 use rune::Pixels;
 
 use crate::archive::{ArchiveViewEffect, ArchiveViewEvent};
@@ -90,6 +92,7 @@ fn archive_item(id: i64, owner_id: i64) -> StoreFile {
 }
 
 /// Deterministic synthetic pixels for one tile: the RGB gradient expanded to RGBA.
+#[cfg(test)]
 fn thumb_pixels(id: i64) -> Pixels {
     let rgb = synthetic::rgb(id as u64);
     let mut rgba = Vec::with_capacity(rgb.len() / 3 * 4);
@@ -163,6 +166,7 @@ fn trash_ready_owned(specs: &[(i64, i64)]) -> TrashScreen {
         .collect();
     load_trash(&mut screen, items.clone(), None);
     // Thumbs bind after the page lands: `update_view` drops thumbs whose items left the list.
+    #[cfg(test)]
     for item in &items {
         screen.set_thumb(item.id, thumb_pixels(item.id));
     }
@@ -186,6 +190,7 @@ fn archive_ready_owned(specs: &[(i64, i64)]) -> ArchiveScreen {
     let items: Vec<StoreFile> = specs.iter().map(|(id, owner)| archive_item(*id, *owner)).collect();
     load_archive(&mut screen, items.clone(), None);
     // Thumbs bind after the page lands: `update_view` drops thumbs whose items left the list.
+    #[cfg(test)]
     for item in &items {
         screen.set_thumb(item.id, thumb_pixels(item.id));
     }
@@ -291,6 +296,7 @@ pub fn trash_scene(name: &str) -> TrashScreen {
                 .map(|id| trash_item(*id, USER_ID, NOW_MICROS + *id * DAY_MICROS))
                 .collect();
             load_trash(&mut screen, items.clone(), Some(6));
+            #[cfg(test)]
             for item in &items {
                 screen.set_thumb(item.id, thumb_pixels(item.id));
             }

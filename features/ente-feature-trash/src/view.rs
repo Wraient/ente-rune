@@ -17,8 +17,8 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use ente_sync::{FileKind as SyncFileKind, TrashItem};
-use ente_ui::icons;
 use ente_ui::tokens::{Palette, radius, space, type_};
+use ente_ui::{GridThumbnails, icons};
 use rune::{Color, El, GrowthSpec, Icon, Pixels, ScrollSpec, col, el, icon, row, text};
 
 use crate::archive::ArchiveViewState;
@@ -254,6 +254,7 @@ pub struct Screen<V: PageView> {
     pub now_micros: i64,
     pub destinations: Vec<Destination>,
     thumbs: ThumbCache,
+    pub(crate) grid_scale: f32,
     grid_width: f32,
     pub(crate) rows_version: u64,
     rows_print: (usize, u64, Option<usize>, usize),
@@ -273,7 +274,7 @@ pub const VIEWPORT_TRASH: &str = "trash-viewport";
 pub const VIEWPORT_ARCHIVE: &str = "archive-viewport";
 
 /// The Trash screen: Empty-trash header, trashed-file grid, selection bar, dialogs.
-pub fn trash_view<S: 'static>(
+pub fn trash_view<S: GridThumbnails>(
     s: &TrashScreen,
     p: &Palette,
     lens: fn(&S) -> &TrashScreen,
@@ -283,7 +284,7 @@ pub fn trash_view<S: 'static>(
 }
 
 /// The Archive screen: title header, the archived-file grid, and the Unarchive selection bar.
-pub fn archive_view<S: 'static>(
+pub fn archive_view<S: GridThumbnails>(
     s: &ArchiveScreen,
     p: &Palette,
     lens: fn(&S) -> &ArchiveScreen,
@@ -304,7 +305,7 @@ pub fn archive_view<S: 'static>(
 /// One screen over either paging machine: title header, the virtualized grid, the
 /// selection bar, and the file-ops and empty-trash dialogs.
 #[expect(clippy::too_many_arguments)] // reason: one screen builder's plain view props; a struct would obscure the layout
-fn screen_view<S: 'static, V: PageView>(
+fn screen_view<S: GridThumbnails, V: PageView>(
     s: &Screen<V>,
     prefix: &'static str,
     viewport_key: &'static str,
@@ -321,7 +322,12 @@ fn screen_view<S: 'static, V: PageView>(
         .w_full()
         .fill(p.bg)
         .on_layout_tx(move |s: &mut S, rect: [f32; 4], tx| {
-            if !lens_mut(s).resized(rect[2]) {
+            let screen = lens_mut(s);
+            if screen.grid_scale != tx.scale() {
+                screen.grid_scale = tx.scale();
+                screen.rows_version += 1;
+                screen.resized(rect[2]);
+            } else if !screen.resized(rect[2]) {
                 tx.live_only();
             }
         })
@@ -458,7 +464,7 @@ fn header<S: 'static, V: PageView>(
 }
 
 /// Always mounted under this key; loading/empty/error bodies swap inside it (#159/#163).
-fn viewport<S: 'static, V: PageView>(
+fn viewport<S: GridThumbnails, V: PageView>(
     s: &Screen<V>,
     prefix: &'static str,
     viewport_key: &'static str,
@@ -494,7 +500,7 @@ fn viewport<S: 'static, V: PageView>(
         .child(inner)
 }
 
-fn grid_rows<S: 'static, V: PageView>(
+fn grid_rows<S: GridThumbnails, V: PageView>(
     s: &Screen<V>,
     prefix: &'static str,
     p: &Palette,
@@ -511,19 +517,27 @@ fn grid_rows<S: 'static, V: PageView>(
             s.row_count(),
             tile_row(tile),
             move |s: &S, i| Cow::Owned(lens(s).row_key(i)),
-            move |s: &S, i| grid_row(lens(s), prefix, &palette, i, lens_mut),
+            move |s: &S, i| grid_row(s, lens(s), prefix, &palette, i, lens_mut),
         )
         .virtual_rows_version(s.rows_version)
         .virtual_overscan(0.35, 0.2)
         .on_visible_rows(move |s: &mut S, range| {
+            let screen = lens(s);
+            let ids = range
+                .clone()
+                .flat_map(|i| screen.row_range(i))
+                .map(|i| screen.view.items()[i].tile_id())
+                .collect();
+            let rebuild = s.show_tiles(ids, screen.tile(), screen.grid_scale);
             let effects = lens_mut(s).request_more_if_at_end(range.end);
             let changed = !effects.is_empty();
             lens_mut(s).outbox_view.extend(effects);
-            changed
+            changed || rebuild
         })
 }
 
-fn grid_row<S: 'static, V: PageView>(
+fn grid_row<S: GridThumbnails, V: PageView>(
+    host: &S,
     s: &Screen<V>,
     prefix: &str,
     p: &Palette,
@@ -537,102 +551,14 @@ fn grid_row<S: 'static, V: PageView>(
         .gap(4.0)
         .items_start();
     for item in &s.view.items()[s.row_range(index)] {
-        lane = lane.child(tile(s, prefix, item, s.tile(), p, lens_mut));
+        lane = lane.child(tile(s, prefix, item, host.tile_pixels(item.tile_id()), p, lens_mut));
     }
     lane
 }
 
-/// A pressable tile: press toggles selection (the checkbox mirrors `FileList.tsx:1205-1212`).
-/// Kind badges follow `FileList.tsx:1246-1253`; trash tiles add the `TileBottomTextOverlay`
-/// (`Tiles.tsx:111-118`) with the relative delete-by label.
-fn tile<S: 'static, V: PageView>(
-    s: &Screen<V>,
-    prefix: &str,
-    item: &V::Item,
-    size: f32,
-    p: &Palette,
-    lens_mut: fn(&mut S) -> &mut Screen<V>,
-) -> El {
-    let id = item.tile_id();
-    let owner_id = item.tile_owner();
-    let selected = s.selection.iter().any(|f| f.id == id);
-    let selecting = selected || !s.selection.is_empty();
-    let mut t = el()
-        .key(format!("{prefix}-tile-{id}"))
-        .role("button")
-        .label(item.tile_title().to_owned())
-        .focusable(true)
-        .press_on_return()
-        .on_press(move |s: &mut S| {
-            lens_mut(s).toggle_selection(SelectionFile { id, owner_id });
-        })
-        .size(size, size)
-        .radius(radius::TILE)
-        .fill(p.fill_faint);
-    if let Some(thumb) = s.thumb(id) {
-        t = t.pixels(thumb);
-    }
-    if selecting {
-        let mut check = el()
-            .key(format!("{prefix}-check-{id}"))
-            .size(20.0, 20.0)
-            .radius(10.0)
-            .pin(Some(6.0), Some(6.0), None, None)
-            .center()
-            .a11y_hidden();
-        check = if selected {
-            check.fill(p.accent).child(icon(&icons::CHECK, 14.0).color(p.on_accent))
-        } else {
-            check.border(1.5, Color::WHITE).opacity(0.9)
-        };
-        t = t.child(check);
-    }
-    // The official `FileTypeIndicatorOverlay` and its white glyph (`FileList.tsx:1427-1439`): a
-    // full-tile scrim with the 20 pt icon 5 pt from the bottom-right.
-    if let Some(glyph) = item.tile_badge() {
-        t = t.child(
-            el().key(format!("{prefix}-kind-{id}"))
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .px(5.0)
-                .py(5.0)
-                .justify_end()
-                .items_end()
-                .clip_rounded(radius::TILE)
-                .linear_gradient(
-                    std::f32::consts::PI * 7.0 / 4.0,
-                    [
-                        (0.0, Color::BLACK.alpha(0.14)),
-                        (0.3, Color::BLACK.alpha(0.05)),
-                        (0.5, Color::TRANSPARENT),
-                    ],
-                )
-                .a11y_hidden()
-                .child(icon(glyph, 20.0).color(Color::WHITE)),
-        );
-    }
-    if let Some(label) = item.tile_overlay(s.now_micros) {
-        t = t.child(
-            el().key(format!("{prefix}-days-{id}"))
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .px(6.0)
-                .py(6.0)
-                .justify_center()
-                .items_end()
-                .clip_rounded(radius::TILE)
-                .linear_gradient(
-                    std::f32::consts::PI,
-                    [
-                        (0.0, Color::TRANSPARENT),
-                        (0.3, Color::TRANSPARENT),
-                        (1.0, Color::BLACK.alpha(0.7)),
-                    ],
-                )
-                .a11y_hidden()
-                .child(text(label).font(type_::MINI).color(Color::WHITE)),
-        );
-    }
-    t
-}
+#[path = "grid_tile.rs"]
+mod grid_tile;
+use grid_tile::tile;
 
 impl<V: PageView> Screen<V> {
     pub fn new(user_id: i64, now_micros: i64) -> Self
@@ -647,6 +573,7 @@ impl<V: PageView> Screen<V> {
             now_micros,
             destinations: Vec::new(),
             thumbs: ThumbCache::default(),
+            grid_scale: 1.0,
             grid_width: 0.0,
             rows_version: 0,
             rows_print: (0, 0, None, 0),
@@ -762,10 +689,8 @@ impl<V: PageView> Screen<V> {
             self.grid_width = width.max(0.0);
             let (len, total, next) = self.view.page_print();
             let print = (len, total, next, self.columns());
-            if print != self.rows_print {
-                self.rows_print = print;
-                self.rows_version += 1;
-            }
+            self.rows_print = print;
+            self.rows_version += 1;
             true
         } else {
             false
@@ -793,7 +718,8 @@ impl<V: PageView> Screen<V> {
         self.thumbs.prune(&live);
     }
 
-    fn thumb(&self, id: i64) -> Option<&Pixels> {
+    #[cfg(test)]
+    pub(crate) fn thumb(&self, id: i64) -> Option<&Pixels> {
         self.thumbs.get(id)
     }
 }

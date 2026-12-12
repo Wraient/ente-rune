@@ -490,3 +490,63 @@ fn selection_bar_mutations_disable_while_the_gallery_op_is_pending() {
         "a second press is not dispatched"
     );
 }
+
+#[test]
+fn section_grids_request_only_mounted_tiles_and_paint_after_decode() {
+    use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let (width, height) = (900, 540);
+    let target = Offscreen::new(&gpu.device, width, height);
+    for name in ["hidden", "trash", "archive"] {
+        let mut rt = runtime();
+        settle_gallery(&mut rt);
+        let (_, apply) = trash_link::scenes()
+            .into_iter()
+            .chain(hidden_link::scenes())
+            .find(|(scene, _)| *scene == name)
+            .unwrap();
+        rt.set_viewport((width as f32, height as f32), 1.0);
+        rt.update(|s, _| apply(s));
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        let tiles = &rt.state.gallery.model.tiles;
+        assert!(tiles.visible.contains(&1), "{name} must request the first file");
+        for id in &tiles.window {
+            assert!(
+                rt.find(&format!("{name}-tile-{id}")).is_some(),
+                "unmounted {name} file {id}"
+            );
+        }
+        if name == "hidden" {
+            assert!(!tiles.window.contains(&12), "the last row is below the viewport");
+        }
+        assert!(!wiring::section_settled(&rt.state));
+        let ([x, y, w, _], _) = rt.presented(&format!("{name}-tile-1")).unwrap();
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let mut read = |rt: &mut rune::Runtime<State>| {
+            renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, rt);
+            let rgba = target.read(&gpu.device);
+            let start = ((y as usize + 24) * width as usize + (x + w / 2.0) as usize) * 4;
+            rgba[start..start + 64].to_vec()
+        };
+        let before = read(&mut rt);
+        assert!(rt.state.gallery.drive_decodes() > 0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(wiring::section_settled(&rt.state));
+        assert_ne!(before, read(&mut rt), "{name} tile stayed blank after decode");
+        rt.update(|s, _| s.section = Section::Albums);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.gallery.model.tiles.is_empty(),
+            "unmounted {name} retains pixels"
+        );
+        rt.update(|s, _| s.section = Section::Photos);
+        settle_gallery(&mut rt);
+        assert!(
+            rt.state.gallery.stats().tiles_ready > 0,
+            "Home must repaint after {name}"
+        );
+    }
+}

@@ -578,3 +578,51 @@ fn removal_overflow_keeps_gallery_until_successful_reload() {
     );
     assert_eq!(m.items.iter().map(|i| i.id).collect::<Vec<_>>(), [8]);
 }
+
+#[test]
+fn timeline_reload_leaves_section_requests_alive_until_scroll_cancels_them() {
+    let mut m = super::tests::engine_model();
+    step(&mut m, super::tests::signed_in());
+    step(
+        &mut m,
+        GalleryEvent::Resized {
+            width: 1063.0,
+            scale: 1.0,
+        },
+    );
+    step(&mut m, GalleryEvent::VisibleRows(0..3));
+    let section = |id| GalleryEvent::SectionRows {
+        ids: vec![id],
+        target_px: 192,
+    };
+    let fx = step(&mut m, section(42));
+    let (request, generation) = fx
+        .iter()
+        .find_map(|effect| match effect {
+            GalleryEffect::RequestThumbnails { requests, generation } => Some((requests[0], *generation)),
+            _ => None,
+        })
+        .expect("visible section file requests the engine");
+    assert_eq!(request.id, 42);
+    step(
+        &mut m,
+        GalleryEvent::Engine(EngineEvent::Timeline(vec![super::tests::file(7, 1)])),
+    );
+    assert_eq!(m.tiles.window, [42]);
+    for _ in 0..1000 {
+        assert!(step(&mut m, section(42)).is_empty());
+    }
+    let fx = step(&mut m, section(43));
+    assert!(fx.iter().any(|effect| matches!(effect,
+        GalleryEffect::CancelThumbnails { requests, .. } if requests == &[request])));
+    let stale = GalleryEvent::Engine(EngineEvent::ThumbnailReady {
+        id: 42,
+        generation,
+        token: request.token,
+        jpeg: vec![1],
+        owner: ente_sync::ThumbOwner::default(),
+    });
+    assert!(step(&mut m, stale).is_empty());
+    assert_eq!(m.tiles.window, [43]);
+    assert!(m.tiles.next_wake().is_none());
+}

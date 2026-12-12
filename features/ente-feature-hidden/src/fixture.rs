@@ -139,9 +139,13 @@ fn overview(items: &[i64], albums: bool) -> HiddenBody {
 }
 
 fn bind_thumbs(screen: &mut HiddenScreen) {
-    let ids: Vec<i64> = screen.body.items().iter().map(|item| item.file.id).collect();
-    for id in ids {
-        screen.set_thumb(id, thumb_pixels(id));
+    // Desktop grids must go through the gallery decoder, including in snapshots.
+    #[cfg(test)]
+    {
+        let ids: Vec<i64> = screen.body.items().iter().map(|item| item.file.id).collect();
+        for id in ids {
+            screen.set_thumb(id, thumb_pixels(id));
+        }
     }
     let covers: Vec<i64> = screen.body.albums().iter().filter_map(|album| album.cover).collect();
     for id in covers {

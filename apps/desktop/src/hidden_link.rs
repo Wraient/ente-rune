@@ -60,8 +60,7 @@ struct PromptReturn {
 
 /// Shell-side link state: query owner/tickets, the load in flight, the
 /// default-hidden album id its answers named, the prompt's return point,
-/// and hide resolution. Screen thumbnails are not fed yet (ledger gap, as
-/// on Trash/Archive).
+/// and hide resolution.
 #[derive(Default)]
 pub(crate) struct HiddenLink {
     pub(crate) owner: Option<QueryOwner>,
