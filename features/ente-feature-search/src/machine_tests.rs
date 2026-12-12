@@ -59,7 +59,6 @@ fn make_results(query: SearchMatch, label: &str, page: SearchResults, phase: Res
     }
 }
 
-
 #[test]
 fn open_from_idle_focuses_an_empty_dialog() {
     let mut s = SearchState::default();
