@@ -425,10 +425,11 @@ fn hidden_journey_against_mock_library() {
     assert_eq!(state["hidden"]["gate"], "Unlocked", "{state}");
     assert_eq!(state["hidden"]["items"], 2, "{state}");
 
-    // Unhide both to album 42 through the destination selector.
+    // Unhide both to album 42 through the destination selector. The first
+    // tile tap enters selection mode (checkboxes render only then).
     run(
         &mut driver,
-        &serde_json::json!({ "cmd": "tap", "key": "hidden-check-103" }),
+        &serde_json::json!({ "cmd": "tap", "key": "hidden-tile-103" }),
     );
     run(
         &mut driver,

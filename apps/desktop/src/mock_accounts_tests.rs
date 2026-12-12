@@ -747,7 +747,7 @@ fn route(
         }
         ("GET", "/users/session-validity/v2") => (
             "200 OK",
-            serde_json::json!({"keyAttributes": bodies.key_attributes}).to_string(),
+            serde_json::json!({"hasSetKeys": true, "keyAttributes": bodies.key_attributes}).to_string(),
         ),
         ("POST", "/users/logout") => ("200 OK", "{}".into()),
         _ => ("404 Not Found", "{\"code\":\"NOT_FOUND\"}".into()),
