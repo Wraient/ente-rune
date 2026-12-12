@@ -343,6 +343,21 @@ impl Store {
             .collect()
     }
 
+    /// Whether the viewer may fetch/publish this file: the searchable rule
+    /// (`search::SEARCHABLE_FILE`), so archived files search returns stay
+    /// viewable, while hidden, trashed and skipped files never are. Distinct
+    /// from `is_visible`: the timeline still excludes archived files.
+    pub fn is_viewable(&self, id: i64) -> Result<bool> {
+        self.0
+            .query_row(
+                &format!("SELECT 1 FROM files f WHERE f.id=? AND {}", search::SEARCHABLE_FILE),
+                [id],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|r| r.is_some())
+    }
+
     /// Whether the timeline may show this file (same predicate as `timeline`).
     pub fn is_visible(&self, id: i64) -> Result<bool> {
         self.0

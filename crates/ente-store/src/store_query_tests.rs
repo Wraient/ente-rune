@@ -190,6 +190,32 @@ fn fixture_archive_excludes_any_hidden_collection_member() -> Result<()> {
     Ok(())
 }
 
+/// Viewer fetch/publish eligibility follows the searchable rule: an archived
+/// file in a normal album is viewable (search returns it) but not timeline-
+/// visible; hidden files and hidden-collection members are neither.
+#[test]
+fn fixture_is_viewable_includes_archived_but_not_hidden() -> Result<()> {
+    let mut db = Store::memory()?;
+    db.apply_collections(
+        &[
+            (1, Some(collection(1, "Trip", "album", "visible"))),
+            (2, Some(collection(2, "Secret", "album", "hidden"))),
+        ],
+        &[],
+        1,
+    )?;
+    db.apply_files(1, &[change_with(10, "archived", 1)], &[], 2)?;
+    db.apply_files(1, &[change_with(11, "visible", 1)], &[], 3)?;
+    db.apply_files(1, &[change_with(12, "hidden", 1)], &[], 4)?;
+    db.apply_files(2, &[change_with(13, "visible", 1)], &[], 5)?;
+    assert!(db.is_viewable(10)?, "archived file in a visible album is viewable");
+    assert!(!db.is_visible(10)?, "archived file stays off the timeline");
+    assert!(db.is_viewable(11)? && db.is_visible(11)?, "visible file is both");
+    assert!(!db.is_viewable(12)?, "hidden file is never viewable");
+    assert!(!db.is_viewable(13)?, "hidden-collection member is never viewable");
+    Ok(())
+}
+
 #[test]
 fn fixture_albums_of_returns_only_non_hidden_memberships() -> Result<()> {
     let mut db = Store::memory()?;

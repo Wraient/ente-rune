@@ -41,6 +41,7 @@ pub mod options;
 mod report;
 #[cfg(test)]
 mod scrubber_scene_tests;
+mod search_link;
 #[cfg(test)]
 mod shell_tests;
 mod sidebar;
@@ -99,7 +100,7 @@ use ente_feature_gallery::calendar_clock::{self, MidnightEffect, MidnightEvent, 
 use ente_feature_gallery::dates::Calendar;
 use ente_feature_gallery::machine::GalleryEvent;
 use ente_feature_gallery::scrubber::Overlays;
-use ente_feature_upload::{UploadPanel, UploadUiEffect, UploadUiState};
+use ente_feature_upload::{UploadPanel, UploadUiEffect};
 #[cfg(test)]
 use ente_sync::Config;
 use ente_sync::EngineHandle;
@@ -217,6 +218,7 @@ pub struct State {
     /// The Hidden section screen + link (`hidden_link.rs`, slice H3).
     pub hidden: ente_feature_hidden::screen::HiddenScreen,
     pub(crate) hidden_link: hidden_link::HiddenLink,
+    pub(crate) search: search_link::SearchShell,
     /// Whether the viewer screen is mounted (see [`ViewerMount`]).
     pub viewer_mount: ViewerMount,
     /// The viewer's pending wake.
@@ -317,6 +319,7 @@ impl State {
             trash_link: trash_link::TrashLink::default(),
             hidden: ente_feature_hidden::screen::HiddenScreen::new(0),
             hidden_link: hidden_link::HiddenLink::default(),
+            search: search_link::SearchShell::default(),
             auth: LoginView::default(),
             viewer: ente_feature_viewer::view::ViewerView::default(),
             menu_scene: None,
@@ -352,7 +355,6 @@ impl State {
             auth_logout_requests: 0,
         }
     }
-
     /// The auth machine is the single owner of signed-in state: the gallery shows exactly
     /// while it is `SignedIn` (sign-out dialogs render over the auth tree in this slice).
     /// An opened viewer takes precedence and stays mounted (see `viewer_mount`).
@@ -366,7 +368,6 @@ impl State {
             Root::Auth
         }
     }
-
     fn engine(&self) -> Option<&EngineHandle> {
         self.gallery.engine()
     }
@@ -495,7 +496,6 @@ pub fn spec() -> AppSpec<State> {
                 None,
             );
         }),
-        ("search", |s| s.section = Section::Search),
         ("gallery-empty", |s| {
             s.section = Section::Photos;
             s.gallery = Gallery::fixture(0);
@@ -543,7 +543,7 @@ pub fn spec() -> AppSpec<State> {
         }),
     ];
     scenes.extend(album_page_scenes::scenes());
-    scenes.extend(trash_link::scenes());
+    scenes.extend(trash_link::scenes().into_iter().chain(search_link::scenes()));
     scenes.extend(hidden_link::scenes());
     scenes.extend(auth_scenes::scenes());
     scenes.extend(viewer_scenes::scenes());
@@ -688,8 +688,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     let mut root = with_drop_hint(stack(main(s, cx, &p)), s, dark, &p);
     let window = cx.layout_with("root", |r| (r[2], r[3])).unwrap_or(space::WINDOW);
-    if let Some(panel) = upload_panel(s, &p, dark, window) {
+    if let Some(panel) = upload_shell::panel(s, &p, dark, window) {
         root = root.child(panel);
+    }
+    if let Some(dialog) = search_link::dialog_overlay(s, &p) {
+        root = root.child(dialog);
     }
     if matches!(s.section, Section::Photos | Section::Hidden)
         && let Some(dialog) =
@@ -698,18 +701,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(dialog);
     }
     root
-}
-
-/// The upload panel over the shell: `None` while idle (`UploadProgress.tsx:33-37` renders
-/// nothing when closed). The album list feeds the choice surface only, so it is
-/// mapped just while choosing (no per-frame name clones on other frames).
-fn upload_panel(s: &State, p: &Palette, dark: bool, window: (f32, f32)) -> Option<El> {
-    let albums = if matches!(s.upload.state(), UploadUiState::ChoosingCollection { .. }) {
-        upload_shell::album_options(s)
-    } else {
-        Vec::new()
-    };
-    ente_feature_upload::view(&s.upload, &albums, p, dark, |s: &mut State| &mut s.upload, window)
 }
 
 /// One parent for the shell with or without the viewer over it, so opening and closing the
@@ -780,6 +771,7 @@ fn card(s: &State, p: &Palette, width: Width) -> El {
         Section::Hidden => {
             ente_feature_hidden::hidden_view(&s.hidden, p, |s: &State| &s.hidden, |s: &mut State| &mut s.hidden)
         }
+        Section::Search => search_link::search_view(s, p),
         _ => col().key("placeholder").grow(1.0).min_h(0.0).w_full().center().child(
             text(format!("{}: coming in a later slice", s.section.title()))
                 .font(type_::BODY)

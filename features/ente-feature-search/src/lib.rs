@@ -21,4 +21,4 @@ pub use machine::{
 };
 pub use screen::SearchScreen;
 pub use step::step_search;
-pub use view::{VIEWPORT_SEARCH, search_view};
+pub use view::{VIEWPORT_SEARCH, search_dialog_view, search_view};
