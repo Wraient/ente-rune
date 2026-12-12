@@ -113,15 +113,25 @@ mod journey {
             "mountain caption is not a beach result: {missing}"
         );
 
-        // A result tile opens the viewer over the search list; Escape returns to the grid.
+        // A result tile opens the viewer over the filtered search list (2 beach
+        // results, counter "1 / 2" — not the 3-photo gallery): Next moves within
+        // the results to 101; Escape returns to the grid.
         cmd(
             &mut driver,
-            serde_json::json!({ "cmd": "tap", "key": "search-tile-101" }),
+            serde_json::json!({ "cmd": "tap", "key": "search-tile-103" }),
         );
         wait_key(&mut driver, "viewer");
         assert_ne!(state(&mut driver)["viewer"], "Closed", "viewer opened from search");
+        wait_idle(&mut driver);
+        assert!(tree_contains(&mut driver, "1 / 2"), "viewer list is the beach results");
+        cmd(&mut driver, serde_json::json!({ "cmd": "key", "name": "Right" }));
+        wait_idle(&mut driver);
+        assert!(
+            tree_contains(&mut driver, "2 / 2"),
+            "Next stays inside the search results"
+        );
         cmd(&mut driver, serde_json::json!({ "cmd": "key", "name": "Escape" }));
-        wait_key(&mut driver, "search-tile-101");
+        wait_key(&mut driver, "search-tile-103");
         assert_eq!(state(&mut driver)["viewer"], "Closed", "viewer closed back on the grid");
 
         // Reopen over the grid (input holds the label), clear it, pick the album.
@@ -152,6 +162,13 @@ mod journey {
         wait_idle(&mut driver);
         assert_eq!(state(&mut driver)["section"], "Photos");
         assert!(!tree_contains(&mut driver, "search-tile-"), "search grid gone");
+
+        // Rail Search from Photos opens the dialog; Escape dismisses it back to Photos.
+        cmd(&mut driver, serde_json::json!({ "cmd": "tap", "key": "rail-search" }));
+        wait_key(&mut driver, "search-input");
+        cmd(&mut driver, serde_json::json!({ "cmd": "key", "name": "Escape" }));
+        wait_idle(&mut driver);
+        assert_eq!(state(&mut driver)["section"], "Photos", "dismiss returns to Photos");
 
         // Sign out and back in: attempts reset, search works over the new session.
         cmd(
