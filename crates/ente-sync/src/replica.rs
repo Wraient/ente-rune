@@ -79,6 +79,7 @@ pub fn collection_changes(
     Ok(changes)
 }
 
+#[cfg(test)]
 pub fn file_changes(
     page: Vec<client::File>,
     key: &Key,

@@ -268,7 +268,7 @@ impl Store {
         if let Some(id) = numeric_id {
             params.push(Value::Integer(id));
         }
-        let mut gate = |column: &str, params: &mut Vec<Value>| {
+        let gate = |column: &str, params: &mut Vec<Value>| {
             params.push(Value::Text(format!("%{escaped}%")));
             format!("lower({column}) LIKE ? ESCAPE '\\'")
         };
