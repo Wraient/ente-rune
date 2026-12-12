@@ -6,6 +6,8 @@ pub mod machine;
 pub mod step;
 
 #[cfg(test)]
+mod machine_page_tests;
+#[cfg(test)]
 mod machine_tests;
 
 pub use machine::{
