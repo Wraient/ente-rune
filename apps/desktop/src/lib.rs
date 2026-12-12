@@ -99,7 +99,7 @@ use ente_feature_gallery::calendar_clock::{self, MidnightEffect, MidnightEvent, 
 use ente_feature_gallery::dates::Calendar;
 use ente_feature_gallery::machine::GalleryEvent;
 use ente_feature_gallery::scrubber::Overlays;
-use ente_feature_upload::{UploadPanel, UploadUiEffect, UploadUiState};
+use ente_feature_upload::{UploadPanel, UploadUiEffect};
 #[cfg(test)]
 use ente_sync::Config;
 use ente_sync::EngineHandle;
@@ -219,7 +219,7 @@ pub struct State {
     /// The Hidden section screen + link (`hidden_link.rs`, slice H3).
     pub hidden: ente_feature_hidden::screen::HiddenScreen,
     pub(crate) hidden_link: hidden_link::HiddenLink,
-    pub search: search_link::SearchShell,
+    pub(crate) search: search_link::SearchShell,
     /// Whether the viewer screen is mounted (see [`ViewerMount`]).
     pub viewer_mount: ViewerMount,
     /// The viewer's pending wake.
