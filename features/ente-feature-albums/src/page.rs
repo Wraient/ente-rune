@@ -170,7 +170,9 @@ pub fn step(state: &mut AlbumPageState, event: AlbumPageEvent) -> Vec<AlbumPageE
     use AlbumPageState as S;
 
     let (next, effects) = match (std::mem::take(state), event) {
-        (S::Closed, E::Open(header, ticket)) => load(header, 0, ticket),
+        // #216: never read files from an overview tile's stale header. Open resolves the
+        // album's current summary first; only a matching `Resolved` may start the read.
+        (S::Closed, E::Open(header, ticket)) => resolve(header, 0, ticket),
         (S::Failed { header, offset, .. }, E::Retry(ticket) | E::ReplicaChanged(ticket))
         | (S::Ready(Window { header, offset, .. }), E::ReplicaChanged(ticket)) => resolve(header, offset, ticket),
         (S::Loading { header, offset, ticket } | S::Resolving { header, offset, ticket }, E::ReplicaChanged(fresh)) => {
