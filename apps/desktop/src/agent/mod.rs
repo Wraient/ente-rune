@@ -10,9 +10,9 @@
 //! See `docs/garden/agent-driver.md` for the command table.
 
 #[cfg(test)]
-mod agent_flows_tests;
+pub(crate) mod agent_flows_tests;
 #[cfg(test)]
-mod agent_tests;
+pub(crate) mod agent_tests;
 mod driver;
 mod protocol;
 #[cfg(test)]

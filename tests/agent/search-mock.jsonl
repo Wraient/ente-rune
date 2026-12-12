@@ -1,0 +1,52 @@
+# Search journey over the stateful loopback mock (slice S3): Ctrl/Cmd+K opens the
+# dialog, a caption word chooses the text suggestion and shows its result grid, an
+# album suggestion shows that album's files, Home leaves search.
+# Run: ENTE_TEST_PASSWORD=... ENTE_TEST_EMAIL=... ENTE_TEST_CODE=... \
+#   scripts/agent-drive --mock --mock-search --clock virtual \
+#   tests/agent/search-mock.jsonl
+# Secrets travel only as type_env names; the transcript never carries values.
+
+{"cmd": "wait", "for": {"key": "auth-email-screen"}, "timeout_ms": 60000}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "tap", "key": "auth-email"}
+{"cmd": "type_env", "var": "ENTE_TEST_EMAIL"}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "tap", "key": "auth-primary"}
+{"cmd": "wait", "for": {"key": "auth-code-screen"}, "timeout_ms": 60000, "expect": {"state": {"auth": "EmailCode"}}}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "type_env", "var": "ENTE_TEST_CODE"}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "wait", "for": {"key": "auth-password-screen"}, "timeout_ms": 60000}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "tap", "key": "auth-password"}
+{"cmd": "type_env", "var": "ENTE_TEST_PASSWORD"}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000}
+{"cmd": "tap", "key": "auth-primary"}
+{"cmd": "wait", "for": {"key": "root"}, "timeout_ms": 60000, "expect": {"state": {"auth": "SignedIn"}}}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000, "expect": {"state": {"gallery": {"items": 3}}}}
+{"cmd": "key", "name": "k", "mods": {"cmd": true}}
+{"cmd": "wait", "for": {"key": "search-input"}, "timeout_ms": 60000}
+{"cmd": "tap", "key": "search-input"}
+{"cmd": "type", "text": "beach"}
+{"cmd": "wait", "for": {"key": "search-suggestion-0"}, "timeout_ms": 60000}
+{"cmd": "tap", "key": "search-suggestion-0"}
+{"cmd": "wait", "for": {"key": "search-tile-101"}, "timeout_ms": 60000}
+{"cmd": "wait", "for": {"key": "search-tile-103"}, "timeout_ms": 60000}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000, "expect": {"state": {"section": "Search"}, "tree_contains": "Search results"}}
+{"cmd": "key", "name": "k", "mods": {"cmd": true}}
+{"cmd": "wait", "for": {"key": "search-input"}, "timeout_ms": 60000}
+{"cmd": "tap", "key": "search-input"}
+{"cmd": "key", "name": "Home"}
+{"cmd": "key", "name": "Delete"}
+{"cmd": "key", "name": "Delete"}
+{"cmd": "key", "name": "Delete"}
+{"cmd": "key", "name": "Delete"}
+{"cmd": "key", "name": "Delete"}
+{"cmd": "type", "text": "Journey"}
+{"cmd": "wait", "for": {"key": "search-suggestion-0"}, "timeout_ms": 60000}
+{"cmd": "tap", "key": "search-suggestion-0"}
+{"cmd": "wait", "for": {"key": "search-tile-102"}, "timeout_ms": 60000, "expect": {"tree_contains": "Journey album"}}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000, "expect": {"state": {"section": "Search"}}}
+{"cmd": "tap", "key": "rail-photos"}
+{"cmd": "wait", "for": "idle", "timeout_ms": 60000, "expect": {"state": {"section": "Photos"}}}
+{"cmd": "state"}
