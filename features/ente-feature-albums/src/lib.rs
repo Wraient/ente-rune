@@ -14,6 +14,7 @@ pub mod fixture;
 pub mod layout;
 pub mod loader;
 pub mod machine;
+pub mod page;
 pub mod sections;
 pub mod services;
 mod sign_out;
