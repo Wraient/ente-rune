@@ -396,6 +396,16 @@ fn element_rect(rt: &rune::Runtime<SearchScreen>, key: &str) -> [f32; 4] {
         .rect
 }
 
+fn selected(rt: &rune::Runtime<SearchScreen>) -> Option<usize> {
+    match rt.state.state() {
+        SearchState::Composing {
+            phase: DialogPhase::Ready { selected, .. },
+            ..
+        } => *selected,
+        _ => None,
+    }
+}
+
 fn fully_inside(row: [f32; 4], viewport: [f32; 4]) -> bool {
     row[1] >= viewport[1] - 0.5 && row[1] + row[3] <= viewport[1] + viewport[3] + 0.5
 }
@@ -407,7 +417,7 @@ fn keyboard_selection_scrolls_the_highlight_into_view() {
         rt.key(KeyEvent::from(Key::Down));
         rt.frame(1.0 / 60.0);
     }
-    assert_eq!(rt.state.selected(), Some(7), "eight Downs select the eighth row");
+    assert_eq!(selected(&rt), Some(7), "eight Downs select the eighth row");
     let list = element_rect(&rt, "search-suggestions");
     let row = element_rect(&rt, "search-suggestion-7");
     assert!(
@@ -420,7 +430,7 @@ fn keyboard_selection_scrolls_the_highlight_into_view() {
         rt.key(KeyEvent::from(Key::Up));
         rt.frame(1.0 / 60.0);
     }
-    assert_eq!(rt.state.selected(), Some(0));
+    assert_eq!(selected(&rt), Some(0));
     let row = element_rect(&rt, "search-suggestion-0");
     assert!(
         (row[1] - list[1]).abs() < 0.5,
