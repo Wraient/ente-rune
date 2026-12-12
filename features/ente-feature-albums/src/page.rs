@@ -95,6 +95,7 @@ fn load(header: Header, offset: usize, ticket: QueryTicket) -> (AlbumPageState, 
 
 /// Official 82415edd, web/apps/photos/src/components/collections/CollectionHeader.tsx:
 /// 427-441,486-503,558-582,660-697. The menu further restricts targets by album kind and role.
+#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
 pub fn step(state: &mut AlbumPageState, event: AlbumPageEvent) -> Vec<AlbumPageEffect> {
     use AlbumPageEffect as Fx;
     use AlbumPageEvent as E;
