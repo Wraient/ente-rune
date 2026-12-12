@@ -241,7 +241,9 @@ constants.
 - **Text suggestion merge** — official returns separate file-name and caption suggestions whose
   labels are both the query (`worker.ts:158-191`). The MVP returns one `Text` suggestion whose
   count is the union, so the user chooses one row instead of two near-identical rows; no file is
-  lost.
+  lost. **Gap:** official also lets the user pick a name-only or caption-only result set; the
+  merged row cannot express that filter, so the choice is tracked as a follow-up (S1 could split
+  the suggestion again without changing the result type).
 - **Ordering ties** — official breaks equal creation times by modification time
   (`collection-sort.ts:28-44`); the replica does not store modification time, so ties break by
   id, the same difference as the timeline and album pages.
@@ -255,5 +257,5 @@ constants.
 
 No product behaviour: the store stubs answer empty, nothing sends `SearchSuggestions` or
 `SearchResults`, and there is no view, scene or shell wiring yet (S1–S3). Transition tests pin
-the pure machine (20 passing, 4 ignored slice stubs). Engine round-trips, the real matcher, the
+the pure machine (22 passing, 4 ignored slice stubs). Engine round-trips, the real matcher, the
 rendered dialog and grid, the shell shortcut and the agent journey wait for their slices.

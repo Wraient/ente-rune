@@ -68,17 +68,19 @@ fn apply_results(results: &mut Results, attempt: u64, result: Result<SearchResul
             }
             match result {
                 Ok(page) => {
-                    let room = MAX_SEARCH_RESULTS.saturating_sub(results.page.files.len());
-                    let over = page.files.len() >= room;
-                    for file in page.files.into_iter().take(room) {
+                    for file in page.files {
+                        if results.page.files.len() >= MAX_SEARCH_RESULTS {
+                            break;
+                        }
                         // A sync committed between pages can shift OFFSET and repeat a file.
                         if results.page.files.iter().any(|f| f.id == file.id) {
                             continue;
                         }
                         results.page.files.push(file);
                     }
+                    let full = results.page.files.len() >= MAX_SEARCH_RESULTS;
                     results.page.total = page.total;
-                    results.page.next_offset = if over { None } else { page.next_offset };
+                    results.page.next_offset = if full { None } else { page.next_offset };
                     results.phase = ResultsPhase::Ready { attempt };
                 }
                 Err(_) => {
@@ -286,8 +288,24 @@ pub fn step_search(state: &mut SearchState, event: SearchEvent) -> Vec<SearchEff
                 vec![]
             }
             E::RefreshRequested => {
-                *state = composing(input, phase, results, next_attempt);
-                vec![]
+                let Some(mut results) = results else {
+                    *state = composing(input, phase, None, next_attempt);
+                    return vec![];
+                };
+                let Some((attempt, after)) = mint(next_attempt) else {
+                    *state = composing(input, phase, Some(results), next_attempt);
+                    return vec![];
+                };
+                results.page.files.clear();
+                results.page.next_offset = None;
+                results.phase = ResultsPhase::Loading { attempt };
+                let query = results.query.clone();
+                *state = composing(input, phase, Some(results), after);
+                vec![SearchEffect::FetchResults {
+                    attempt,
+                    query,
+                    offset: 0,
+                }]
             }
             E::ExitRequested => {
                 *state = idle(next_attempt);

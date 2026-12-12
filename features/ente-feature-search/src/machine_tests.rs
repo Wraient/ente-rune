@@ -729,6 +729,94 @@ fn a_sync_refresh_reloads_page_one() {
 }
 
 #[test]
+fn a_duplicate_at_the_cap_does_not_discard_a_new_file() {
+    let start = MAX_SEARCH_RESULTS - 1;
+    let files: Vec<File> = (0..start as i64).map(file).collect();
+    let mut s = SearchState::Showing {
+        results: make_results(
+            text("x"),
+            "x",
+            SearchResults {
+                files,
+                total: (MAX_SEARCH_RESULTS * 2) as u64,
+                next_offset: Some(start),
+            },
+            ResultsPhase::LoadingMore { attempt: 1 },
+        ),
+        next_attempt: 2,
+    };
+    assert!(
+        step_search(
+            &mut s,
+            SearchEvent::ResultsAnswered {
+                attempt: 1,
+                result: Ok(page(
+                    &[0, MAX_SEARCH_RESULTS as i64],
+                    (MAX_SEARCH_RESULTS * 2) as u64,
+                    Some(MAX_SEARCH_RESULTS),
+                )),
+            },
+        )
+        .is_empty()
+    );
+    let SearchState::Showing { results, .. } = &s else {
+        panic!("expected showing: {s:?}");
+    };
+    assert_eq!(results.page.files.len(), MAX_SEARCH_RESULTS);
+    assert_eq!(
+        results.page.files.last().map(|f| f.id),
+        Some(MAX_SEARCH_RESULTS as i64),
+        "the duplicate is skipped without consuming the last slot"
+    );
+}
+
+#[test]
+fn refresh_under_the_dialog_reloads_the_retained_body() {
+    let mut s = SearchState::Composing {
+        input: "x".into(),
+        phase: DialogPhase::Empty,
+        results: Some(make_results(
+            text("x"),
+            "x",
+            SearchResults {
+                files: vec![file(1), file(2)],
+                total: 3,
+                next_offset: Some(2),
+            },
+            ResultsPhase::Ready { attempt: 1 },
+        )),
+        next_attempt: 2,
+    };
+    assert_eq!(
+        step_search(&mut s, SearchEvent::RefreshRequested),
+        vec![SearchEffect::FetchResults {
+            attempt: 2,
+            query: text("x"),
+            offset: 0,
+        }]
+    );
+    let SearchState::Composing {
+        input, phase, results, ..
+    } = &s
+    else {
+        panic!("expected composing: {s:?}");
+    };
+    assert_eq!(input, "x");
+    assert!(matches!(phase, DialogPhase::Empty), "the dialog phase is untouched");
+    let results = results.as_ref().expect("body retained");
+    assert!(matches!(results.phase, ResultsPhase::Loading { attempt: 2 }));
+    assert!(results.page.files.is_empty());
+
+    let mut empty = SearchState::Composing {
+        input: "x".into(),
+        phase: DialogPhase::Empty,
+        results: None,
+        next_attempt: 3,
+    };
+    assert!(step_search(&mut empty, SearchEvent::RefreshRequested).is_empty());
+}
+
+#[test]
 #[ignore = "S1: store search suggestions and result pages behind replica fixtures"]
 fn engine_search_suggestions_and_results() {}
 
